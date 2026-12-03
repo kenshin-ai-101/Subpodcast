@@ -1,10 +1,11 @@
 /**
- * [INPUT]: store.current / audioOnly / playWhenReady / rate / theater；media.usesYtEngine；youtube / mediaClock / playback / volume；api.youtubeStream
- * [OUTPUT]: VideoSlot + YtEngine（App 根持久 iframe + 可选 `<video class="video-native">`）；useYtUi.error / note
- * [POS]: macOS 可播 HLS 时 native-hls 优先（自适应高清），失败再 embed（controls:0 + .crop）；embed 卡住/慢载仍回退直连 mp4；失活 stop+mute；rAF+mediaClock 驱动字幕
+ * [INPUT]: store.current / audioOnly / playWhenReady / rate / theater；hls.js；api.youtubeStream / youtubeAudioStream / localMediaUrl；offline.videoCached；timemap；playbackLog
+ * [OUTPUT]: VideoSlot + YtEngine（本地高清缓存 / native-hls / proxy-hls(hls.js) / mp4 / 纯音轨 / embed 全链路回退与自愈）；useYtUi
+ * [POS]: YouTube 音视频统一引擎；含 v0.3.22 wantPlayRef+hlsAttached 门控、静画无声检测、链接过期前 15 分钟静默续期、看满 10 分钟自动缓存与 TimeMap 对齐
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 import { useEffect, useRef, useState } from "react";
+import Hls from "hls.js";
 import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
 import { listen } from "@tauri-apps/api/event";
@@ -12,14 +13,22 @@ import { ExternalLink, X } from "lucide-react";
 import { api, errText } from "../lib/api";
 import { pauseAudioHost, releaseAudioHost, takeAudioEngine } from "../lib/audioHost";
 import { tNow, useT } from "../lib/i18n";
+import { useJobs } from "../lib/jobs";
 import { useLayout } from "../lib/layout";
 import { noteListening } from "../lib/listening";
 import { preferAudio, usesYtEngine } from "../lib/media";
 import { createMediaClock } from "../lib/mediaClock";
-import { audioSrc } from "../lib/offline";
+import { audioSrc, cacheVideoNow, useOffline } from "../lib/offline";
 import { flushProgress, resetTrackSave, track, waiting } from "../lib/playback";
+import {
+  beginPlayLog,
+  endPlayLog,
+  markFirstSound,
+  notePlayEvent,
+  notePlayRoute,
+} from "../lib/playbackLog";
 import { playNext } from "../lib/queue";
-import { currentMap, toContent } from "../lib/timemap";
+import { alignCurrent, currentMap, loadAlign, toContent, toPlay } from "../lib/timemap";
 import { applyYtPlayerVolume, followVolume, useVolume } from "../lib/volume";
 import { hideYouTubeCaptions, loadYouTube, type YtPlayer } from "../lib/youtube";
 import { registerYtHost } from "../lib/ytHost";
@@ -27,23 +36,41 @@ import { useYtKick } from "../lib/ytKick";
 import { offerPlayer, useStore, withdrawPlayer, type PlayerHandle } from "../store";
 import { SubtitleOverlay } from "./SubtitleOverlay";
 
-/** 叠字要跟口型：约 20Hz 采样；getCurrentTime 粗跳时靠 mediaClock 外推。 */
 const TICK_MS = 50;
-/** 点了播放却迟迟进不了 PLAYING：改直连。 */
 const EMBED_START_WAIT = 20_000;
-/** 加载偏慢也自动改直连（比只提示更积极）。 */
 const SLOW_FALLBACK = 8_000;
-/** 等 yt-dlp / 解析地址的上限。 */
+const PREWARM_AFTER = 6_000;
 const STREAM_WAIT = 40_000;
-/** 直连流一直拿不到 metadata 则换下一种方式。 */
-const STALL_WAIT = 20_000;
+const READY_TIMEOUT = 12_000;
+const BUFFER_WATCH = 20_000;
+const EMBED_BLOCK_TTL = 5 * 60_000;
+const EXPIRY_LEAD_SECS = 15 * 60;
+const EXPIRY_COOLDOWN_MS = 60_000;
+const AUTO_CACHE_WATCH_SECS = 600;
 
-type StreamMode = "native-hls" | "mp4";
-type NativeStream = { url: string; kind: "hls" | "mp4" };
+type StreamMode = "local" | "native-hls" | "proxy-hls" | "mp4" | "audio";
+type NativeStream = {
+  url: string;
+  kind: "hls" | "mp4" | "audio" | "local";
+  expiresAt?: number | null;
+};
+
+export interface QualityLevel {
+  index: number;
+  height: number;
+  bitrate?: number;
+}
 
 const canNativeHls = () =>
   typeof document !== "undefined" &&
   document.createElement("video").canPlayType("application/vnd.apple.mpegurl") !== "";
+
+/** 最近 embed 失败/被拦时间：5 分钟内直接走直连，不再每集白等 iframe。 */
+let embedBlockedUntil = 0;
+/** 本会话已触发过自动缓存的 videoId，避免重复请求。 */
+const autoCachedIds = new Set<string>();
+/** 累计观看时长（秒），满 10 分钟触发后台高清缓存。 */
+const watchedSecs = new Map<string, number>();
 
 function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -64,17 +91,25 @@ function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
   });
 }
 
-export const useYtUi = create<{ error: string | null; note: string | null }>(() => ({
+export const useYtUi = create<{
+  error: string | null;
+  note: string | null;
+  streamSource: "local" | "hls" | "mp4" | "audio" | "embed" | null;
+  qualityLevels: QualityLevel[];
+  activeLevel: number;
+  setQuality: ((index: number) => void) | null;
+}>(() => ({
   error: null,
   note: null,
+  streamSource: null,
+  qualityLevels: [],
+  activeLevel: -1,
+  setQuality: null,
 }));
 
-/** 离页悬浮视频小窗当前归属的单集 id；MiniPlayer 据此避让。 */
 export const useVideoFloating = create<{ epId: string | null }>(() => ({ epId: null }));
-
 const useSlot = create<{ el: HTMLElement | null }>(() => ({ el: null }));
 
-/** 单集页视频坑：引擎 CSS 贴合，iframe 不随页面卸载销毁。 */
 export function VideoSlot() {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -103,6 +138,19 @@ function fallbackToAudio() {
   s.notify(tNow("这个视频无法在应用内播放，已切换为音频"));
 }
 
+function trackWatchForAutoCache(videoId: string, dtSec: number) {
+  if (!videoId || dtSec <= 0 || dtSec > 2) return;
+  const settings = useStore.getState().settings;
+  if (settings.autoVideoCache === false) return;
+  if (autoCachedIds.has(videoId) || useOffline.getState().videoCached[videoId]) return;
+  const next = (watchedSecs.get(videoId) ?? 0) + dtSec;
+  watchedSecs.set(videoId, next);
+  if (next >= AUTO_CACHE_WATCH_SECS) {
+    autoCachedIds.add(videoId);
+    void cacheVideoNow(videoId, undefined, undefined, true);
+  }
+}
+
 export function YtEngine() {
   const t = useT();
   const { current, audioOnly, playWhenReady, rate, theater, playing } = useStore(
@@ -115,6 +163,11 @@ export function YtEngine() {
       playing: s.playing,
     })),
   );
+  const hasSubtitles = useJobs((s) => !!(current && s.transcripts[current.id]?.segments.length));
+  const transcriptSource = useJobs((s) => (current ? s.transcripts[current.id]?.source : undefined));
+  const cachedVideoPath = useOffline((s) =>
+    current?.videoId ? s.videoCached[current.videoId]?.path : undefined,
+  );
   const slotEl = useSlot((s) => s.el);
   const floatingEpId = useVideoFloating((s) => s.epId);
   const kick = useYtKick((s) => s.kick);
@@ -122,16 +175,15 @@ export function YtEngine() {
   const hostRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const ytRef = useRef<YtPlayer | null>(null);
+  const hlsRef = useRef<Hls | null>(null);
   const videoIdRef = useRef<string | null>(null);
   const epRef = useRef(current);
   const tickRef = useRef<number | undefined>(undefined);
   const handleRef = useRef<PlayerHandle | null>(null);
   const lastKickGen = useRef(0);
   const clockRef = useRef(createMediaClock());
-  /** 复用 iframe 换片后，在新片进入 PLAYING/CUED 前忽略旧片残留的 getCurrentTime。 */
   const switchingRef = useRef(false);
   const [native, setNative] = useState<NativeStream | null>(null);
-  /** 直连优先失败后 +1，迫使 embed effect 在 native 仍为 null 时重跑。 */
   const [embedKick, setEmbedKick] = useState(0);
   const nativeRef = useRef<NativeStream | null>(null);
   const streamPlanRef = useRef<StreamMode[]>([]);
@@ -139,14 +191,18 @@ export function YtEngine() {
   const streamModeRef = useRef<StreamMode | null>(null);
   const streamLoadedRef = useRef(false);
   const streamRefreshedRef = useRef(false);
+  const lastExpiryRefreshRef = useRef(0);
   const embedStartTimerRef = useRef<number | undefined>(undefined);
   const slowFallbackTimerRef = useRef<number | undefined>(undefined);
+  const prewarmTimerRef = useRef<number | undefined>(undefined);
   const streamStallTimerRef = useRef<number | undefined>(undefined);
+  const bufferWatchTimerRef = useRef<number | undefined>(undefined);
   const usingNativeRef = useRef(false);
-  /** 直连也失败且无音频可退：别再重建 embed，避免死循环。 */
   const streamGaveUpRef = useRef(false);
-  /** 直连优先已失败：本集改走 embed，避免 stream↔embed 互踢。 */
   const preferEmbedRef = useRef(false);
+  const wantPlayRef = useRef(false);
+  const hlsAttachedRef = useRef(true);
+  const playLogRef = useRef<string | null>(null);
 
   const ytRate = (r: number) => Math.min(2, Math.max(0.25, Number.isFinite(r) && r > 0 ? r : 1));
 
@@ -158,7 +214,15 @@ export function YtEngine() {
   nativeRef.current = native;
   usingNativeRef.current = !!native;
 
-  // 离页时若视频正在播放则切入右下角悬浮小窗；回到单集页、切集或停用视频引擎则收起
+  // 双形态视频播非 YouTube 字幕时自动加载/触发视频时间轴对齐（tmap-video）
+  useEffect(() => {
+    if (!active || !current || !hasSubtitles) return;
+    const isYtSub =
+      transcriptSource?.startsWith("youtube") || transcriptSource?.startsWith("shared:youtube");
+    if (isYtSub) return;
+    void loadAlign(current.id, false).then(() => alignCurrent(false));
+  }, [active, current?.id, hasSubtitles, transcriptSource]);
+
   useEffect(() => {
     if (!active || shell || !current || slotEl) {
       if (useVideoFloating.getState().epId !== null) {
@@ -185,6 +249,23 @@ export function YtEngine() {
       window.clearTimeout(slowFallbackTimerRef.current);
       slowFallbackTimerRef.current = undefined;
     }
+    if (prewarmTimerRef.current) {
+      window.clearTimeout(prewarmTimerRef.current);
+      prewarmTimerRef.current = undefined;
+    }
+  };
+
+  const destroyHls = () => {
+    if (hlsRef.current) {
+      try {
+        hlsRef.current.destroy();
+      } catch {
+        /* ignore */
+      }
+      hlsRef.current = null;
+    }
+    hlsAttachedRef.current = true;
+    useYtUi.setState({ qualityLevels: [], activeLevel: -1, setQuality: null });
   };
 
   const stopTick = () => {
@@ -199,9 +280,12 @@ export function YtEngine() {
     const clock = clockRef.current;
     clock.setRate(ytRate(useStore.getState().rate));
     let lastSample = 0;
+    let lastWatchAt = performance.now();
     const step = (now: number) => {
       tickRef.current = window.requestAnimationFrame(step);
       if (now - lastSample < TICK_MS) return;
+      const dtSec = (now - lastWatchAt) / 1000;
+      lastWatchAt = now;
       lastSample = now;
       if (usingNativeRef.current) return;
       const ep = epRef.current;
@@ -222,13 +306,11 @@ export function YtEngine() {
         }
         const isPlaying = state === window.YT.PlayerState.PLAYING;
         clock.setPlaying(isPlaying);
-        if (!isPlaying && state !== window.YT.PlayerState.PAUSED) {
-          clock.setPlaying(false);
-        }
         const raw = p.getCurrentTime();
         const smooth = clock.sample(raw);
         track(ep, smooth, p.getDuration());
         noteListening(ep, isPlaying);
+        if (isPlaying && ep.videoId) trackWatchForAutoCache(ep.videoId, dtSec);
       } catch {
         /* mid-destroy */
       }
@@ -241,9 +323,12 @@ export function YtEngine() {
     const clock = clockRef.current;
     clock.setRate(ytRate(useStore.getState().rate));
     let lastSample = 0;
+    let lastWatchAt = performance.now();
     const step = (now: number) => {
       tickRef.current = window.requestAnimationFrame(step);
       if (now - lastSample < TICK_MS) return;
+      const dtSec = (now - lastWatchAt) / 1000;
+      lastWatchAt = now;
       lastSample = now;
       const ep = epRef.current;
       if (!ep || ep.id !== epId) return;
@@ -252,6 +337,7 @@ export function YtEngine() {
       const smooth = clock.sample(el.currentTime);
       track(ep, smooth, el.duration || undefined);
       noteListening(ep, isPlaying);
+      if (isPlaying && ep.videoId && !shell) trackWatchForAutoCache(ep.videoId, dtSec);
     };
     tickRef.current = window.requestAnimationFrame(step);
   };
@@ -261,6 +347,7 @@ export function YtEngine() {
       episodeId,
       seek(seconds) {
         switchingRef.current = false;
+        const playAt = toPlay(currentMap(episodeId), seconds);
         let origin = useStore.getState().rawTime ?? useStore.getState().time;
         try {
           const cur = p.getCurrentTime();
@@ -268,8 +355,20 @@ export function YtEngine() {
         } catch {
           /* ignore */
         }
-        clockRef.current.seek(seconds, origin);
-        useStore.getState().set({ time: seconds, rawTime: seconds, gapEnd: null, scrubTime: null });
+        clockRef.current.seek(playAt, origin);
+        useStore.getState().set({ time: seconds, rawTime: playAt, gapEnd: null, scrubTime: null });
+        p.seekTo(playAt, true);
+      },
+      seekRaw(seconds) {
+        switchingRef.current = false;
+        const mapped = toContent(currentMap(episodeId), seconds);
+        clockRef.current.seek(seconds, useStore.getState().rawTime ?? seconds);
+        useStore.getState().set({
+          time: mapped.at,
+          rawTime: seconds,
+          gapEnd: mapped.gapEnd ?? null,
+          scrubTime: null,
+        });
         p.seekTo(seconds, true);
       },
       toggle() {
@@ -281,17 +380,20 @@ export function YtEngine() {
           st === window.YT.PlayerState.BUFFERING ||
           loading
         ) {
+          wantPlayRef.current = false;
           clearEmbedTimers();
           p.pauseVideo();
           waiting(false);
           useStore.getState().set({ playWhenReady: null, playing: false });
         } else {
+          wantPlayRef.current = true;
           waiting(true);
           armEmbedWatchdogs();
           p.playVideo();
         }
       },
       play() {
+        wantPlayRef.current = true;
         waiting(true);
         armEmbedWatchdogs();
         p.playVideo();
@@ -312,28 +414,58 @@ export function YtEngine() {
     offerPlayer(handle);
   };
 
+  const tryPlayNative = (el: HTMLVideoElement) => {
+    if (!wantPlayRef.current || !hlsAttachedRef.current) return;
+    if (!el.paused) return;
+    void el.play().catch(() => {});
+  };
+
   const offerVideo = (el: HTMLVideoElement, episodeId: string) => {
     const handle: PlayerHandle = {
       episodeId,
       seek(seconds) {
+        const playAt = toPlay(currentMap(episodeId), seconds);
+        clockRef.current.seek(playAt, el.currentTime);
+        useStore.getState().set({ time: seconds, rawTime: playAt, gapEnd: null, scrubTime: null });
+        try {
+          el.currentTime = playAt;
+        } catch {
+          /* not seekable yet */
+        }
+        wantPlayRef.current = true;
+        tryPlayNative(el);
+      },
+      seekRaw(seconds) {
+        const mapped = toContent(currentMap(episodeId), seconds);
         clockRef.current.seek(seconds, el.currentTime);
-        useStore.getState().set({ time: seconds, rawTime: seconds, gapEnd: null, scrubTime: null });
-        el.currentTime = seconds;
-        void el.play().catch(() => {});
+        useStore.getState().set({
+          time: mapped.at,
+          rawTime: seconds,
+          gapEnd: mapped.gapEnd ?? null,
+          scrubTime: null,
+        });
+        try {
+          el.currentTime = seconds;
+        } catch {
+          /* ignore */
+        }
       },
       toggle() {
         if (!el.paused || useStore.getState().loadingSince) {
+          wantPlayRef.current = false;
           el.pause();
           waiting(false);
           useStore.getState().set({ playWhenReady: null, playing: false });
         } else {
+          wantPlayRef.current = true;
           waiting(true);
-          void el.play().catch(() => {});
+          tryPlayNative(el);
         }
       },
       play() {
+        wantPlayRef.current = true;
         waiting(true);
-        void el.play().catch(() => {});
+        tryPlayNative(el);
       },
       setRate(r) {
         useStore.getState().set({ rate: r });
@@ -373,7 +505,10 @@ export function YtEngine() {
     return usesYtEngine(st.current, st.audioOnly);
   };
 
-  const applyNative = (stream: NativeStream & { duration?: number | null }, mode: StreamMode) => {
+  const applyNative = (
+    stream: NativeStream & { duration?: number | null },
+    mode: StreamMode,
+  ) => {
     streamModeRef.current = mode;
     streamLoadedRef.current = false;
     const s = useStore.getState();
@@ -381,19 +516,24 @@ export function YtEngine() {
       s.set({ length: stream.duration });
     }
     hardStopYt();
-    setNative({ url: stream.url, kind: stream.kind });
-    useYtUi.setState({ error: null, note: null });
+    notePlayRoute(playLogRef.current, mode);
+    setNative({ url: stream.url, kind: stream.kind, expiresAt: stream.expiresAt });
+    useYtUi.setState({
+      error: null,
+      note: null,
+      streamSource: stream.kind,
+    });
   };
 
   const giveUpStream = (detail: string) => {
     resolvingStreamRef.current = false;
     useYtUi.setState({ note: null });
-    // 直连优先失败：退回嵌入（原站清晰度路径的回退），勿直接改听音频
-    if (!preferEmbedRef.current && canNativeHls()) {
+    endPlayLog(playLogRef.current, detail);
+    if (!preferEmbedRef.current && !shell && Date.now() >= embedBlockedUntil) {
       preferEmbedRef.current = true;
       setNative(null);
       setEmbedKick((n) => n + 1);
-      useYtUi.setState({ note: tNow("改用嵌入播放…"), error: null });
+      useYtUi.setState({ note: tNow("改用嵌入播放…"), error: null, streamSource: "embed" });
       return;
     }
     const cur = epRef.current;
@@ -404,6 +544,7 @@ export function YtEngine() {
       streamGaveUpRef.current = true;
       setNative(null);
       waiting(false);
+      wantPlayRef.current = false;
       useStore.getState().set({ playing: false });
       useYtUi.setState({ error: detail || tNow("这集视频暂时播不了") });
       useStore.getState().notify(detail || tNow("这集视频暂时播不了"));
@@ -426,14 +567,24 @@ export function YtEngine() {
     resolvingStreamRef.current = true;
     const s = useStore.getState();
     const resume =
-      stillMine() && (s.playing || !!s.loadingSince || s.playWhenReady === s.current?.id);
+      stillMine() && (wantPlayRef.current || s.playing || !!s.loadingSince || s.playWhenReady === s.current?.id);
     if (stillMine()) waiting(true);
+    notePlayEvent(playLogRef.current, `next-route=${mode}`);
     useYtUi.setState({ note: tNow("视频没能播放，正在换一种方式…"), error: null });
-    void withTimeout(api.youtubeStream(vid, mode, true), STREAM_WAIT).then(
+    const req: Promise<NativeStream & { duration?: number | null }> =
+      mode === "audio"
+        ? api.youtubeAudioStream(vid, true)
+        : mode === "local"
+          ? Promise.reject(new Error("local unavailable"))
+          : api.youtubeStream(vid, mode, true);
+    void withTimeout(req, STREAM_WAIT).then(
       (stream) => {
         resolvingStreamRef.current = false;
         if (!stillMine()) return;
-        if (resume && s.current) useStore.getState().set({ playWhenReady: s.current.id });
+        if (resume && s.current) {
+          wantPlayRef.current = true;
+          useStore.getState().set({ playWhenReady: s.current.id });
+        }
         applyNative(stream, mode);
       },
       () => {
@@ -443,7 +594,6 @@ export function YtEngine() {
     );
   };
 
-  /** `primary`：macOS 开播即直连高清；否则为 embed 失败后的回退文案。 */
   const fallbackToStream = async (why: string, primary = false) => {
     if (resolvingStreamRef.current || usingNativeRef.current) return;
     const vid = videoIdRef.current ?? epRef.current?.videoId;
@@ -451,6 +601,43 @@ export function YtEngine() {
     resolvingStreamRef.current = true;
     streamRefreshedRef.current = false;
     clearEmbedTimers();
+    if (!primary) embedBlockedUntil = Date.now() + EMBED_BLOCK_TTL;
+
+    if (!playLogRef.current && epRef.current) {
+      playLogRef.current = beginPlayLog("video", epRef.current.id, epRef.current.title, primary ? "stream" : "fallback");
+    }
+
+    // 1) 非纯音频模式且本地已缓存高清视频：直接走 loopback Range 流秒开
+    const localCached = !shell ? useOffline.getState().videoCached[vid] : undefined;
+    if (localCached) {
+      try {
+        const localUrl = await api.localMediaUrl(localCached.path);
+        if (!stillMine()) return;
+        streamPlanRef.current = canNativeHls() ? ["native-hls", "proxy-hls", "mp4"] : ["proxy-hls", "mp4"];
+        applyNative({ url: localUrl, kind: "local" }, "local");
+        resolvingStreamRef.current = false;
+        return;
+      } catch {
+        /* 缓存失效则继续走在线流 */
+      }
+    }
+
+    // 2) 纯 YouTube 音频壳：直接拉轻量纯音轨流
+    if (shell) {
+      useYtUi.setState({ error: null, note: tNow("正在获取纯音轨…") });
+      try {
+        const stream = await withTimeout(api.youtubeAudioStream(vid, false), STREAM_WAIT);
+        if (!stillMine()) return;
+        streamPlanRef.current = ["mp4"];
+        applyNative(stream, "audio");
+      } catch (e) {
+        giveUpStream(errText(e) || tNow("这集音频暂时播不了"));
+      } finally {
+        resolvingStreamRef.current = false;
+      }
+      return;
+    }
+
     useYtUi.setState({
       error: null,
       note: primary
@@ -470,19 +657,23 @@ export function YtEngine() {
               : tNow("{reason}，正在获取视频地址…", { reason: why }),
       });
     });
-    const mode: StreamMode = canNativeHls() ? "native-hls" : "mp4";
+    const hasProxy = Boolean(useStore.getState().settings.proxy?.trim());
+    const mode: StreamMode = canNativeHls() && !hasProxy ? "native-hls" : Hls.isSupported() ? "proxy-hls" : "mp4";
     const wanted = () => {
       const s = useStore.getState();
-      return (
-        stillMine() &&
-        (!!s.loadingSince || s.playWhenReady === s.current?.id || s.playing)
-      );
+      return stillMine() && (wantPlayRef.current || !!s.loadingSince || s.playWhenReady === s.current?.id || s.playing);
     };
     try {
       const stream = await withTimeout(api.youtubeStream(vid, mode), STREAM_WAIT);
       if (!stillMine()) return;
-      streamPlanRef.current = mode === "native-hls" ? ["mp4"] : [];
+      streamPlanRef.current =
+        mode === "native-hls"
+          ? ["proxy-hls", "mp4"]
+          : mode === "proxy-hls"
+            ? ["mp4"]
+            : [];
       if (wanted() && useStore.getState().current) {
+        wantPlayRef.current = true;
         useStore.getState().set({ playWhenReady: useStore.getState().current!.id });
       }
       applyNative(stream, mode);
@@ -518,7 +709,7 @@ export function YtEngine() {
     }, SLOW_FALLBACK);
   };
 
-  // 贴合槽位；用 ResizeObserver + scroll/resize/layout 事件同步几何与滚动裁切
+  // 贴合槽位
   useEffect(() => {
     const box = boxRef.current;
     if (!box || !active) return;
@@ -571,10 +762,11 @@ export function YtEngine() {
     };
   }, [active, slotEl, shell, floating, videoId, theater]);
 
-  // 供 audioHost / store 同步硬停（不靠本 effect 的异步）
   useEffect(() => {
     return registerYtHost(() => {
+      wantPlayRef.current = false;
       hardStopYt();
+      destroyHls();
       const el = videoRef.current;
       if (el) {
         try {
@@ -586,25 +778,31 @@ export function YtEngine() {
     });
   }, []);
 
-  // 预热 yt-dlp，避免首次回退才去下二进制
   useEffect(() => {
     void api.prepareYoutube().catch(() => {});
   }, []);
 
-  // 失活：硬停并交权，保留 iframe 供下次秒切（挡 in-flight load 起播）
   useEffect(() => {
     if (active) return;
+    wantPlayRef.current = false;
     hardStopYt();
+    destroyHls();
     setNative(null);
-    useYtUi.setState({ note: null });
+    useYtUi.setState({ note: null, streamSource: null });
     if (handleRef.current) {
       withdrawPlayer(handleRef.current);
       handleRef.current = null;
     }
   }, [active]);
 
-  // 换集：清直连；下一集重新允许 HLS 优先
+  // 换集：取消在途解析并清直连状态
   useEffect(() => {
+    const prevVid = videoIdRef.current;
+    if (prevVid && prevVid !== current?.videoId) {
+      void api.cancelJob(`yt-stream:${prevVid}`).catch(() => {});
+      void api.cancelJob(`yt-audio:${prevVid}`).catch(() => {});
+    }
+    destroyHls();
     setNative(null);
     streamPlanRef.current = [];
     streamModeRef.current = null;
@@ -612,48 +810,224 @@ export function YtEngine() {
     streamRefreshedRef.current = false;
     streamGaveUpRef.current = false;
     preferEmbedRef.current = false;
-    useYtUi.setState({ note: null, error: null });
-  }, [current?.id]);
+    playLogRef.current = null;
+    useYtUi.setState({ note: null, error: null, streamSource: null });
+  }, [current?.id, shell]);
 
-  // 直连 `<video>`：绑源、认领 PlayerHandle、卡顿换路
+  // 本地缓存刚完成且当前在播在线流：保持不打断，下次切集/重播自动用本地
+  useEffect(() => {
+    if (!cachedVideoPath || !active || shell || !current?.videoId || native) return;
+    if (useStore.getState().playing) return;
+    void api
+      .localMediaUrl(cachedVideoPath)
+      .then((url) => {
+        if (epRef.current?.videoId === current.videoId && !nativeRef.current) {
+          applyNative({ url, kind: "local" }, "local");
+        }
+      })
+      .catch(() => {});
+  }, [cachedVideoPath, active, shell, current?.videoId, native]);
+
+  // 直连 `<video>`（支持原生 HLS / hls.js / 本地 Range MP4 / 纯音轨）+ 静画无声检测 + 过期前 15 分钟续期
   useEffect(() => {
     const el = videoRef.current;
     const ep = current;
     if (!active || !native || !el || !ep) return;
     let dead = false;
-    el.src = native.url;
+    destroyHls();
+
+    const useHlsJs =
+      native.kind === "hls" &&
+      (native.url.includes("/p?u=") || !canNativeHls()) &&
+      Hls.isSupported();
+
+    const wantNow =
+      wantPlayRef.current ||
+      useStore.getState().playWhenReady === ep.id ||
+      useStore.getState().playing;
+    wantPlayRef.current = wantNow;
+
+    let hlsNetRecovered = false;
+    let hlsMediaRecovered = false;
+
+    if (useHlsJs) {
+      hlsAttachedRef.current = false;
+      const hls = new Hls({
+        enableWorker: true,
+        lowLatencyMode: false,
+        maxBufferLength: 30,
+        maxMaxBufferLength: 90,
+      });
+      hlsRef.current = hls;
+      hls.loadSource(native.url);
+      hls.attachMedia(el);
+      hls.on(Hls.Events.MANIFEST_PARSED, (_ev, data) => {
+        if (dead) return;
+        hlsAttachedRef.current = true;
+        const levels: QualityLevel[] = data.levels
+          .map((lv, index) => ({ index, height: lv.height || 0, bitrate: lv.bitrate }))
+          .filter((l) => l.height > 0);
+        useYtUi.setState({
+          qualityLevels: levels,
+          activeLevel: hls.currentLevel,
+          setQuality: (idx: number) => {
+            if (!hlsRef.current) return;
+            hlsRef.current.currentLevel = idx;
+            useYtUi.setState({ activeLevel: idx });
+          },
+        });
+        tryPlayNative(el);
+      });
+      hls.on(Hls.Events.LEVEL_SWITCHED, (_ev, data) => {
+        if (!dead) useYtUi.setState({ activeLevel: data.level });
+      });
+      hls.on(Hls.Events.ERROR, (_ev, data) => {
+        if (dead || !data.fatal) return;
+        notePlayEvent(playLogRef.current, `hls-fatal:${data.type}`);
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && !hlsNetRecovered) {
+          hlsNetRecovered = true;
+          hls.startLoad();
+          return;
+        }
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !hlsMediaRecovered) {
+          hlsMediaRecovered = true;
+          hls.recoverMediaError();
+          return;
+        }
+        destroyHls();
+        tryNextStream();
+      });
+    } else {
+      hlsAttachedRef.current = true;
+      el.src = native.url;
+      el.load();
+    }
+
     el.playbackRate = ytRate(useStore.getState().rate);
     const offVol = followVolume(el);
     clockRef.current.reset(useStore.getState().time || ep.progress || 0);
     offerVideo(el, ep.id);
     startTickVideo(el, ep.id);
+
+    // 12s 就绪超时（初始未达 HAVE_FUTURE_DATA 才判超时，避免 v0.3.22 hlsAttached 竞态误杀）
     if (streamStallTimerRef.current) window.clearTimeout(streamStallTimerRef.current);
     streamStallTimerRef.current = window.setTimeout(() => {
-      if (!dead && el.readyState === 0) tryNextStream();
-    }, STALL_WAIT);
+      if (!dead && el.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) {
+        notePlayEvent(playLogRef.current, "ready-timeout");
+        tryNextStream();
+      }
+    }, READY_TIMEOUT);
+
+    // 静画无声检测：有画面在播满 3s 且音量打开，却解码到 0 字节音频 → 自动换路
+    let silentCheckTimer = 0;
+    const armSilentCheck = () => {
+      if (native.kind === "audio" || silentCheckTimer) return;
+      silentCheckTimer = window.setTimeout(() => {
+        silentCheckTimer = 0;
+        if (dead || el.paused || el.muted || el.volume <= 0.01) return;
+        const anyEl = el as unknown as {
+          webkitAudioDecodedByteCount?: number;
+          webkitVideoDecodedByteCount?: number;
+          audioTracks?: { length: number };
+        };
+        const noAudioBytes =
+          typeof anyEl.webkitAudioDecodedByteCount === "number" &&
+          anyEl.webkitAudioDecodedByteCount === 0 &&
+          (anyEl.webkitVideoDecodedByteCount ?? 0) > 0;
+        const noAudioTracks =
+          anyEl.audioTracks != null && anyEl.audioTracks.length === 0;
+        if (noAudioBytes || noAudioTracks) {
+          notePlayEvent(playLogRef.current, "silent-picture-detected");
+          tryNextStream();
+        }
+      }, 3_000);
+    };
+
+    // 过期前 15 分钟静默续期（60s 冷却）
+    const expiryTimer = native.expiresAt
+      ? window.setInterval(() => {
+          if (dead || !native.expiresAt || !ep.videoId) return;
+          const nowSec = Math.floor(Date.now() / 1000);
+          if (nowSec < native.expiresAt - EXPIRY_LEAD_SECS) return;
+          if (Date.now() - lastExpiryRefreshRef.current < EXPIRY_COOLDOWN_MS) return;
+          lastExpiryRefreshRef.current = Date.now();
+          const mode = streamModeRef.current;
+          if (!mode || mode === "local") return;
+          notePlayEvent(playLogRef.current, "proactive-expiry-refresh");
+          const req =
+            mode === "audio"
+              ? api.youtubeAudioStream(ep.videoId, true)
+              : api.youtubeStream(ep.videoId, mode, true);
+          void req
+            .then((fresh) => {
+              if (dead || !stillMine()) return;
+              useStore.getState().set({
+                time: toContent(currentMap(ep.id), el.currentTime).at,
+                rawTime: el.currentTime,
+              });
+              wantPlayRef.current = !el.paused;
+              applyNative(fresh, mode);
+            })
+            .catch(() => {});
+        }, 60_000)
+      : 0;
+
+    const clearBufferWatch = () => {
+      if (bufferWatchTimerRef.current) {
+        window.clearTimeout(bufferWatchTimerRef.current);
+        bufferWatchTimerRef.current = undefined;
+      }
+    };
+
     const onMeta = () => {
       if (dead) return;
       streamLoadedRef.current = true;
-      const at = useStore.getState().time || ep.progress || 0;
-      if (at > 5 && Number.isFinite(el.duration) && at < el.duration - 10) {
-        el.currentTime = at;
+      const subAt = useStore.getState().time || ep.progress || 0;
+      const target = toPlay(currentMap(ep.id), subAt);
+      if (target > 5 && Number.isFinite(el.duration) && target < el.duration - 10) {
+        el.currentTime = target;
       }
       clockRef.current.reset(el.currentTime);
       track(ep, el.currentTime, el.duration);
-      if (useStore.getState().playWhenReady === ep.id || useStore.getState().playing) {
-        void el.play().catch(() => {});
+      if (wantPlayRef.current || useStore.getState().playWhenReady === ep.id || useStore.getState().playing) {
+        wantPlayRef.current = true;
         useStore.getState().set({ playWhenReady: null });
+        tryPlayNative(el);
       }
     };
+    const onCanPlay = () => {
+      if (dead) return;
+      if (streamStallTimerRef.current) {
+        window.clearTimeout(streamStallTimerRef.current);
+        streamStallTimerRef.current = undefined;
+      }
+      tryPlayNative(el);
+    };
     const onPlay = () => {
+      wantPlayRef.current = true;
       useStore.getState().set({ playing: true });
       if (el.readyState < 3) waiting(true);
       else waiting(false);
       clockRef.current.setPlaying(true);
     };
-    const onPlaying = () => waiting(false);
-    const onWaiting = () => waiting(true);
+    const onPlaying = () => {
+      clearBufferWatch();
+      waiting(false);
+      markFirstSound(playLogRef.current);
+      armSilentCheck();
+    };
+    const onWaiting = () => {
+      waiting(true);
+      clearBufferWatch();
+      bufferWatchTimerRef.current = window.setTimeout(() => {
+        if (!dead && !el.paused && el.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) {
+          notePlayEvent(playLogRef.current, "buffer-watch-20s");
+          tryNextStream();
+        }
+      }, BUFFER_WATCH);
+    };
     const onPause = () => {
+      clearBufferWatch();
       waiting(false);
       useStore.getState().set({ playing: false });
       clockRef.current.setPlaying(false);
@@ -664,7 +1038,10 @@ export function YtEngine() {
       }
     };
     const onEnded = () => {
+      clearBufferWatch();
       stopTick();
+      wantPlayRef.current = false;
+      endPlayLog(playLogRef.current);
       useStore.getState().set({ playing: false });
       clockRef.current.setPlaying(false);
       try {
@@ -675,21 +1052,29 @@ export function YtEngine() {
       void playNext();
     };
     const onError = () => {
-      if (!dead) tryNextStream();
+      if (!dead && !useHlsJs) {
+        notePlayEvent(playLogRef.current, "video-element-error");
+        tryNextStream();
+      }
     };
     el.addEventListener("loadedmetadata", onMeta);
+    el.addEventListener("canplay", onCanPlay);
     el.addEventListener("play", onPlay);
     el.addEventListener("playing", onPlaying);
     el.addEventListener("waiting", onWaiting);
     el.addEventListener("pause", onPause);
     el.addEventListener("ended", onEnded);
     el.addEventListener("error", onError);
-    el.load();
     return () => {
       dead = true;
+      clearBufferWatch();
       if (streamStallTimerRef.current) window.clearTimeout(streamStallTimerRef.current);
+      if (silentCheckTimer) window.clearTimeout(silentCheckTimer);
+      if (expiryTimer) window.clearInterval(expiryTimer);
       offVol();
+      destroyHls();
       el.removeEventListener("loadedmetadata", onMeta);
+      el.removeEventListener("canplay", onCanPlay);
       el.removeEventListener("play", onPlay);
       el.removeEventListener("playing", onPlaying);
       el.removeEventListener("waiting", onWaiting);
@@ -706,7 +1091,7 @@ export function YtEngine() {
     };
   }, [active, native?.url, current?.id]);
 
-  // 建播放器 / loadVideoById 换片；优先消费 kick（点击同步投递，早于单集页）
+  // 建播放器 / 直连优先判断 / embed 回退
   useEffect(() => {
     if (native || streamGaveUpRef.current) return;
     const fromKick = kick && kick.gen !== lastKickGen.current;
@@ -729,12 +1114,20 @@ export function YtEngine() {
 
     const wantPlayNow =
       (fromKick && !!kick?.play) || useStore.getState().playWhenReady === epId;
+    if (wantPlayNow) wantPlayRef.current = true;
 
-    // macOS：WebKit 可播 HLS 时优先直连自适应高清，对齐原站清晰度；失败再走 embed
-    if (canNativeHls() && !preferEmbedRef.current && !resolvingStreamRef.current) {
+    // 优先直连场景：本地缓存存在 / 纯音频壳 / macOS 原生 HLS / hls.js 可用且无禁用 / 最近 embed 失败
+    const hasLocal = !shell && !!useOffline.getState().videoCached[vid];
+    const preferDirect =
+      hasLocal ||
+      shell ||
+      Date.now() < embedBlockedUntil ||
+      ((canNativeHls() || Hls.isSupported()) && !preferEmbedRef.current);
+
+    if (preferDirect && !resolvingStreamRef.current) {
       const s = useStore.getState();
       const wantStream =
-        wantPlayNow || s.playing || !!s.loadingSince || s.playWhenReady === epId;
+        hasLocal || shell || wantPlayNow || s.playing || !!s.loadingSince || s.playWhenReady === epId;
       if (wantStream) {
         videoIdRef.current = vid;
         void fallbackToStream("", true);
@@ -749,6 +1142,7 @@ export function YtEngine() {
         hardStopYt();
         return;
       }
+      useYtUi.setState({ streamSource: "embed" });
       applyYtPlayerVolume(p);
       hideYouTubeCaptions(p);
       clockRef.current.reset(startAt > 0 ? startAt : useStore.getState().time || 0);
@@ -866,9 +1260,19 @@ export function YtEngine() {
                 switchingRef.current = false;
                 clearEmbedTimers();
                 waiting(false);
+                markFirstSound(playLogRef.current);
                 useStore.getState().set({ playing: true });
                 clockRef.current.setPlaying(true);
                 startTickYt(e.target, cur.id);
+                // 稳播 6s 后后台静默预热直连地址
+                if (!prewarmTimerRef.current) {
+                  prewarmTimerRef.current = window.setTimeout(() => {
+                    prewarmTimerRef.current = undefined;
+                    if (!usingNativeRef.current && cur.videoId) {
+                      void api.youtubeStream(cur.videoId, canNativeHls() ? "native-hls" : "proxy-hls").catch(() => {});
+                    }
+                  }, PREWARM_AFTER);
+                }
               } else if (e.data === window.YT.PlayerState.CUED) {
                 switchingRef.current = false;
                 waiting(false);
@@ -890,13 +1294,13 @@ export function YtEngine() {
               } else if (e.data === window.YT.PlayerState.ENDED) {
                 if (switchingRef.current) return;
                 stopTick();
+                endPlayLog(playLogRef.current);
                 useStore.getState().set({ playing: false });
                 clockRef.current.setPlaying(false);
                 try {
                   flushProgress(
                     cur,
-                    toContent(currentMap(cur.id), e.target.getDuration() || useStore.getState().time)
-                      .at,
+                    toContent(currentMap(cur.id), e.target.getDuration() || useStore.getState().time).at,
                   );
                 } catch {
                   /* ignore */
@@ -928,14 +1332,15 @@ export function YtEngine() {
       clearEmbedTimers();
       unsubVol();
     };
-  }, [active, videoId, current?.id, kick?.gen, native, embedKick]);
+  }, [active, videoId, current?.id, kick?.gen, native, embedKick, shell]);
 
   useEffect(() => {
     if (!active || !playWhenReady || !current || playWhenReady !== current.id) return;
+    wantPlayRef.current = true;
     if (native) {
       const el = videoRef.current;
       if (!el) return;
-      void el.play().catch(() => {});
+      tryPlayNative(el);
       useStore.getState().set({ playWhenReady: null });
       return;
     }
@@ -969,6 +1374,7 @@ export function YtEngine() {
     return () => {
       clearEmbedTimers();
       stopTick();
+      destroyHls();
       if (handleRef.current) {
         withdrawPlayer(handleRef.current);
         handleRef.current = null;

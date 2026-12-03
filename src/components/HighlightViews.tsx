@@ -6,8 +6,10 @@
  */
 import { useEffect, useMemo, useState } from "react";
 import {
+  AlertTriangle,
   Check,
   Copy,
+  Download,
   Layers,
   Loader2,
   Play,
@@ -16,10 +18,10 @@ import {
   Sparkles,
   Square,
 } from "lucide-react";
-import { api, errText, type Episode, type Segment } from "../lib/api";
+import { api, errText, type Episode, type PreparedClip, type Segment } from "../lib/api";
 import { clock } from "../lib/format";
 import { writeClipboardText } from "../lib/clipboard";
-import { useT } from "../lib/i18n";
+import { tNow, useT } from "../lib/i18n";
 import {
   buildPlatformPost,
   clearHighlightsError,
@@ -29,10 +31,31 @@ import {
   previewEpisodeRange,
   runHighlights,
   saveClipCopy,
+  saveClipExport,
   stopHighlights,
+  transcriptSignature,
   useHighlights,
   type HighlightClip,
 } from "../lib/highlights";
+import { showName } from "../lib/picks";
+import { currentMap, toPlay } from "../lib/timemap";
+import {
+  buildClipCues,
+  canvasToPngBase64,
+  clipGeometry,
+  fromOldLayout,
+  renderCueBand,
+  renderStaticOverlay,
+  type CardBg,
+  type CardCrop,
+  type ClipAspect,
+  type ClipFit,
+  type ClipLayout,
+  type ClipVisualConfig,
+  type SubContent,
+  type SubOrder,
+  type SubStyleId,
+} from "../lib/videoClipCanvas";
 import { useStore } from "../store";
 import { openVideoClipDialog } from "./VideoClipDialog";
 
@@ -76,6 +99,7 @@ export function HighlightsPanel({
 }) {
   const t = useT();
   const bundle = useHighlights((s) => s.bundles[ep.id]);
+  const streaming = useHighlights((s) => s.streaming[ep.id]);
   const loading = useHighlights((s) => !!s.loading[ep.id]);
   const progress = useHighlights((s) => s.progress[ep.id]);
   const error = useHighlights((s) => s.error[ep.id]);
@@ -89,17 +113,26 @@ export function HighlightsPanel({
   const [copying, setCopying] = useState<string | null>(null);
   const [picking, setPicking] = useState(false);
   const [picked, setPicked] = useState<string[]>([]);
+  const [batchState, setBatchState] = useState<{ done: number; total: number; current: string } | null>(null);
 
   useEffect(() => {
     void loadHighlights(ep.id);
   }, [ep.id]);
   useClipWarm(ep, segments);
 
+  const liveList = loading && streaming?.length ? streaming : bundle?.clips ?? [];
+  const stale =
+    !loading &&
+    !!bundle?.clips.length &&
+    !!bundle.transcriptSig &&
+    segments.length > 0 &&
+    bundle.transcriptSig !== transcriptSignature(segments);
+
   const clips = useMemo(() => {
-    const list = bundle?.clips ?? [];
+    const list = liveList;
     if (sortBy === "time") return [...list].sort((a, b) => a.start - b.start);
     return [...list].sort((a, b) => b.score - a.score || a.start - b.start);
-  }, [bundle, sortBy]);
+  }, [liveList, sortBy]);
 
   const startRun = (customIntent?: string) => {
     clearHighlightsError(ep.id);
@@ -170,7 +203,149 @@ export function HighlightsPanel({
     openMontage(out.map((c) => c.id));
   };
 
-  if (loading) {
+  const batchExport = async (ids: string[]) => {
+    const chosen = (bundle?.clips ?? []).filter((c) => ids.includes(c.id));
+    if (!chosen.length || batchState) return;
+    setPicking(false);
+    setPicked([]);
+
+    let prefs: {
+      layout?: ClipLayout;
+      aspect?: ClipAspect;
+      fit?: ClipFit;
+      cardCrop?: CardCrop;
+      cardBg?: CardBg;
+      subStyle?: SubStyleId;
+      subLang?: SubContent;
+      subOrder?: SubOrder;
+      subScale?: number;
+      subLift?: number;
+      speed?: number;
+      showTitle?: boolean;
+      showSource?: boolean;
+      watermark?: boolean;
+      brandText?: string;
+    } = {};
+    try {
+      prefs = JSON.parse(localStorage.getItem("subpodcast.vclip") ?? "{}");
+    } catch {
+      /* ignore */
+    }
+    const aspect = prefs.aspect ?? fromOldLayout(prefs.layout).aspect;
+    const fit = prefs.fit ?? fromOldLayout(prefs.layout).fit;
+    const cardCrop: CardCrop = prefs.cardCrop ?? "4:3";
+    const cardBg: CardBg = prefs.cardBg ?? "blur";
+    const subStyle: SubStyleId = prefs.subStyle ?? "cinema";
+    const hasZh = !!zh?.some((x) => !!x?.trim());
+    const subLang: SubContent = hasZh ? (prefs.subLang ?? "bilingual") : "original";
+    const subOrder: SubOrder = prefs.subOrder ?? "zh-orig";
+    const speed = prefs.speed ?? 1;
+    const exportDir = useStore.getState().settings.clipExportDir ?? "";
+    const showDisplay = ep.showTitle ? showName(ep.showTitle) : "";
+
+    const prepOne = async (c: HighlightClip): Promise<PreparedClip> => {
+      const a = Math.max(0, (segments[c.startIdx]?.start ?? c.start) - 0.25);
+      const b = Math.max(a + 1, (segments[c.endIdx]?.end ?? c.end) + 0.4);
+      const jid = `batch-prep-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      if (ep.videoId) return api.videoClipPrepare(jid, ep.videoId, a, b);
+      const tmap = currentMap(ep.id);
+      const pa = tmap ? toPlay(tmap, a) : a;
+      const pb = tmap ? Math.max(pa + 0.5, toPlay(tmap, b)) : b;
+      return api.videoClipPrepareAudio(jid, ep.id, pa, pb);
+    };
+
+    // 2 路流水线并发：渲染第 i 段时提前准备第 i+1 段
+    let nextPrep: Promise<PreparedClip> | null = prepOne(chosen[0]);
+    let okCount = 0;
+    let lastPath = "";
+    try {
+      for (let i = 0; i < chosen.length; i++) {
+        const c = chosen[i];
+        setBatchState({ done: i, total: chosen.length, current: c.title });
+        const curPrepPromise = nextPrep!;
+        nextPrep = i + 1 < chosen.length ? prepOne(chosen[i + 1]) : null;
+        try {
+          const prep = await curPrepPromise;
+          const a = Math.max(0, (segments[c.startIdx]?.start ?? c.start) - 0.25);
+          const b = Math.max(a + 1, (segments[c.endIdx]?.end ?? c.end) + 0.4);
+          const geo = clipGeometry(aspect, fit, prep.width, prep.height, cardCrop, true);
+          const cfg: ClipVisualConfig = {
+            geo,
+            cardBg,
+            subStyle,
+            subLang,
+            subOrder,
+            showTitle: prefs.showTitle ?? true,
+            title: c.title,
+            showSource: prefs.showSource ?? true,
+            showName: showDisplay,
+            episodeTitle: ep.title,
+            brandText: prefs.brandText ?? "",
+            watermark: prefs.watermark ?? true,
+            liftForBurnedSub: prep.hasBurnedSubtitles,
+            subScale: prefs.subScale ?? 1,
+            subLift: prefs.subLift ?? 0,
+          };
+          const staticCanvas = renderStaticOverlay(cfg);
+          const cues = buildClipCues(segments, zh ?? [], c.startIdx, c.endIdx, a, b, subLang, undefined, geo.W > geo.H ? 18 : 14);
+          const renderedCues = cues.map((cue) => {
+            const band = renderCueBand(cue, cfg);
+            return {
+              start: cue.start / speed,
+              end: cue.end / speed,
+              x: band.x,
+              y: band.y,
+              pngBase64: canvasToPngBase64(band.canvas),
+            };
+          });
+          const safeTitle = (c.title || ep.title).replace(/[\\/:*?"<>|]+/g, " ").trim().slice(0, 60);
+          const rjid = `batch-render-${Date.now()}-${i}`;
+          const res = await api.videoClipRender(rjid, {
+            rawPath: prep.path,
+            outputDir: exportDir || null,
+            defaultName: `${safeTitle} (${clock(a).replace(/:/g, "-")})`,
+            layout: "frame",
+            frame: {
+              w: geo.W,
+              h: geo.H,
+              fit: geo.fit,
+              vx: geo.video.x,
+              vy: geo.video.y,
+              vw: geo.video.w,
+              vh: geo.video.h,
+              cropBox: geo.cropBox,
+            },
+            cardBg,
+            cropX: prep.subjectX ?? 0.5,
+            duration: prep.duration,
+            lead: prep.lead,
+            speed,
+            staticOverlayPng: staticCanvas ? canvasToPngBase64(staticCanvas) : null,
+            cues: renderedCues,
+            coverPng: null,
+            coverMode: "none",
+            embedThumbnail: false,
+            saveCoverSidecar: false,
+          });
+          okCount++;
+          lastPath = res.videoPath;
+          void saveClipExport(ep.id, c.id, { exportPath: res.videoPath });
+        } catch (err) {
+          notify(t("「{title}」导出失败：{err}", { title: c.title, err: errText(err) }));
+        }
+      }
+      if (okCount > 0) {
+        notify(
+          tNow("批量导出完成：共 {ok}/{total} 段", { ok: okCount, total: chosen.length }),
+          lastPath ? { label: t("打开文件夹"), run: () => void api.revealFile(lastPath).catch(() => {}) } : undefined,
+        );
+      }
+    } finally {
+      setBatchState(null);
+    }
+  };
+
+  if (loading && !clips.length) {
     const done = progress?.done ?? 0;
     const total = Math.max(1, progress?.total ?? 1);
     const pct = Math.round((done / total) * 100);
@@ -201,7 +376,7 @@ export function HighlightsPanel({
     );
   }
 
-  if (!bundle?.clips.length) {
+  if (!loading && !bundle?.clips.length) {
     return (
       <div className="hl-empty">
         <div className="hl-card-intro">
@@ -259,9 +434,50 @@ export function HighlightsPanel({
 
   return (
     <div className="hl-panel">
+      {loading && (
+        <div className="hl-stream-bar" role="status">
+          <Loader2 size={13} className="spin" />
+          <span className="small">
+            {t("正在继续扫描其余段落（{done}/{total}），已先展示 {n} 段高光", {
+              done: progress?.done ?? 0,
+              total: Math.max(1, progress?.total ?? 1),
+              n: clips.length,
+            })}
+          </span>
+          <span className="spacer" />
+          <button type="button" className="btn ghost sm" onClick={() => stopHighlights(ep.id)}>
+            <Square size={11} fill="currentColor" /> {t("停止")}
+          </button>
+        </div>
+      )}
+
+      {stale && (
+        <div className="hl-stale-bar">
+          <AlertTriangle size={13} />
+          <span className="small">{t("字幕已更新，当前高光位置可能存在偏差")}</span>
+          <span className="spacer" />
+          <button type="button" className="btn ghost sm" onClick={() => startRun()}>
+            <RefreshCw size={12} /> {t("重新提取")}
+          </button>
+        </div>
+      )}
+
+      {batchState && (
+        <div className="hl-stream-bar" role="status">
+          <Loader2 size={13} className="spin" />
+          <span className="small clamp1">
+            {t("批量导出 {done}/{total} · {title}", {
+              done: batchState.done + 1,
+              total: batchState.total,
+              title: batchState.current,
+            })}
+          </span>
+        </div>
+      )}
+
       <div className="hl-toolbar">
         <span className="muted small">
-          {t("共 {n} 段高光", { n: clips.length })}{bundle.intent ? ` · ${bundle.intent}` : ""}
+          {t("共 {n} 段高光", { n: clips.length })}{bundle?.intent ? ` · ${bundle.intent}` : ""}
         </span>
         <span className="spacer" />
         {(ep.videoId || ep.audioUrl) && clips.length > 1 && !picking && (
@@ -334,8 +550,17 @@ export function HighlightsPanel({
           </button>
           <button
             type="button"
+            className="btn sm"
+            disabled={!picked.length || !!batchState}
+            onClick={() => void batchExport(picked)}
+            title={t("按当前工作室样式批量导出各段独立 MP4")}
+          >
+            <Download size={12} /> {t("批量导出")}
+          </button>
+          <button
+            type="button"
             className="btn primary sm"
-            disabled={picked.length < 2}
+            disabled={picked.length < 2 || !!batchState}
             onClick={() => openMontage(picked)}
           >
             <Scissors size={12} /> {t("拼成视频")}

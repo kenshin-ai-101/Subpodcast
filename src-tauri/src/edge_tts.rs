@@ -6,10 +6,30 @@
 use anyhow::{anyhow, bail, Result};
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
+use once_cell::sync::Lazy;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Error, Message};
+
+/// 同时加载系统根证书与内置 WebPKI 根证书，使企业/本地代理 TLS 也能握手。
+static EDGE_TLS_CONFIG: Lazy<Arc<rustls::ClientConfig>> = Lazy::new(|| {
+    let mut roots = rustls::RootCertStore::empty();
+    let native = rustls_native_certs::load_native_certs();
+    for cert in native.certs {
+        let _ = roots.add(cert);
+    }
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("rustls protocol versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Arc::new(cfg)
+});
 
 const HOST: &str = "speech.platform.bing.com";
 const CLIENT_TOKEN: &str = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
@@ -118,14 +138,20 @@ async fn exchange(proxy: &str, voice: &str, text: &str, rate: f64) -> Result<Vec
         .ok()
         .and_then(Result::ok)
         .ok_or_else(|| anyhow!("无法连接 Edge 在线语音，请检查网络或代理"))?;
-    let (mut ws, _) = tokio_tungstenite::client_async_tls(request, transport)
-        .await
-        .map_err(|err| match err {
-            Error::Http(response) => {
-                anyhow!("Edge 连线失败（HTTP {}）", response.status().as_u16())
-            }
-            _ => anyhow!("Edge 在线语音握手失败"),
-        })?;
+    let connector = tokio_tungstenite::Connector::Rustls(EDGE_TLS_CONFIG.clone());
+    let (mut ws, _) = tokio_tungstenite::client_async_tls_with_config(
+        request,
+        transport,
+        None,
+        Some(connector),
+    )
+    .await
+    .map_err(|err| match err {
+        Error::Http(response) => {
+            anyhow!("Edge 连线失败（HTTP {}）", response.status().as_u16())
+        }
+        _ => anyhow!("Edge 在线语音握手失败"),
+    })?;
 
     let time =
         chrono::Utc::now().format("%a %b %d %Y %H:%M:%S GMT+0000 (Coordinated Universal Time)");

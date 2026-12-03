@@ -10,7 +10,7 @@ import { qaSystem, summaryPrompt, transcriptForModel } from "./ai";
 import { api, errText, type Episode } from "./api";
 import { tNow } from "./i18n";
 import { useJobs } from "./jobs";
-import { resolveChatModel } from "./modelResolve";
+import { resolveTaskModel, resolveTaskProvider } from "./modelResolve";
 import { useStore } from "../store";
 
 export interface GuideJob {
@@ -68,7 +68,7 @@ export async function ensureGuide(ep: Episode) {
 export async function runGuide(ep: Episode) {
   if (useGuides.getState()[ep.id]?.streaming != null) return;
   const settings = useStore.getState().settings;
-  const provider = settings.providers[settings.chatProvider];
+  const provider = resolveTaskProvider(settings, "guide");
   const transcript = useJobs.getState().transcripts[ep.id];
   const translation = useJobs.getState().translations[ep.id];
 
@@ -76,7 +76,7 @@ export async function runGuide(ep: Episode) {
     put(ep.id, { error: tNow("需要先有字幕才能生成导读"), needsSetup: false });
     return;
   }
-  const modelName = resolveChatModel(settings, provider);
+  const modelName = resolveTaskModel(settings, "guide", provider);
   if (!provider || !modelName) {
     put(ep.id, { error: tNow("请先在设置里选择模型"), needsSetup: true });
     return;
@@ -113,6 +113,7 @@ export async function runGuide(ep: Episode) {
       model: modelName,
       protocol: provider.protocol,
       stream: true,
+      thinkingMode: settings.thinkingMode,
       jobId,
       messages: [
         {

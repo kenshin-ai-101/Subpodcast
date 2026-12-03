@@ -114,6 +114,7 @@ export async function askChat(ep: Episode, history: ChatMessage[]) {
       model: modelName,
       protocol: provider.protocol,
       stream: true,
+      thinkingMode: settings.thinkingMode,
       jobId,
       messages: [
         { role: "system", content: qaSystem(ep.title, ep.showTitle ?? "", context, instruction) },

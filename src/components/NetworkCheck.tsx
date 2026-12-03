@@ -10,6 +10,7 @@ import { Check, Copy, Loader2, X } from "lucide-react";
 import { api, type NetCheck } from "../lib/api";
 import { writeClipboardText } from "../lib/clipboard";
 import { useT, tNow } from "../lib/i18n";
+import { formatPlaybackLog } from "../lib/playbackLog";
 import { IS_MAC } from "../lib/shortcuts";
 import { useStore } from "../store";
 
@@ -134,6 +135,15 @@ export function NetworkCheck() {
     }
   };
 
+  const copyPlayLog = async () => {
+    try {
+      await writeClipboardText(formatPlaybackLog());
+      notify(t("播放日志已复制，可以粘贴到反馈里"));
+    } catch {
+      notify(t("复制失败，请重试"));
+    }
+  };
+
   return (
     <div className="net-check" id="network">
       <div className="row-actions">
@@ -151,6 +161,9 @@ export function NetworkCheck() {
             <Copy size={13} /> {t("复制结果")}
           </button>
         )}
+        <button type="button" className="btn ghost sm" onClick={() => void copyPlayLog()}>
+          <Copy size={13} /> {t("复制播放日志")}
+        </button>
         {!rows && !busy && <span className="muted small">{t("视频加载不出来时，查一下是哪里不通")}</span>}
       </div>
       {verdict && <p className="net-verdict small">{verdict}</p>}

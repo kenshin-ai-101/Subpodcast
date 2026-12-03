@@ -68,6 +68,7 @@ async fn offline_audio_clip_smoke() {
         "https://example.com/unused.m4a",
         None,
         &[(0.5, 2.5)],
+        None,
         never.clone(),
         |_, _, _| {},
     )
@@ -83,6 +84,7 @@ async fn offline_audio_clip_smoke() {
         "https://example.com/unused.m4a",
         None,
         &[(0.5, 2.5)],
+        None,
         never,
         |_, _, _| {},
     )
@@ -152,10 +154,13 @@ async fn offline_pipeline_smoke() {
     assert!(stages.iter().any(|s| s == "trim"), "{stages:?}");
     assert!((clip.duration - 2.0).abs() < 0.2, "{}", clip.duration);
     assert_eq!((clip.width, clip.height, clip.lead), (640, 360, 0.0));
-    assert!(!clip.frames.is_empty() && clip.best_frame < clip.frames.len());
-    assert!(clip.frames[0].starts_with("data:image/jpeg;base64,"));
+    let analysis = analyze_prepared(&data, Path::new(&clip.path), clip.lead, clip.duration)
+        .await
+        .unwrap();
+    assert!(!analysis.frames.is_empty() && analysis.best_frame < analysis.frames.len());
+    assert!(analysis.frames[0].starts_with("data:image/jpeg;base64,"));
     let again = prepare_segment(&data, "smokevid", 1.0, 3.0, &never, |_, _, _| {}).await.unwrap();
-    assert!(again.cached && again.frames == clip.frames);
+    assert!(again.cached && again.frames == analysis.frames);
 
     let flash_out = data.join("flash.mp4");
     let mut flash = request(&clip.path, &flash_out, clip.duration);
@@ -163,6 +168,7 @@ async fn offline_pipeline_smoke() {
     flash.cues = vec![CueOverlay {
         start: 0.2,
         end: 1.5,
+        x: 0,
         y: 1320,
         png_base64: png(&bin, "color=c=yellow@0.7:s=1080x160,format=rgba"),
     }];
@@ -205,8 +211,8 @@ async fn live_youtube_section_and_montage() {
     .await
     .unwrap();
     eprintln!("{clip:?}", clip = (clip.width, clip.height, clip.duration, clip.lead, clip.has_burned_subtitles));
-    assert!((clip.duration - 9.0).abs() < 0.5 && !clip.frames.is_empty());
-    let m = prepare_montage(&data, "jNQXAC9IVRw", &[(1.0, 4.0), (8.0, 11.0)], &never, |_, _, _| {})
+    assert!((clip.duration - 9.0).abs() < 0.5);
+    let m = prepare_montage(&data, "jNQXAC9IVRw", &[(1.0, 4.0), (8.0, 11.0)], None, &never, |_, _, _| {})
         .await
         .unwrap();
     assert!((m.duration - 6.0).abs() < 0.5, "{}", m.duration);

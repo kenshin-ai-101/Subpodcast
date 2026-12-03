@@ -21,6 +21,8 @@ import {
   Plus,
   Search,
   Settings as Cog,
+  Sparkles,
+  StickyNote,
   X,
 } from "lucide-react";
 import { api, errText, type Show } from "../lib/api";
@@ -143,10 +145,15 @@ export function Sidebar() {
       <nav>
         {nav({ kind: "home" }, <Inbox size={16} />, t("首页"))}
         {nav({ kind: "discover" }, <Compass size={16} />, t("发现"))}
-        {nav({ kind: "recent" }, <Clock size={16} />, t("最近与收藏"))}
-        {nav({ kind: "stats" }, <ChartColumn size={16} />, t("收听统计"))}
+        {nav({ kind: "research" }, <Sparkles size={16} />, t("研究"))}
+      </nav>
+      {!rail && <p className="side-section-label">{t("资料库")}</p>}
+      <nav>
+        {nav({ kind: "notes" }, <StickyNote size={16} />, t("笔记"))}
         {(wordsNav || view.kind === "words") &&
           nav({ kind: "words" }, <BookMarked size={16} />, t("生词本"), due || undefined)}
+        {nav({ kind: "recent" }, <Clock size={16} />, t("最近与离线"))}
+        {nav({ kind: "stats" }, <ChartColumn size={16} />, t("收听统计"))}
       </nav>
       <div className="side-sep" />
       <div className="side-head">
@@ -240,7 +247,13 @@ export function Sidebar() {
                   {rail && activeShow && <span className="rail-dot" />}
                 </span>
                 <span className="show-title">{showName(s.title)}</span>
-                {n > 0 && <span className="show-count">{n}</span>}
+                {s.newCount && s.newCount > 0 ? (
+                  <span className="show-new-badge" title={t("{n} 期未读更新", { n: s.newCount })}>
+                    {s.newCount > 99 ? "99+" : s.newCount}
+                  </span>
+                ) : (
+                  n > 0 && <span className="show-count">{n}</span>
+                )}
               </button>
             );
           })}

@@ -17,6 +17,7 @@ export type CardCrop = "none" | "4:3" | "1:1";
 export type CardBg = "blur" | "night" | "paper";
 export type SubStyleId = "cinema" | "amber" | "pill";
 export type SubContent = "bilingual" | "original" | "translation";
+export type SubOrder = "zh-orig" | "orig-zh";
 export type ClipLayout = "landscape" | "portrait_card" | "portrait_fill";
 
 export interface ClipGeometry {
@@ -33,6 +34,8 @@ export interface ClipVisualConfig {
   cardBg: CardBg;
   subStyle: SubStyleId;
   subLang: SubContent;
+  /** 双语时的上下行顺序，默认译文在上。 */
+  subOrder?: SubOrder;
   showTitle: boolean;
   title: string;
   showSource: boolean;
@@ -41,7 +44,10 @@ export interface ClipVisualConfig {
   brandText: string;
   watermark: boolean;
   liftForBurnedSub: boolean;
+  /** 字幕字号缩放（0.6–1.8，默认 1）。 */
   subScale?: number;
+  /** 字幕垂直偏移（占画布高度比例，-0.25..+0.60，正值上移）。 */
+  subLift?: number;
 }
 
 export interface ClipCue {
@@ -53,6 +59,8 @@ export interface ClipCue {
 
 export interface RenderedCueBand {
   canvas: HTMLCanvasElement;
+  /** 紧凑裁剪后的水平起点（偶数像素）。 */
+  x: number;
   y: number;
 }
 
@@ -122,6 +130,58 @@ export function clipGeometry(
   };
 }
 
+/** 与 Rust videoclip::transition_duration 同规则，便于前端对齐转场后的字幕时钟。 */
+export function montageTransitionDuration(
+  transition: string | undefined,
+  partDurations: number[],
+): number {
+  if (!transition || transition === "none" || partDurations.length < 2) return 0;
+  const minDur = Math.min(...partDurations.map((d) => Math.max(0.1, d)));
+  const td = Math.min(0.5, minDur * 0.3);
+  return td < 0.08 ? 0 : td;
+}
+
+/** 根据词级时间戳把已拆好的短行精确对齐到原音频词边界；对不上时回落字符比例。 */
+function alignLinesToWords(
+  lines: string[],
+  seg: Segment,
+): { start: number; end: number }[] | null {
+  const words = seg.words;
+  if (!words?.length || lines.length <= 1) return null;
+  const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+  const wNorms = words.map((w) => norm(w.w));
+  const out: { start: number; end: number }[] = [];
+  let cursor = 0;
+
+  for (let li = 0; li < lines.length; li++) {
+    const target = norm(lines[li]);
+    if (!target) {
+      const prevEnd = out[out.length - 1]?.end ?? seg.start;
+      out.push({ start: prevEnd, end: prevEnd });
+      continue;
+    }
+    const startIdx = cursor;
+    let built = "";
+    while (cursor < words.length && built.length < target.length) {
+      built += wNorms[cursor];
+      cursor++;
+    }
+    const endIdx = Math.max(startIdx, cursor - 1);
+    const s = words[Math.min(startIdx, words.length - 1)]?.s ?? seg.start;
+    const e = words[Math.min(endIdx, words.length - 1)]?.e ?? seg.end;
+    out.push({ start: s, end: Math.max(s + 0.06, e) });
+  }
+  if (out.length !== lines.length) return null;
+  // 保障首尾落回句边界且单调不倒退
+  out[0].start = Math.min(out[0].start, seg.start + 0.25);
+  out[out.length - 1].end = Math.max(out[out.length - 1].end, seg.end - 0.25);
+  for (let i = 1; i < out.length; i++) {
+    if (out[i].start < out[i - 1].end) out[i].start = out[i - 1].end;
+    if (out[i].end < out[i].start + 0.06) out[i].end = out[i].start + 0.06;
+  }
+  return out;
+}
+
 export function buildClipCues(
   segments: Segment[],
   zhOverrides: (string | null | undefined)[],
@@ -132,10 +192,12 @@ export function buildClipCues(
   content: SubContent,
   lineBreaks?: Record<number, string[]>,
   maxCjk = 14,
+  hiddenIdx?: ReadonlySet<number>,
 ): ClipCue[] {
   const dur = Math.max(0.5, clipEnd - clipStart);
   const raw: ClipCue[] = [];
   for (let i = startIdx; i <= endIdx; i++) {
+    if (hiddenIdx?.has(i)) continue;
     const seg = segments[i];
     if (!seg) continue;
     const orig = seg.text.trim();
@@ -146,12 +208,17 @@ export function buildClipCues(
     const lines = model && sameChars(model, lead) ? model : shortLines(lead, maxCjk);
     if (!lines.length) continue;
     const second = content === "bilingual" && tr && lead === orig ? splitInto(tr, lines.length) : [];
+    const wordSpans = lead === orig ? alignLinesToWords(lines, seg) : null;
     const total = lines.reduce((n, l) => n + l.length, 0) || 1;
     let acc = 0;
     lines.forEach((line, k) => {
-      const s = seg.start + (seg.end - seg.start) * (acc / total);
+      const s = wordSpans
+        ? wordSpans[k].start
+        : seg.start + (seg.end - seg.start) * (acc / total);
       acc += line.length;
-      const e = seg.start + (seg.end - seg.start) * (acc / total);
+      const e = wordSpans
+        ? wordSpans[k].end
+        : seg.start + (seg.end - seg.start) * (acc / total);
       const isZhLead = lead === tr;
       raw.push({ start: s, end: e, orig: isZhLead ? "" : line, zh: isZhLead ? line : second[k] || undefined });
     });
@@ -379,58 +446,112 @@ export function renderCueBand(cue: Pick<ClipCue, "orig" | "zh">, config: ClipVis
   const { W, H, video, vertical } = geo;
   const unit = Math.min(W, H) / 1080;
   const card = geo.fit === "card";
-  const scale = (W > H ? 1.12 : 1) * (config.subScale ?? 1);
-  const zhSize = Math.round((card ? 54 : 60) * unit * scale);
-  const origSize = Math.round((card ? 34 : 38) * unit * scale);
-  const zhLH = Math.round(zhSize * 1.3);
-  const origLH = Math.round(origSize * 1.34);
+  const subScale = Math.max(0.6, Math.min(1.8, config.subScale ?? 1));
+  const scale = (W > H ? 1.12 : 1) * subScale;
+  const primarySize = Math.round((card ? 54 : 60) * unit * scale);
+  const secondarySize = Math.round((card ? 34 : 38) * unit * scale);
+  const primaryLH = Math.round(primarySize * 1.3);
+  const secondaryLH = Math.round(secondarySize * 1.34);
   const padX = Math.round(60 * unit);
   const maxTextW = W - padX * 2;
 
-  const probe = document.createElement("canvas").getContext("2d")!;
-  probe.font = `700 ${zhSize}px ${SANS}`;
-  const zhLines = config.subLang !== "original" && cue.zh ? wrapText(probe, cue.zh, maxTextW, 2) : [];
-  probe.font = `500 ${origSize}px ${SANS}`;
-  const origLines =
-    (config.subLang !== "translation" || !zhLines.length) && cue.orig
-      ? wrapText(probe, cue.orig, maxTextW, 2)
-      : [];
+  const wantZh = config.subLang !== "original" && !!cue.zh?.trim();
+  const wantOrig = (config.subLang !== "translation" || !wantZh) && !!cue.orig?.trim();
+  const order: SubOrder = config.subOrder ?? "zh-orig";
 
-  const gap = zhLines.length && origLines.length ? Math.round(8 * unit) : 0;
-  const textH = zhLines.length * zhLH + gap + origLines.length * origLH;
-  const padY = Math.round((config.subStyle === "pill" ? 22 : 14) * unit);
-  const bandH = Math.max(Math.round(70 * unit), textH + padY * 2);
+  // 决定主轨（大字、暖金/主色）与副轨（小字、辅色）：
+  // 只有单语（如纯中文原声无译文，或仅原文模式）时，该唯一轨道即为主轨，修复单语/纯中文暖金失效问题。
+  let primaryText = "";
+  let secondaryText = "";
+  if (wantZh && wantOrig) {
+    if (order === "orig-zh") {
+      primaryText = cue.orig.trim();
+      secondaryText = cue.zh!.trim();
+    } else {
+      primaryText = cue.zh!.trim();
+      secondaryText = cue.orig.trim();
+    }
+  } else if (wantZh) {
+    primaryText = cue.zh!.trim();
+  } else if (wantOrig) {
+    primaryText = cue.orig.trim();
+  }
+
+  const probe = document.createElement("canvas").getContext("2d")!;
+  probe.font = `700 ${primarySize}px ${SANS}`;
+  const primaryLines = primaryText ? wrapText(probe, primaryText, maxTextW, 2) : [];
+  probe.font = `500 ${secondarySize}px ${SANS}`;
+  const secondaryLines = secondaryText ? wrapText(probe, secondaryText, maxTextW, 2) : [];
+
+  const gap = primaryLines.length && secondaryLines.length ? Math.round(8 * unit) : 0;
+  const textH = primaryLines.length * primaryLH + gap + secondaryLines.length * secondaryLH;
+  const padY = Math.round((config.subStyle === "pill" ? 22 : 16) * unit);
+  const bandH = even(Math.max(Math.round(70 * unit), textH + padY * 2));
+
+  let maxLineW = 0;
+  probe.font = `700 ${primarySize}px ${SANS}`;
+  for (const ln of primaryLines) maxLineW = Math.max(maxLineW, probe.measureText(ln).width);
+  probe.font = `500 ${secondarySize}px ${SANS}`;
+  for (const ln of secondaryLines) maxLineW = Math.max(maxLineW, probe.measureText(ln).width);
+
+  const pillPadX = Math.round(30 * unit);
+  const strokePad = Math.round(18 * unit);
+  const rawBandW =
+    maxLineW > 0
+      ? Math.min(W, Math.ceil(maxLineW + (config.subStyle === "pill" ? pillPadX * 2 + 12 * unit : strokePad * 2)))
+      : Math.min(W, Math.round(120 * unit));
+  const bandW = even(Math.max(2, rawBandW));
+  const bandX = even(Math.max(0, (W - bandW) / 2));
+
+  // 先计算垂直位置 y（含用户拖拽 subLift），以便纸白底上拖到暗画面时自动切换高对比描边配色
+  let baseY: number;
+  if (card) {
+    const below = H - (video.y + video.h);
+    baseY =
+      below >= bandH + 40 * unit
+        ? video.y + video.h + Math.round(36 * unit)
+        : video.y + video.h - bandH - Math.round(24 * unit);
+  } else {
+    const safe = vertical ? H * 0.2 : H * 0.07;
+    baseY = Math.round(
+      H - safe - bandH - (config.liftForBurnedSub ? H * (vertical ? 0.06 : 0.12) : 0),
+    );
+  }
+  const lift = Math.max(-0.25, Math.min(0.6, config.subLift ?? 0));
+  const y = even(Math.max(0, Math.min(H - bandH, baseY - Math.round(lift * H))));
+  const centerY = y + bandH / 2;
+  const overlapsVideo = card && centerY >= video.y && centerY <= video.y + video.h;
+  const paper = card && config.cardBg === "paper" && !overlapsVideo;
 
   const c = document.createElement("canvas");
-  c.width = W;
+  c.width = bandW;
   c.height = bandH;
   const g = c.getContext("2d")!;
   g.textBaseline = "alphabetic";
-  let maxLineW = 0;
-  g.font = `700 ${zhSize}px ${SANS}`;
-  for (const ln of zhLines) maxLineW = Math.max(maxLineW, g.measureText(ln).width);
-  g.font = `500 ${origSize}px ${SANS}`;
-  for (const ln of origLines) maxLineW = Math.max(maxLineW, g.measureText(ln).width);
 
-  const paper = card && config.cardBg === "paper";
   const boxTop = Math.round((bandH - textH) / 2);
   if (config.subStyle === "pill" && maxLineW > 0) {
-    const px = Math.round(30 * unit);
     const py = Math.round(14 * unit);
-    const pw = Math.min(W - padX, maxLineW + px * 2);
+    const pw = Math.min(bandW - Math.round(4 * unit), maxLineW + pillPadX * 2);
     g.fillStyle = paper ? "rgba(255,255,255,0.94)" : "rgba(14,14,18,0.78)";
-    roundRectPath(g, (W - pw) / 2, boxTop - py, pw, textH + py * 2, Math.round(18 * unit));
+    roundRectPath(g, (bandW - pw) / 2, boxTop - py, pw, textH + py * 2, Math.round(18 * unit));
     g.fill();
   }
-  const zhColor = paper
+
+  const primaryColor = paper
     ? config.subStyle === "amber"
       ? "#b45309"
       : "#141416"
     : config.subStyle === "amber"
       ? "#ffd84d"
       : "#ffffff";
-  const origColor = paper ? "#52525b" : config.subStyle === "amber" ? "#ffffff" : "#ececef";
+  const secondaryColor = paper
+    ? "#52525b"
+    : config.subStyle === "amber"
+      ? "#ffffff"
+      : "#ececef";
   const outline = config.subStyle !== "pill" && !paper;
+
   let curY = boxTop;
   const line = (
     ln: string,
@@ -441,7 +562,7 @@ export function renderCueBand(cue: Pick<ClipCue, "orig" | "zh">, config: ClipVis
     lh: number,
   ) => {
     g.font = `${weight} ${size}px ${SANS}`;
-    const x = (W - g.measureText(ln).width) / 2;
+    const x = (bandW - g.measureText(ln).width) / 2;
     const base = curY + size * 0.92;
     if (outline) {
       g.lineJoin = "round";
@@ -453,24 +574,11 @@ export function renderCueBand(cue: Pick<ClipCue, "orig" | "zh">, config: ClipVis
     g.fillText(ln, x, base);
     curY += lh;
   };
-  for (const ln of zhLines) line(ln, zhSize, 700, zhColor, 8, zhLH);
+  for (const ln of primaryLines) line(ln, primarySize, 700, primaryColor, 8, primaryLH);
   curY += gap;
-  for (const ln of origLines) line(ln, origSize, 500, origColor, 6, origLH);
+  for (const ln of secondaryLines) line(ln, secondarySize, 500, secondaryColor, 6, secondaryLH);
 
-  let y: number;
-  if (card) {
-    const below = H - (video.y + video.h);
-    y =
-      below >= bandH + 40 * unit
-        ? video.y + video.h + Math.round(36 * unit)
-        : video.y + video.h - bandH - Math.round(24 * unit);
-  } else {
-    const safe = vertical ? H * 0.2 : H * 0.07;
-    y = Math.round(
-      H - safe - bandH - (config.liftForBurnedSub ? H * (vertical ? 0.06 : 0.12) : 0),
-    );
-  }
-  return { canvas: c, y: Math.max(0, y) };
+  return { canvas: c, x: bandX, y };
 }
 
 export function canvasToPngBase64(canvas: HTMLCanvasElement): string {

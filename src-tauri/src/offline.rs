@@ -30,6 +30,273 @@ pub fn cache_dir(data: &Path) -> PathBuf {
     data.join("audio-cache")
 }
 
+/// 本地高清视频缓存目录（与 `work/clips/` 共享可配置 LRU 配额）。
+pub fn video_cache_dir(data: &Path) -> PathBuf {
+    data.join("video-cache")
+}
+
+/// 所有允许通过 `local_media_url` / `assetProtocol` 读取的媒体根目录清单。
+pub fn playable_roots(data: &Path) -> Vec<PathBuf> {
+    vec![
+        dir(data),
+        cache_dir(data),
+        video_cache_dir(data),
+        data.join("clips"),
+        data.join("work").join("clips"),
+        data.join("tts-cache"),
+    ]
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoCached {
+    pub video_id: String,
+    pub path: String,
+    pub bytes: u64,
+    pub saved_at: i64,
+}
+
+pub fn list_video_cache(data: &Path) -> Vec<VideoCached> {
+    let Ok(rd) = std::fs::read_dir(video_cache_dir(data)) else {
+        return Vec::new();
+    };
+    let mut out: Vec<VideoCached> = rd
+        .flatten()
+        .filter_map(|ent| {
+            let p = ent.path();
+            let id = p.file_stem()?.to_str()?;
+            let ext = p.extension()?.to_str()?;
+            if id.starts_with('.') || !ext.eq_ignore_ascii_case("mp4") {
+                return None;
+            }
+            let meta = std::fs::metadata(&p).ok().filter(|m| m.is_file())?;
+            let saved_at = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            Some(VideoCached {
+                video_id: id.to_string(),
+                path: p.to_string_lossy().into_owned(),
+                bytes: meta.len(),
+                saved_at,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| b.saved_at.cmp(&a.saved_at));
+    out
+}
+
+pub fn find_video_cache(data: &Path, video_id: &str) -> Option<VideoCached> {
+    let found = list_video_cache(data)
+        .into_iter()
+        .find(|v| v.video_id == video_id)?;
+    let _ = std::fs::File::options()
+        .write(true)
+        .open(&found.path)
+        .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+    Some(found)
+}
+
+pub fn remove_video_cache(data: &Path, video_id: &str) -> Result<()> {
+    if let Some(found) = list_video_cache(data)
+        .into_iter()
+        .find(|v| v.video_id == video_id)
+    {
+        std::fs::remove_file(found.path)?;
+    }
+    Ok(())
+}
+
+pub fn clear_video_cache(data: &Path) -> Result<()> {
+    let d = video_cache_dir(data);
+    if d.is_dir() {
+        std::fs::remove_dir_all(&d)?;
+    }
+    Ok(())
+}
+
+/// 按 LRU 联合裁剪 `video-cache/` 与 `work/clips/`，控制两者总占用 <= `limit_gb` GB（默认保留当前 `keep_id`）。
+pub fn trim_video_cache(data: &Path, limit_gb: f64, keep_id: Option<&str>) -> Result<u64> {
+    let cap_bytes = (limit_gb.clamp(0.5, 100.0) * 1024.0 * 1024.0 * 1024.0) as u64;
+    let mut entries: Vec<(PathBuf, u64, i64, bool)> = Vec::new();
+    for dir_p in [video_cache_dir(data), data.join("work").join("clips")] {
+        let Ok(rd) = std::fs::read_dir(&dir_p) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let Ok(meta) = ent.metadata() else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            if stem.starts_with('.') {
+                continue;
+            }
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let protected = keep_id.is_some_and(|k| stem == k);
+            entries.push((p, meta.len(), mtime, protected));
+        }
+    }
+    // 最旧的在前，优先淘汰
+    entries.sort_by_key(|x| x.2);
+    let mut total: u64 = entries.iter().map(|x| x.1).sum();
+    let mut freed = 0u64;
+    for (path, size, _, protected) in entries {
+        if total <= cap_bytes {
+            break;
+        }
+        if protected {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(size);
+            freed = freed.saturating_add(size);
+        }
+    }
+    Ok(freed)
+}
+
+/// 下载并合并 YouTube 本地 MP4 到 `video-cache/<video_id>.mp4`（支持指定最高分辨率与取消，自动 LRU 裁剪）。
+pub async fn cache_video(
+    data: &Path,
+    video_id: &str,
+    max_height: u32,
+    limit_gb: f64,
+    cancel: Arc<AtomicBool>,
+    mut on_progress: impl FnMut(f64) + Send + 'static,
+) -> Result<VideoCached> {
+    if let Some(hit) = find_video_cache(data, video_id) {
+        on_progress(1.0);
+        return Ok(hit);
+    }
+    let ytdlp = crate::ytdlp::ensure_ytdlp(data).await?;
+    let ffmpeg = crate::videoclip::ffmpeg::ensure(data, &cancel, |_, _| {}).await?;
+    let vdir = video_cache_dir(data);
+    tokio::fs::create_dir_all(&vdir).await?;
+    let tmp_dir = vdir.join(format!(".tmp-{video_id}-{}", uuid::Uuid::new_v4().simple()));
+    tokio::fs::create_dir_all(&tmp_dir).await?;
+
+    let h = max_height.clamp(360, 2160);
+    let fmt = format!(
+        "bestvideo[height<={h}][vcodec^=avc1][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<={h}][ext=mp4]+bestaudio[ext=m4a]/best[height<={h}][ext=mp4]/best[ext=mp4]"
+    );
+    let prog_cb = Arc::new(std::sync::Mutex::new(Box::new(on_progress)
+        as Box<dyn FnMut(f64) + Send>));
+
+    let dl_res = crate::ytdlp::with_bot_fallback(|extra| {
+        let (ytdlp, ffmpeg, tmp_dir, vid, fmt, cancel, prog_cb, extra) = (
+            ytdlp.clone(),
+            ffmpeg.clone(),
+            tmp_dir.clone(),
+            video_id.to_string(),
+            fmt.clone(),
+            cancel.clone(),
+            prog_cb.clone(),
+            extra.to_vec(),
+        );
+        async move {
+            use tokio::io::{AsyncBufReadExt, BufReader};
+            let out_tpl = tmp_dir.join(format!("{vid}.%(ext)s"));
+            let mut cmd = crate::ytdlp::ytdlp_command(&ytdlp);
+            cmd.args([
+                "-f",
+                &fmt,
+                "--merge-output-format",
+                "mp4",
+                "--no-playlist",
+                "--newline",
+                "--no-warnings",
+                "--ffmpeg-location",
+            ])
+            .arg(&ffmpeg)
+            .args(["-o"])
+            .arg(&out_tpl)
+            .args(&extra)
+            .arg(format!("https://www.youtube.com/watch?v={vid}"))
+            .kill_on_drop(true)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+
+            let mut child = cmd.spawn()?;
+            let mut stdout = BufReader::new(child.stdout.take().unwrap());
+            let stderr = child.stderr.take().unwrap();
+            let err_task = tokio::spawn(async move {
+                let mut reader = BufReader::new(stderr);
+                let mut picker = crate::ytdlp::StderrPicker::default();
+                let mut buf = Vec::new();
+                while reader.read_until(b'\n', &mut buf).await.unwrap_or(0) > 0 {
+                    picker.push_bytes(&buf);
+                    buf.clear();
+                }
+                picker.summary()
+            });
+            let mut buf = Vec::new();
+            loop {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = child.kill().await;
+                    return Err(anyhow!("已取消"));
+                }
+                buf.clear();
+                tokio::select! {
+                    n = stdout.read_until(b'\n', &mut buf) => {
+                        let n = n?;
+                        if n == 0 { break; }
+                        let line = String::from_utf8_lossy(&buf);
+                        if let Some(i) = line.find('%') {
+                            if let Some(ws) = line[..i].rfind(|c: char| c.is_ascii_whitespace() || c == ']') {
+                                if let Ok(pct) = line[ws + 1..i].trim().parse::<f64>() {
+                                    if let Ok(mut cb) = prog_cb.lock() {
+                                        cb((pct / 100.0).clamp(0.0, 0.98));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+                }
+            }
+            let status = child.wait().await?;
+            let err_summary = err_task.await.unwrap_or_default();
+            if !status.success() {
+                return Err(anyhow!(
+                    "缓存视频失败：{}",
+                    if err_summary.is_empty() { "yt-dlp 执行失败".into() } else { err_summary }
+                ));
+            }
+            let produced = tmp_dir.join(format!("{vid}.mp4"));
+            if !produced.is_file() {
+                return Err(anyhow!("视频合并未生成 MP4"));
+            }
+            Ok(produced)
+        }
+    })
+    .await;
+
+    let final_dest = vdir.join(format!("{video_id}.mp4"));
+    let res = match dl_res {
+        Ok(produced) => {
+            let _ = tokio::fs::remove_file(&final_dest).await;
+            tokio::fs::rename(&produced, &final_dest).await?;
+            let _ = trim_video_cache(data, limit_gb, Some(video_id));
+            if let Ok(mut cb) = prog_cb.lock() {
+                cb(1.0);
+            }
+            find_video_cache(data, video_id).ok_or_else(|| anyhow!("视频缓存读取失败"))
+        }
+        Err(err) => Err(err),
+    };
+    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+    res
+}
+
 const CACHE_CAP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 pub fn cache_path(data: &Path, episode_id: &str, url: &str) -> PathBuf {
@@ -123,6 +390,15 @@ pub fn clear_cached(data: &Path) -> Result<()> {
     let d = cache_dir(data);
     if d.is_dir() {
         std::fs::remove_dir_all(&d)?;
+    }
+    Ok(())
+}
+
+pub fn remove_cached(data: &Path, episode_id: &str) -> Result<()> {
+    for item in list_cached(data) {
+        if item.episode_id == episode_id {
+            let _ = std::fs::remove_file(&item.path);
+        }
     }
     Ok(())
 }
@@ -264,5 +540,31 @@ mod tests {
         clear_cached(&data).unwrap();
         assert!(find_cached(&data, "ep1").is_none());
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn tauri_conf_asset_scope_covers_all_playable_roots() {
+        let conf_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tauri.conf.json");
+        let raw = std::fs::read_to_string(conf_path).expect("read tauri.conf.json");
+        let v: serde_json::Value = serde_json::from_str(&raw).expect("parse tauri.conf.json");
+        let scopes: Vec<&str> = v["app"]["security"]["assetProtocol"]["scope"]
+            .as_array()
+            .expect("assetProtocol.scope")
+            .iter()
+            .filter_map(|s| s.as_str())
+            .collect();
+        let fake_data = Path::new("/tmp/Subpodcast");
+        for root in playable_roots(fake_data) {
+            let rel = root
+                .strip_prefix(fake_data)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let needle = format!("/{rel}/**/*");
+            assert!(
+                scopes.iter().any(|s| s.ends_with(&needle)),
+                "tauri.conf.json assetProtocol.scope missing {needle}; have {scopes:?}"
+            );
+        }
     }
 }

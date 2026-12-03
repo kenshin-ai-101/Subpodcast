@@ -58,6 +58,19 @@ pub fn open(path: &Path) -> Result<Connection> {
     if !has_heard {
         conn.execute_batch("ALTER TABLE episodes ADD COLUMN heard_at INTEGER NOT NULL DEFAULT 0;")?;
     }
+    // 节目未读计数基线：升级老库时回填当前时间，避免首次升级后出现数百条假未读
+    let has_seen_at: bool = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('shows') WHERE name='seen_at'",
+        [],
+        |r| r.get::<_, i64>(0),
+    )? > 0;
+    if !has_seen_at {
+        conn.execute_batch("ALTER TABLE shows ADD COLUMN seen_at INTEGER;")?;
+        conn.execute(
+            "UPDATE shows SET seen_at=?1 WHERE seen_at IS NULL",
+            [now_ms()],
+        )?;
+    }
     // schema 版本化迁移：补足高频排序索引，加速首页最近收听与全库按时间拉取
     let user_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
     if user_ver < 1 {
@@ -72,14 +85,42 @@ pub fn open(path: &Path) -> Result<Connection> {
 
 pub fn upsert_show(conn: &Connection, s: &Show) -> Result<()> {
     conn.execute(
-        "INSERT INTO shows(id,kind,title,author,cover,feed_url,link,description,updated_at)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+        "INSERT INTO shows(id,kind,title,author,cover,feed_url,link,description,updated_at,seen_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
          ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, title=excluded.title, author=excluded.author,
-         cover=COALESCE(excluded.cover, shows.cover), feed_url=excluded.feed_url, link=excluded.link,
-         description=excluded.description, updated_at=excluded.updated_at",
-        params![s.id, s.kind, s.title, s.author, s.cover, s.feed_url, s.link, s.description, s.updated_at],
+         cover=COALESCE(excluded.cover, shows.cover), feed_url=excluded.feed_url, link=COALESCE(excluded.link, shows.link),
+         description=COALESCE(excluded.description, shows.description), updated_at=excluded.updated_at",
+        params![
+            s.id,
+            s.kind,
+            s.title,
+            s.author,
+            s.cover,
+            s.feed_url,
+            s.link,
+            s.description,
+            s.updated_at,
+            now_ms()
+        ],
     )?;
     Ok(())
+}
+
+pub fn mark_show_seen(conn: &Connection, show_id: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE shows SET seen_at=?1 WHERE id=?2",
+        params![now_ms(), show_id],
+    )?;
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub fn find_episode_ids_by_video(conn: &Connection, video_id: &str) -> Result<Vec<String>> {
+    let mut st = conn.prepare("SELECT id FROM episodes WHERE video_id=?1")?;
+    let rows = st
+        .query_map([video_id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }
 
 pub fn upsert_episodes(conn: &mut Connection, eps: &[Episode]) -> Result<()> {
@@ -88,14 +129,17 @@ pub fn upsert_episodes(conn: &mut Connection, eps: &[Episode]) -> Result<()> {
         let mut st = tx.prepare(
             "INSERT INTO episodes(id,show_id,guid,title,published,duration,audio_url,video_id,link,cover,notes,transcript_url,transcript_type,deep)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
-             ON CONFLICT(id) DO UPDATE SET title=excluded.title, published=excluded.published,
+             ON CONFLICT(id) DO UPDATE SET title=excluded.title,
+             published=COALESCE(excluded.published, episodes.published),
              duration=COALESCE(excluded.duration, episodes.duration),
              audio_url=COALESCE(excluded.audio_url, episodes.audio_url),
              video_id=COALESCE(NULLIF(episodes.video_id, ''), excluded.video_id),
-             link=excluded.link, cover=COALESCE(excluded.cover, episodes.cover),
+             link=COALESCE(excluded.link, episodes.link),
+             cover=COALESCE(excluded.cover, episodes.cover),
              notes=COALESCE(excluded.notes, episodes.notes),
-             transcript_url=excluded.transcript_url, transcript_type=excluded.transcript_type,
-             deep=excluded.deep",
+             transcript_url=COALESCE(excluded.transcript_url, episodes.transcript_url),
+             transcript_type=COALESCE(excluded.transcript_type, episodes.transcript_type),
+             deep=MAX(episodes.deep, excluded.deep)",
         )?;
         for e in eps {
             st.execute(params![
@@ -115,11 +159,13 @@ pub fn sync_episodes(conn: &mut Connection, show_id: &str, eps: &[Episode]) -> R
         let mut st = tx.prepare(
             "INSERT INTO episodes(id,show_id,guid,title,published,duration,audio_url,video_id,link,cover,notes,transcript_url,transcript_type,deep)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
-             ON CONFLICT(id) DO UPDATE SET title=excluded.title, published=excluded.published,
+             ON CONFLICT(id) DO UPDATE SET title=excluded.title,
+             published=COALESCE(excluded.published, episodes.published),
              duration=COALESCE(excluded.duration, episodes.duration),
              audio_url=COALESCE(excluded.audio_url, episodes.audio_url),
              video_id=COALESCE(NULLIF(episodes.video_id, ''), excluded.video_id),
-             link=excluded.link, cover=COALESCE(excluded.cover, episodes.cover),
+             link=COALESCE(excluded.link, episodes.link),
+             cover=COALESCE(excluded.cover, episodes.cover),
              notes=COALESCE(excluded.notes, episodes.notes),
              transcript_url=excluded.transcript_url, transcript_type=excluded.transcript_type,
              deep=excluded.deep",
@@ -335,13 +381,15 @@ fn show_from(r: &rusqlite::Row) -> rusqlite::Result<Show> {
         description: r.get(7)?,
         updated_at: r.get(8)?,
         episode_count: r.get(9).unwrap_or(0),
+        new_count: r.get(10).unwrap_or(0),
     })
 }
 
 pub fn list_shows(conn: &Connection) -> Result<Vec<Show>> {
     let mut st = conn.prepare(
         "SELECT s.id,s.kind,s.title,s.author,s.cover,s.feed_url,s.link,s.description,s.updated_at,
-         (SELECT COUNT(*) FROM episodes e WHERE e.show_id=s.id)
+         (SELECT COUNT(*) FROM episodes e WHERE e.show_id=s.id),
+         (SELECT COUNT(*) FROM episodes e WHERE e.show_id=s.id AND e.progress <= 0 AND s.seen_at IS NOT NULL AND e.published IS NOT NULL AND e.published > s.seen_at)
          FROM shows s WHERE s.kind != 'single' ORDER BY s.title COLLATE NOCASE",
     )?;
     let rows = st.query_map([], show_from)?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -352,7 +400,8 @@ pub fn get_show(conn: &Connection, id: &str) -> Result<Option<Show>> {
     Ok(conn
         .query_row(
             "SELECT id,kind,title,author,cover,feed_url,link,description,updated_at,
-             (SELECT COUNT(*) FROM episodes e WHERE e.show_id=shows.id)
+             (SELECT COUNT(*) FROM episodes e WHERE e.show_id=shows.id),
+             (SELECT COUNT(*) FROM episodes e WHERE e.show_id=shows.id AND e.progress <= 0 AND shows.seen_at IS NOT NULL AND e.published IS NOT NULL AND e.published > shows.seen_at)
              FROM shows WHERE id=?1",
             [id],
             show_from,
@@ -526,9 +575,9 @@ pub fn save_transcript(conn: &Connection, t: &Transcript) -> Result<()> {
          ON CONFLICT(episode_id) DO UPDATE SET source=excluded.source, language=excluded.language, segments=excluded.segments, created_at=excluded.created_at",
         params![t.episode_id, t.source, t.language, segs, now_ms()],
     )?;
-    // 换字幕时清掉旧字幕派生的译文、声纹、时间映射、导读等缓存；保留问答/笔记/高光/音轨选择
+    // 换字幕时清掉旧字幕派生的译文、声纹、时间映射、导读等缓存；保留问答/笔记/高光/音轨选择/官方文档
     conn.execute(
-        "DELETE FROM blobs WHERE episode_id=?1 AND kind NOT IN ('chat','chat-archive','notes-full','ctx','deep-read','highlights','track-picked')",
+        "DELETE FROM blobs WHERE episode_id=?1 AND kind NOT IN ('chat','chat-archive','notes-full','ctx','deep-read','highlights','track-picked','official-doc','article','ai-quotes','ai-chapters')",
         [&t.episode_id],
     )?;
     Ok(())
@@ -671,6 +720,410 @@ pub fn listens_since(conn: &Connection, since: &str) -> Result<Vec<serde_json::V
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+#[derive(serde::Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryHit {
+    pub episode_id: String,
+    pub show_id: String,
+    pub show_title: String,
+    pub episode_title: String,
+    pub published: Option<i64>,
+    pub cover: Option<String>,
+    /// note | quote | summary | deep-read | article | official-doc | transcript | episode
+    pub kind: String,
+    pub snippet: String,
+    pub time: Option<f64>,
+    pub score: f64,
+}
+
+#[derive(serde::Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryStats {
+    pub shows: i64,
+    pub episodes: i64,
+    pub transcribed: i64,
+    pub notes: i64,
+    pub words: i64,
+    pub quotes: i64,
+    pub downloads: i64,
+    pub listened_seconds: f64,
+}
+
+fn build_search_terms(query: &str, extra_terms: Option<&[String]>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |raw: &str| {
+        let low = raw.trim().to_lowercase();
+        if low.chars().count() < 2 {
+            return;
+        }
+        if !out.contains(&low) {
+            out.push(low);
+        }
+    };
+    push(query);
+    for tok in query.split(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | '、' | ';' | '；' | '/' | '|')) {
+        push(tok);
+    }
+    if let Some(extra) = extra_terms {
+        for term in extra {
+            push(term);
+        }
+    }
+    out
+}
+
+fn score_text_snippet(haystack: &str, terms: &[String], full_query: &str, weight: f64) -> Option<(f64, String)> {
+    if haystack.trim().is_empty() || terms.is_empty() {
+        return None;
+    }
+    let low = haystack.to_lowercase();
+    let mut matched = 0usize;
+    let mut first_byte: Option<usize> = None;
+    let mut score = 0.0f64;
+
+    if !full_query.is_empty() {
+        if let Some(pos) = low.find(full_query) {
+            score += 3.0 * weight;
+            first_byte = Some(pos);
+            matched += 1;
+        }
+    }
+    for term in terms {
+        if let Some(pos) = low.find(term.as_str()) {
+            matched += 1;
+            score += weight * (1.0 + (term.chars().count().min(12) as f64) * 0.08);
+            first_byte = Some(first_byte.map_or(pos, |p| p.min(pos)));
+        }
+    }
+    if matched == 0 {
+        return None;
+    }
+    // 截取命中点附近的干净摘录（按 char 边界安全切片，避免多字节 UTF-8 panic）
+    let chars: Vec<(usize, char)> = haystack.char_indices().collect();
+    let target_byte = first_byte.unwrap_or(0);
+    let hit_char = chars
+        .iter()
+        .position(|(b, _)| *b >= target_byte)
+        .unwrap_or(0);
+    let c_start = hit_char.saturating_sub(42);
+    let c_end = (hit_char + 128).min(chars.len());
+    let b_start = chars.get(c_start).map(|(b, _)| *b).unwrap_or(0);
+    let b_end = chars.get(c_end).map(|(b, _)| *b).unwrap_or(haystack.len());
+    let mut snippet = haystack[b_start..b_end]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if c_start > 0 {
+        snippet = format!("…{snippet}");
+    }
+    if c_end < chars.len() {
+        snippet.push('…');
+    }
+    Some((score, snippet))
+}
+
+fn strip_html_quick(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().min(4096));
+    let mut in_tag = false;
+    for c in s.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// 跨节目资料库检索：覆盖个人笔记、AI 金句、导读、精读/长文、官方精校稿、双语字幕与单集标题/简介。
+pub fn search_library(
+    conn: &Connection,
+    query: &str,
+    limit: Option<usize>,
+    show_ids: Option<&[String]>,
+    since_ms: Option<i64>,
+    mode: Option<&str>,
+    extra_terms: Option<&[String]>,
+) -> Result<Vec<LibraryHit>> {
+    let q_low = query.trim().to_lowercase();
+    let terms = build_search_terms(query, extra_terms);
+    if terms.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cap = limit.unwrap_or(28).clamp(1, 80);
+    let mode = mode.unwrap_or("all");
+    let show_filter: Option<std::collections::HashSet<&str>> = show_ids
+        .filter(|v| !v.is_empty())
+        .map(|v| v.iter().map(String::as_str).collect());
+
+    struct EpMeta {
+        show_id: String,
+        show_title: String,
+        title: String,
+        published: Option<i64>,
+        cover: Option<String>,
+        notes: Option<String>,
+    }
+
+    let mut ep_map: std::collections::HashMap<String, EpMeta> = std::collections::HashMap::new();
+    {
+        let mut st = conn.prepare(
+            "SELECT e.id, e.show_id, COALESCE(s.title,''), e.title, e.published, COALESCE(e.cover, s.cover), e.notes
+             FROM episodes e LEFT JOIN shows s ON s.id = e.show_id",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                EpMeta {
+                    show_id: r.get(1)?,
+                    show_title: r.get(2)?,
+                    title: r.get(3)?,
+                    published: r.get(4)?,
+                    cover: r.get(5)?,
+                    notes: r.get(6)?,
+                },
+            ))
+        })?;
+        for row in rows.flatten() {
+            let (id, m) = row;
+            if let Some(ref f) = show_filter {
+                if !f.contains(m.show_id.as_str()) {
+                    continue;
+                }
+            }
+            if let Some(since) = since_ms {
+                if let Some(pub_ts) = m.published {
+                    // episodes.published 可能是秒或毫秒，统一换算成毫秒比较
+                    let pub_ms = if pub_ts < 10_000_000_000 { pub_ts * 1000 } else { pub_ts };
+                    if pub_ms < since {
+                        continue;
+                    }
+                }
+            }
+            ep_map.insert(id, m);
+        }
+    }
+
+    let mut hits: Vec<LibraryHit> = Vec::new();
+    let push_hit = |hits: &mut Vec<LibraryHit>,
+                    ep_id: &str,
+                    meta: &EpMeta,
+                    kind: &str,
+                    snippet: String,
+                    time: Option<f64>,
+                    score: f64| {
+        hits.push(LibraryHit {
+            episode_id: ep_id.to_string(),
+            show_id: meta.show_id.clone(),
+            show_title: meta.show_title.clone(),
+            episode_title: meta.title.clone(),
+            published: meta.published,
+            cover: meta.cover.clone(),
+            kind: kind.to_string(),
+            snippet,
+            time,
+            score,
+        });
+    };
+
+    // 1. 个人笔记（_app / notes）
+    if mode == "all" || mode == "notes" {
+        if let Ok(Some(raw)) = get_blob(conn, "_app", "notes") {
+            if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) {
+                for item in arr {
+                    let ep_id = item["episodeId"].as_str().unwrap_or("");
+                    let Some(meta) = ep_map.get(ep_id) else { continue };
+                    let combined = format!(
+                        "{} {} {}",
+                        item["quote"].as_str().unwrap_or(""),
+                        item["translation"].as_str().unwrap_or(""),
+                        item["memo"].as_str().unwrap_or("")
+                    );
+                    if let Some((sc, snip)) = score_text_snippet(&combined, &terms, &q_low, 2.2) {
+                        let t = item["time"].as_f64().or_else(|| item["start"].as_f64());
+                        push_hit(&mut hits, ep_id, meta, "note", snip, t, sc);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 单集 AI 金句 / 导读 / 精读 / 长文 / 官方精校稿
+    if mode == "all" || mode == "notes" {
+        let mut st = conn.prepare(
+            "SELECT episode_id, kind, data FROM blobs
+             WHERE kind IN ('ai-quotes', 'summary', 'deep-read', 'article', 'official-doc')",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        })?;
+        for (ep_id, kind, data) in rows.flatten() {
+            let Some(meta) = ep_map.get(&ep_id) else { continue };
+            if kind == "ai-quotes" {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&data) {
+                    let items = v
+                        .as_array()
+                        .or_else(|| v.get("items").and_then(|x| x.as_array()))
+                        .or_else(|| v.get("quotes").and_then(|x| x.as_array()));
+                    for q in items.into_iter().flatten() {
+                        let text = format!(
+                            "{} {} {}",
+                            q["zh"].as_str().unwrap_or(""),
+                            q["text"].as_str().unwrap_or(""),
+                            q["insight"].as_str().unwrap_or("")
+                        );
+                        if let Some((sc, snip)) = score_text_snippet(&text, &terms, &q_low, 1.9) {
+                            let t = q["start"].as_f64().or_else(|| q["time"].as_f64());
+                            push_hit(&mut hits, &ep_id, meta, "quote", snip, t, sc);
+                        }
+                    }
+                }
+                continue;
+            }
+            let plain = if kind == "deep-read" {
+                strip_html_quick(&data)
+            } else {
+                data
+            };
+            let weight = match kind.as_str() {
+                "summary" => 1.6,
+                "deep-read" | "article" => 1.5,
+                "official-doc" => 1.4,
+                _ => 1.2,
+            };
+            if let Some((sc, snip)) = score_text_snippet(&plain, &terms, &q_low, weight) {
+                push_hit(&mut hits, &ep_id, meta, &kind, snip, None, sc);
+            }
+        }
+    }
+
+    // 3. 双语字幕逐段检索（每集最多保留前 3 条最高分片段，防止单集刷屏）
+    if mode == "all" || mode == "transcripts" {
+        let mut zh_map: std::collections::HashMap<String, Vec<Option<String>>> =
+            std::collections::HashMap::new();
+        {
+            let mut st = conn.prepare("SELECT episode_id, data FROM blobs WHERE kind='zh'")?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for (ep_id, raw) in rows.flatten() {
+                if ep_map.contains_key(&ep_id) {
+                    if let Ok(items) = serde_json::from_str::<Vec<Option<String>>>(&raw) {
+                        zh_map.insert(ep_id, items);
+                    }
+                }
+            }
+        }
+        let mut st = conn.prepare("SELECT episode_id, segments FROM transcripts")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for (ep_id, seg_raw) in rows.flatten() {
+            let Some(meta) = ep_map.get(&ep_id) else { continue };
+            let Ok(segs) = serde_json::from_str::<Vec<Segment>>(&seg_raw) else { continue };
+            let zh = zh_map.get(&ep_id);
+            let mut per_ep: Vec<(f64, f64, String)> = Vec::new();
+            for (idx, seg) in segs.iter().enumerate() {
+                let tr = zh
+                    .and_then(|v| v.get(idx))
+                    .and_then(|o| o.as_deref())
+                    .unwrap_or("");
+                let combined = if tr.is_empty() {
+                    seg.text.clone()
+                } else {
+                    format!("{tr} — {}", seg.text)
+                };
+                if let Some((sc, snip)) = score_text_snippet(&combined, &terms, &q_low, 1.35) {
+                    per_ep.push((sc, seg.start, snip));
+                }
+            }
+            per_ep.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let mut kept_times: Vec<f64> = Vec::new();
+            for (sc, tm, snip) in per_ep {
+                if kept_times.iter().any(|t| (*t - tm).abs() < 20.0) {
+                    continue;
+                }
+                kept_times.push(tm);
+                push_hit(&mut hits, &ep_id, meta, "transcript", snip, Some(tm), sc);
+                if kept_times.len() >= 3 {
+                    break;
+                }
+            }
+        }
+    }
+
+    // 4. 单集标题与简介
+    if mode == "all" || mode == "episodes" {
+        for (ep_id, meta) in &ep_map {
+            let text = format!(
+                "{} {} {}",
+                meta.title,
+                meta.show_title,
+                meta.notes.as_deref().map(strip_html_quick).unwrap_or_default()
+            );
+            if let Some((sc, snip)) = score_text_snippet(&text, &terms, &q_low, 1.1) {
+                push_hit(&mut hits, ep_id, meta, "episode", snip, None, sc);
+            }
+        }
+    }
+
+    hits.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| b.published.unwrap_or(0).cmp(&a.published.unwrap_or(0)))
+    });
+    hits.truncate(cap);
+    Ok(hits)
+}
+
+/// 资料库聚合统计（节目数、单集数、已转写、个人笔记、生词、AI 金句、下载数与累计收听秒数）。
+pub fn library_stats(conn: &Connection, downloads: i64) -> Result<LibraryStats> {
+    let shows: i64 = conn.query_row("SELECT COUNT(*) FROM shows", [], |r| r.get(0))?;
+    let episodes: i64 = conn.query_row("SELECT COUNT(*) FROM episodes", [], |r| r.get(0))?;
+    let transcribed: i64 = conn.query_row("SELECT COUNT(*) FROM transcripts", [], |r| r.get(0))?;
+    let listened_seconds: f64 =
+        conn.query_row("SELECT COALESCE(SUM(seconds), 0) FROM listens", [], |r| r.get(0))?;
+    let notes = get_blob(conn, "_app", "notes")?
+        .and_then(|s| serde_json::from_str::<Vec<serde_json::Value>>(&s).ok())
+        .map(|v| v.len() as i64)
+        .unwrap_or(0);
+    let words = get_blob(conn, "_app", "words")?
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .map(|v| {
+            v.as_array()
+                .map(|a| a.len() as i64)
+                .or_else(|| v.as_object().map(|o| o.len() as i64))
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+    let mut quotes = 0i64;
+    {
+        let mut st = conn.prepare("SELECT data FROM blobs WHERE kind='ai-quotes'")?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+        for raw in rows.flatten() {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                let n = v
+                    .as_array()
+                    .or_else(|| v.get("items").and_then(|x| x.as_array()))
+                    .or_else(|| v.get("quotes").and_then(|x| x.as_array()))
+                    .map(|a| a.len() as i64)
+                    .unwrap_or(0);
+                quotes += n;
+            }
+        }
+    }
+    Ok(LibraryStats {
+        shows,
+        episodes,
+        transcribed,
+        notes,
+        words,
+        quotes,
+        downloads,
+        listened_seconds,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -776,6 +1229,58 @@ mod tests {
     }
 
     #[test]
+    fn upsert_preserves_published_and_link_and_tracks_new_count() {
+        let path = std::env::temp_dir().join(format!(
+            "subpodcast-seen-{}.db",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut conn = open(&path).unwrap();
+        let show = Show {
+            id: "s1".into(),
+            kind: "podcast".into(),
+            title: "Show 1".into(),
+            feed_url: "https://example.com/rss".into(),
+            updated_at: 100,
+            ..Default::default()
+        };
+        upsert_show(&conn, &show).unwrap();
+        let future_pub = now_ms() + 60_000;
+        let ep1 = Episode {
+            id: "e1".into(),
+            show_id: "s1".into(),
+            guid: "g1".into(),
+            title: "Ep 1".into(),
+            published: Some(future_pub),
+            link: Some("https://example.com/ep1".into()),
+            ..Default::default()
+        };
+        upsert_episodes(&mut conn, &[ep1]).unwrap();
+        // Partial upsert with None published & link must preserve existing values
+        let ep1_partial = Episode {
+            id: "e1".into(),
+            show_id: "s1".into(),
+            guid: "g1".into(),
+            title: "Ep 1 Updated".into(),
+            published: None,
+            link: None,
+            ..Default::default()
+        };
+        upsert_episodes(&mut conn, &[ep1_partial]).unwrap();
+        let loaded = get_episode(&conn, "e1").unwrap().unwrap();
+        assert_eq!(loaded.published, Some(future_pub));
+        assert_eq!(loaded.link.as_deref(), Some("https://example.com/ep1"));
+        let s = get_show(&conn, "s1").unwrap().unwrap();
+        assert_eq!(s.new_count, 1);
+        mark_show_seen(&conn, "s1").unwrap();
+        // Push seen_at beyond future_pub to assert seen clears new_count
+        conn.execute("UPDATE shows SET seen_at=?1 WHERE id='s1'", [future_pub + 1000])
+            .unwrap();
+        let s2 = get_show(&conn, "s1").unwrap().unwrap();
+        assert_eq!(s2.new_count, 0);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn data_version_bumps_on_external_connection_write() {
         let path = std::env::temp_dir().join(format!(
             "subpodcast-dataver-{}.db",
@@ -790,5 +1295,97 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("db-wal"));
         let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn search_library_and_stats_cover_notes_quotes_and_transcripts() {
+        let path = std::env::temp_dir().join(format!(
+            "subpodcast-search-{}.db",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut conn = open(&path).unwrap();
+        let show = Show {
+            id: "s1".into(),
+            kind: "podcast".into(),
+            title: "AI Engineering".into(),
+            author: None,
+            cover: None,
+            feed_url: "https://example.com/feed.xml".into(),
+            link: None,
+            description: None,
+            updated_at: 1,
+            episode_count: 1,
+            new_count: 0,
+        };
+        upsert_show(&conn, &show).unwrap();
+        let ep = Episode {
+            id: "e1".into(),
+            show_id: "s1".into(),
+            guid: "g1".into(),
+            title: "Agentic Coding Deep Dive".into(),
+            published: Some(1_730_000_000),
+            ..Default::default()
+        };
+        upsert_episodes(&mut conn, &[ep]).unwrap();
+        save_transcript(
+            &conn,
+            &Transcript {
+                episode_id: "e1".into(),
+                source: "whisper".into(),
+                language: "en".into(),
+                segments: vec![Segment::plain(
+                    42.5,
+                    48.0,
+                    "Context compaction keeps long agent sessions fast.".into(),
+                )],
+            },
+        )
+        .unwrap();
+        set_blob(
+            &conn,
+            "e1",
+            "zh",
+            r#"["上下文压缩让长会话代理保持高速。"]"#,
+        )
+        .unwrap();
+        set_blob(
+            &conn,
+            "_app",
+            "notes",
+            r#"[{"id":"n1","episodeId":"e1","quote":"Context compaction","memo":"核心架构洞察","time":42.5}]"#,
+        )
+        .unwrap();
+        set_blob(
+            &conn,
+            "e1",
+            "ai-quotes",
+            r#"{"quotes":[{"text":"Compaction is memory hygiene","zh":"压缩即记忆卫生","start":42.5}]}"#,
+        )
+        .unwrap();
+
+        let hits = search_library(
+            &conn,
+            "上下文压缩",
+            Some(10),
+            None,
+            None,
+            None,
+            Some(&["compaction".into()]),
+        )
+        .unwrap();
+        assert!(!hits.is_empty());
+        assert!(hits.iter().any(|h| h.kind == "transcript" && h.time == Some(42.5)));
+        assert!(hits.iter().any(|h| h.kind == "note"));
+        assert!(hits.iter().any(|h| h.kind == "quote"));
+
+        let stats = library_stats(&conn, 2).unwrap();
+        assert_eq!(stats.shows, 1);
+        assert_eq!(stats.episodes, 1);
+        assert_eq!(stats.transcribed, 1);
+        assert_eq!(stats.notes, 1);
+        assert_eq!(stats.quotes, 1);
+        assert_eq!(stats.downloads, 2);
+
+        let _ = std::fs::remove_file(&path);
     }
 }

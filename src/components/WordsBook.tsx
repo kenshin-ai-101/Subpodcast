@@ -394,7 +394,11 @@ function Review({ queue, onDone }: { queue: Word[]; onDone: () => void }) {
 
   const suggest: Grade = spelled ? (spelled.ok ? (spelled.hints ? Rating.Hard : Rating.Good) : Rating.Again) : Rating.Good;
   const w = list[i];
-  const gaps = useMemo(() => (w ? intervals(useWords.getState().words[w.id] ?? w) : null), [w, flipped]);
+  const gaps = useMemo(() => {
+    if (!w) return null;
+    const map = useWords.getState().words;
+    return intervals(Object.prototype.hasOwnProperty.call(map, w.id) ? map[w.id] : w);
+  }, [w, flipped]);
 
   useEffect(() => {
     if (w) void playWord(w);
@@ -688,7 +692,7 @@ function WordRow({ w, now }: { w: Word; now: number }) {
 function WordDetail({ id, list, onClose }: { id: string; list: Word[]; onClose: () => void }) {
   const t = useT();
   const uiLang = useStore((s) => s.settings.uiLang);
-  const w = useWords((s) => s.words[id]);
+  const w = useWords((s) => (Object.prototype.hasOwnProperty.call(s.words, id) ? s.words[id] : undefined));
   const idx = list.findIndex((x) => x.id === id);
   const step = useCallback(
     (d: number) => {

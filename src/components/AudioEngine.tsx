@@ -11,6 +11,7 @@ import {
   prepareAudio,
   releaseAudioHost,
   resumeAudioIfWanted,
+  syncAudioDsp,
 } from "../lib/audioHost";
 import { useJobs } from "../lib/jobs";
 import { usesAudioEngine } from "../lib/media";
@@ -18,10 +19,15 @@ import { useOffline } from "../lib/offline";
 import { alignCurrent } from "../lib/timemap";
 import { useStore } from "../store";
 
-/** 常驻哨兵：current 走音频时确保 host 已 prepare 并触发字幕自动对齐；失活则停掉。 */
+/** 常驻哨兵：current 走音频时确保 host 已 prepare、同步 DSP 并触发字幕自动对齐；失活则停掉。 */
 export function AudioEngine() {
-  const { current, audioOnly } = useStore(
-    useShallow((s) => ({ current: s.current, audioOnly: s.audioOnly })),
+  const { current, audioOnly, voiceBoost, trimSilence } = useStore(
+    useShallow((s) => ({
+      current: s.current,
+      audioOnly: s.audioOnly,
+      voiceBoost: !!s.settings.voiceBoost,
+      trimSilence: !!s.settings.trimSilence,
+    })),
   );
   const savedPath = useOffline((s) =>
     current ? (s.saved[current.id] ?? s.cached[current.id])?.path : undefined,
@@ -37,14 +43,15 @@ export function AudioEngine() {
       releaseAudioHost();
       return;
     }
-    // savedPath 变化：暂停态立刻切本地；播中 prepareAudio 锁源，pause 时 adopt
     prepareAudio(current);
-    // YT shell → 音频（ASR/下载刚写出 enclosure）：UI 仍 playing 时由音频台接手，并硬停 iframe
     if (!wasActive.current) resumeAudioIfWanted();
     wasActive.current = true;
   }, [active, current?.id, current?.audioUrl, savedPath]);
 
-  // 有字幕且走音频引擎时自动检测并对齐（同字节直接跳过；新下载/缓存落盘后也会重新核对）
+  useEffect(() => {
+    if (active && current) syncAudioDsp();
+  }, [active, current?.id, voiceBoost, trimSilence]);
+
   useEffect(() => {
     if (active && current && hasSubtitles) {
       void alignCurrent(false);

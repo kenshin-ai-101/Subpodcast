@@ -18,6 +18,8 @@ export interface Show {
   updatedAt: number;
   /** 入库单集总数；侧栏角标与详情「全部」同源。 */
   episodeCount?: number;
+  /** 自上次查看该节目后新发布的未播单集数。 */
+  newCount?: number;
 }
 
 export interface Episode {
@@ -41,10 +43,18 @@ export interface Episode {
   showTitle?: string | null;
 }
 
+export interface WordTiming {
+  s: number;
+  e: number;
+  w: string;
+}
+
 export interface Segment {
   start: number;
   end: number;
   text: string;
+  words?: WordTiming[];
+  speaker?: string;
 }
 
 export interface Transcript {
@@ -82,6 +92,15 @@ export interface StorageInfo {
   ttsCache: number;
   ttsModels: number;
   audioCache: number;
+  videoCache?: number;
+  clipsCache?: number;
+}
+
+export interface VideoCached {
+  videoId: string;
+  path: string;
+  bytes: number;
+  savedAt: number;
 }
 
 export interface ChatMessage {
@@ -129,7 +148,18 @@ export interface NetworkReport {
 }
 
 export const api = {
-  addSubscription: (input: string) => invoke<Show>("add_subscription", { input }),
+  addSubscription: (input: string, htmlUrl?: string, title?: string) =>
+    invoke<Show>("add_subscription", {
+      input,
+      htmlUrl: htmlUrl ?? null,
+      title: title ?? null,
+    }),
+  markShowSeen: (showId: string) => invoke<void>("mark_show_seen", { showId }),
+  loadMoreEpisodes: (showId: string, count?: number) =>
+    invoke<{ added: number; total: number; hasMore: boolean }>("load_more_episodes", {
+      showId,
+      count: count ?? null,
+    }),
   refreshShow: (showId: string) => invoke<number>("refresh_show", { showId }),
   refreshAll: () => invoke<number>("refresh_all"),
   listShows: () => invoke<Show[]>("list_shows"),
@@ -148,8 +178,18 @@ export const api = {
     invoke<Show[]>("search_podcasts", { term, country: country ?? null }),
   youtubeSubscriptions: (browser: string) =>
     invoke<{ id: string; title: string; thumbnail: string }[]>("youtube_subscriptions", { browser }),
+  youtubeSubscriptionsFromCookies: (cookiesText: string) =>
+    invoke<{ id: string; title: string; thumbnail: string }[]>("youtube_subscriptions_from_cookies", {
+      cookiesText,
+    }),
+  extractTakeoutZip: (base64Zip: string) => invoke<string>("extract_takeout_zip", { base64Zip }),
+  youtubeSignIn: () => invoke<void>("youtube_sign_in"),
+  youtubeSignedIn: () => invoke<boolean>("youtube_signed_in"),
+  youtubeSignOut: () => invoke<void>("youtube_sign_out"),
   openPrivacySettings: () => invoke<void>("open_privacy_settings"),
   loadTranscript: (episodeId: string) => invoke<Transcript | null>("load_transcript", { episodeId }),
+  saveTranscript: (episodeId: string, source: string, language: string, segments: Segment[]) =>
+    invoke<Transcript>("save_transcript", { episodeId, source, language, segments }),
   fetchOfficialTranscript: (episodeId: string) =>
     invoke<Transcript | null>("fetch_official_transcript", { episodeId }),
   youtubeTracks: (episodeId: string) =>
@@ -161,6 +201,8 @@ export const api = {
   sharedExists: (episodeIds: string[]) => invoke<string[]>("shared_exists", { episodeIds }),
   shareTranslation: (episodeId: string, engine: string, model: string) =>
     invoke<string>("share_translation", { episodeId, engine, model }),
+  sharePolished: (episodeId: string, model: string) =>
+    invoke<string>("share_polished", { episodeId, model }),
   sharedGuide: (episodeId: string) => invoke<string | null>("shared_guide", { episodeId }),
   shareGuide: (episodeId: string, text: string, model: string) =>
     invoke<string>("share_guide", { episodeId, text, model }),
@@ -185,20 +227,40 @@ export const api = {
     invoke<{ episodeId: string; path: string; bytes: number; savedAt: number }[]>("list_downloads"),
   deleteDownload: (episodeId: string) => invoke<void>("delete_download", { episodeId }),
   clearDownloads: () => invoke<void>("clear_downloads"),
-  alignAudio: (episodeId: string, force = false, model?: string) =>
+  alignAudio: (episodeId: string, force = false, model?: string, playhead?: number) =>
     invoke<{
       status: "same" | "aligned" | "unknown" | "failed";
-      map: { playBytes: number; method: "same" | "fingerprint" | "probe" | "manual"; pieces: { refStart: number; refEnd: number; playStart: number }[] } | null;
+      map: {
+        playBytes: number;
+        method: "same" | "window" | "fingerprint" | "probe" | "manual";
+        pieces: { refStart: number; refEnd: number; playStart: number }[];
+      } | null;
       path: string | null;
       localBytes: number;
-    }>("align_audio", { episodeId, force, model: model ?? null }),
+    }>("align_audio", { episodeId, force, model: model ?? null, playhead: playhead ?? null }),
+  alignVideo: (episodeId: string, force = false) =>
+    invoke<{
+      status: "same" | "aligned" | "unknown" | "failed";
+      map: {
+        playBytes: number;
+        method: "same" | "window" | "fingerprint" | "probe" | "manual";
+        pieces: { refStart: number; refEnd: number; playStart: number }[];
+      } | null;
+      path: string | null;
+      localBytes: number;
+    }>("align_video", { episodeId, force }),
   saveTimeMap: (
     episodeId: string,
-    map: { playBytes: number; method: "same" | "fingerprint" | "probe" | "manual"; pieces: { refStart: number; refEnd: number; playStart: number }[] },
+    map: {
+      playBytes: number;
+      method: "same" | "window" | "fingerprint" | "probe" | "manual";
+      pieces: { refStart: number; refEnd: number; playStart: number }[];
+    },
   ) => invoke<void>("save_time_map", { episodeId, map }),
   listAudioCache: () =>
     invoke<{ episodeId: string; path: string; bytes: number; savedAt: number }[]>("list_audio_cache"),
-  clearAudioCache: () => invoke<void>("clear_audio_cache"),
+  clearAudioCache: (episodeId?: string) =>
+    invoke<void>("clear_audio_cache", { episodeId: episodeId ?? null }),
   cancelJob: (id: string) => invoke<void>("cancel_job", { id }),
   getSettings: () => invoke<string | null>("get_settings"),
   setSettings: (value: string) => invoke<void>("set_settings", { value }),
@@ -214,6 +276,7 @@ export const api = {
     maxTokens?: number;
     jsonMode?: boolean;
     quick?: boolean;
+    thinkingMode?: "auto" | "off" | "high";
     jobId?: string;
   }) => invoke<string>("llm_chat", { req }),
   translateBatch: (req: {
@@ -235,9 +298,14 @@ export const api = {
     baseUrl: string;
     model: string;
     language?: string;
+    skipShared?: boolean;
   }) => invoke<Transcript>("cloud_transcribe", { req }),
-  localTranscribe: (req: { episodeId: string; model: string; language?: string }) =>
-    invoke<Transcript>("local_transcribe", { req }),
+  localTranscribe: (req: {
+    episodeId: string;
+    model: string;
+    language?: string;
+    skipShared?: boolean;
+  }) => invoke<Transcript>("local_transcribe", { req }),
   asrModels: () =>
     invoke<
       {
@@ -278,6 +346,13 @@ export const api = {
   /** 裁出单句音频路径，供生词复习播放。 */
   learnClip: (episodeId: string, start: number, end: number) =>
     invoke<string>("learn_clip", { episodeId, start, end }),
+  shadowReady: () => invoke<ShadowReady>("shadow_ready"),
+  shadowStart: () => invoke<void>("shadow_start"),
+  shadowStop: (language?: string | null) =>
+    invoke<ShadowStopResult>("shadow_stop", { language: language ?? null }),
+  shadowClear: () => invoke<void>("shadow_clear"),
+  shadowHear: () => invoke<string | null>("shadow_hear"),
+  openMicSettings: () => invoke<void>("open_mic_settings"),
   /** 把文本写到用户选定的路径。 */
   saveText: (path: string, text: string) => invoke<void>("save_text", { path, text }),
   /** 写出 Anki 包；返回带原声音频的笔记数。 */
@@ -292,6 +367,7 @@ export const api = {
     start: number,
     end: number,
     ranges?: [number, number][],
+    transition?: string,
   ) =>
     invoke<PreparedClip>("video_clip_prepare", {
       jobId,
@@ -299,6 +375,7 @@ export const api = {
       start,
       end,
       ranges: ranges ?? null,
+      transition: transition ?? null,
     }),
   videoClipPrepareAudio: (
     jobId: string,
@@ -306,6 +383,7 @@ export const api = {
     start: number,
     end: number,
     ranges?: [number, number][],
+    transition?: string,
   ) =>
     invoke<PreparedClip>("video_clip_prepare_audio", {
       jobId,
@@ -313,10 +391,54 @@ export const api = {
       start,
       end,
       ranges: ranges ?? null,
+      transition: transition ?? null,
+    }),
+  videoClipAnalyze: (path: string, lead: number, duration: number) =>
+    invoke<ClipAnalysis>("video_clip_analyze", { path, lead, duration }),
+  retranscribeClip: (req: {
+    jobId: string;
+    mediaPath: string;
+    startOffset: number;
+    duration: number;
+    baseTime: number;
+    model: string;
+    language?: string | null;
+    episodeId?: string | null;
+    cloud?: { provider: string; baseUrl: string; model: string } | null;
+  }) =>
+    invoke<Segment[]>("retranscribe_clip", {
+      jobId: req.jobId,
+      mediaPath: req.mediaPath,
+      startOffset: req.startOffset,
+      duration: req.duration,
+      baseTime: req.baseTime,
+      model: req.model,
+      language: req.language ?? null,
+      episodeId: req.episodeId ?? null,
+      cloud: req.cloud ?? null,
     }),
   videoClipRender: (jobId: string, req: RenderVideoClipRequest) =>
     invoke<RenderVideoClipResult>("video_clip_render", { jobId, req }),
   fetchCoverDataUrl: (url: string) => invoke<string | null>("fetch_cover_data_url", { url }),
+  searchLibrary: (req: {
+    query: string;
+    limit?: number;
+    showIds?: string[];
+    sinceMs?: number;
+    mode?: "all" | "notes" | "transcripts" | "episodes";
+    extraTerms?: string[];
+  }) =>
+    invoke<LibraryHit[]>("search_library", {
+      query: req.query,
+      limit: req.limit ?? null,
+      showIds: req.showIds?.length ? req.showIds : null,
+      sinceMs: req.sinceMs ?? null,
+      mode: req.mode ?? null,
+      extraTerms: req.extraTerms?.length ? req.extraTerms : null,
+    }),
+  libraryStats: () => invoke<LibraryStats>("library_stats"),
+  officialTranscriptDoc: (episodeId: string) =>
+    invoke<string | null>("official_transcript_doc", { episodeId }),
   dbDataVersion: () => invoke<number>("db_data_version"),
   cliStatus: () => invoke<CliStatus>("cli_status"),
   cliInstall: () => invoke<CliStatus>("cli_install"),
@@ -333,20 +455,144 @@ export const api = {
   clipboardWrite: (text: string) => invoke<void>("clipboard_write", { text }),
   /** 后端代理可达性 + WebView 代理状态；前端再补播放器侧探测。 */
   networkCheck: () => invoke<NetworkReport>("network_check"),
-  /** YouTube 直连流：native-hls（macOS）/ proxy-hls（非 mac 暂回落 mp4）/ mp4。 */
+  /** YouTube 直连流：native-hls（macOS）/ proxy-hls（hls.js 跨平台 + 剥离 AI 配音）/ mp4。 */
   youtubeStream: (
     videoId: string,
     mode: "native-hls" | "proxy-hls" | "mp4",
     fresh = false,
   ) =>
-    invoke<{ url: string; kind: "hls" | "mp4"; duration?: number | null }>("youtube_stream", {
+    invoke<{
+      url: string;
+      kind: "hls" | "mp4";
+      duration?: number | null;
+      expiresAt?: number | null;
+    }>("youtube_stream", {
       videoId,
       mode,
       fresh,
     }),
+  /** 纯音频模式：任意 YouTube 视频返回经本地代理的轻量化音轨流。 */
+  youtubeAudioStream: (videoId: string, fresh = false) =>
+    invoke<{
+      url: string;
+      kind: "audio";
+      duration?: number | null;
+      expiresAt?: number | null;
+    }>("youtube_audio_stream", { videoId, fresh }),
   /** 预热 yt-dlp，避免首次回退直连时才下载二进制。 */
   prepareYoutube: () => invoke<void>("prepare_youtube"),
+  /** 白名单本地媒体 → loopback Range 流 URL（解决 macOS WKWebView asset:// 无声与 CORS DSP）。 */
+  localMediaUrl: (path: string) => invoke<string>("local_media_url", { path }),
+  /** 远程播客音频 → loopback 代理 URL（带 5min 路由记忆、15min 重定向钉住与 CORS）。 */
+  audioStream: (url: string) => invoke<string>("audio_stream", { url }),
+  listVideoCache: () => invoke<VideoCached[]>("list_video_cache"),
+  cacheVideo: (videoId: string, quality?: number, limitGb?: number) =>
+    invoke<VideoCached>("cache_video", {
+      videoId,
+      quality: quality ?? null,
+      limitGb: limitGb ?? null,
+    }),
+  clearVideoCache: (videoId?: string) =>
+    invoke<void>("clear_video_cache", { videoId: videoId ?? null }),
+  trimVideoCache: (limitGb: number) => invoke<number>("trim_video_cache", { limitGb }),
+  syncStatus: () => invoke<SyncStatus>("sync_status"),
+  syncNow: (patch?: SyncConfigPatch | null) =>
+    invoke<SyncReport>("sync_now", { patch: patch ?? null }),
+  syncIcloudCheck: () => invoke<IcloudCheck>("sync_icloud_check"),
+  syncWebdavTest: (url: string, user: string, password?: string | null) =>
+    invoke<string>("sync_webdav_test", { url, user, password: password ?? null }),
+  syncCloudCreate: (relayUrl?: string | null) =>
+    invoke<CloudSyncInfo>("sync_cloud_create", { relayUrl: relayUrl ?? null }),
+  syncCloudJoin: (input: string, relayUrl?: string | null) =>
+    invoke<CloudSyncInfo>("sync_cloud_join", { input, relayUrl: relayUrl ?? null }),
+  syncCloudInfo: () => invoke<CloudSyncInfo | null>("sync_cloud_info"),
+  syncCloudLeave: () => invoke<void>("sync_cloud_leave"),
 };
+
+export type SyncBackend = "off" | "icloud" | "webdav" | "cloud";
+
+export interface SyncConfigPatch {
+  backend?: SyncBackend;
+  webdavUrl?: string;
+  webdavUser?: string;
+  webdavPassword?: string;
+  cloudRelayUrl?: string;
+}
+
+export interface SyncStatus {
+  backend: SyncBackend | string;
+  webdavUrl: string;
+  webdavUser: string;
+  hasWebdavPassword: boolean;
+  cloudRelayUrl: string;
+  cloudPaired: boolean;
+  spaceId?: string | null;
+  lastSyncAt: number;
+  lastError?: string | null;
+}
+
+export interface IcloudCheck {
+  available: boolean;
+  path?: string | null;
+  hasRemote: boolean;
+  placeholderPending: boolean;
+}
+
+export interface CloudSyncInfo {
+  code: string;
+  pairingUri: string;
+  spaceId: string;
+  relayUrl: string;
+}
+
+export interface SyncReport {
+  backend: string;
+  pulledShows: number;
+  mergedProgress: number;
+  mergedNotes: number;
+  mergedWords: number;
+  uploaded: boolean;
+  syncedAt: number;
+  note?: string | null;
+}
+
+export interface LibraryHit {
+  episodeId: string;
+  showId: string;
+  showTitle: string;
+  episodeTitle: string;
+  published?: number | null;
+  cover?: string | null;
+  kind: "note" | "quote" | "summary" | "deep-read" | "article" | "official-doc" | "transcript" | "episode";
+  snippet: string;
+  time?: number | null;
+  score: number;
+}
+
+export interface LibraryStats {
+  shows: number;
+  episodes: number;
+  transcribed: number;
+  notes: number;
+  words: number;
+  quotes: number;
+  downloads: number;
+  listenedSeconds: number;
+}
+
+export interface ShadowReady {
+  ready: boolean;
+  hasMic: boolean;
+  hasModel: boolean;
+  modelId?: string | null;
+  reason?: "no_model" | "no_mic" | "mic_denied" | string | null;
+}
+
+export interface ShadowStopResult {
+  heard: string;
+  durationSec: number;
+  recordingPath?: string | null;
+}
 
 export interface CliStatus {
   bundled: boolean;
@@ -378,6 +624,14 @@ export interface FfmpegStatus {
   hardwareH264: boolean;
 }
 
+export interface ClipAnalysis {
+  hasBurnedSubtitles: boolean;
+  frames: string[];
+  bestFrame: number;
+  subjectX?: number | null;
+  silences?: [number, number][];
+}
+
 export interface PreparedClip {
   path: string;
   duration: number;
@@ -388,11 +642,14 @@ export interface PreparedClip {
   cached: boolean;
   frames: string[];
   bestFrame: number;
+  subjectX?: number | null;
+  silences?: [number, number][];
 }
 
 export interface CueOverlay {
   start: number;
   end: number;
+  x?: number;
   y: number;
   pngBase64: string;
 }

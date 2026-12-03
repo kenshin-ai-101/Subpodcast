@@ -36,6 +36,8 @@ export interface HighlightClip {
   tags: string[];
   /** 蒙太奇：多段按时序拼接 */
   parts?: ClipPart[];
+  /** 来自时间线抽屉的精确起止（打开工作室不自动吸句、不默认加留白） */
+  exact?: boolean;
   /** 上次导出的 MP4 路径；存在则再点「剪成视频」可直接打开，不必重剪 */
   exportPath?: string;
   exportCoverPath?: string;
@@ -46,6 +48,14 @@ export interface HighlightBundle {
   intent?: string;
   model?: string;
   createdAt: number;
+  /** 抽取时的字幕签名（段数与末段时长），用于字幕重识别后提示过期。 */
+  transcriptSig?: string;
+}
+
+export function transcriptSignature(segments: Segment[]): string {
+  if (!segments.length) return "0:0";
+  const last = segments[segments.length - 1];
+  return `${segments.length}:${Math.round(last.end)}`;
 }
 
 export interface DurationProfile {
@@ -161,6 +171,63 @@ export function createManualClip(
     end,
     score: 90,
     tags: [],
+  };
+}
+
+/** 由时间线抽屉的精确区间构造切片（单段或多段蒙太奇，exact: true 保留精确秒点）。 */
+export function createTimelineClip(
+  segments: Segment[],
+  zh: (string | null | undefined)[] | undefined,
+  ranges: { start: number; end: number }[],
+  ep: Pick<Episode, "title" | "showTitle" | "link" | "videoId">,
+): HighlightClip {
+  const clean = [...ranges]
+    .filter((r) => r.end - r.start >= 0.5)
+    .sort((a, b) => a.start - b.start);
+  const findIdxRange = (a: number, b: number) => {
+    if (!segments.length) return { startIdx: 0, endIdx: 0 };
+    let s = segments.findIndex((seg) => seg.end > a + 0.05);
+    if (s < 0) s = segments.length - 1;
+    let e = s;
+    for (let i = s; i < segments.length; i++) {
+      if (segments[i].start < b - 0.05) e = i;
+      else break;
+    }
+    return { startIdx: s, endIdx: Math.max(s, e) };
+  };
+  const first = clean[0] ?? { start: 0, end: 15 };
+  const last = clean[clean.length - 1] ?? first;
+  const parts: ClipPart[] | undefined =
+    clean.length > 1
+      ? clean.map((r) => {
+          const { startIdx, endIdx } = findIdxRange(r.start, r.end);
+          return { startIdx, endIdx, start: r.start, end: r.end };
+        })
+      : undefined;
+  const { startIdx, endIdx } = findIdxRange(first.start, last.end);
+  const snippet = (zh?.[startIdx]?.trim() || segments[startIdx]?.text || ep.title)
+    .replace(/\s+/g, " ")
+    .trim();
+  const title = snippet.slice(0, 26) || ep.title.slice(0, 26);
+  const link = ep.videoId
+    ? `https://www.youtube.com/watch?v=${ep.videoId}&t=${Math.floor(first.start)}s`
+    : ep.link;
+  const shareCopy = [`「${title}」`, ep.showTitle ? `— ${ep.showTitle}` : "", link || ""]
+    .filter(Boolean)
+    .join("\n");
+  return {
+    id: `timeline-${Math.round(first.start * 10)}-${Math.round(last.end * 10)}-${clean.length}`,
+    title,
+    reason: tNow("时间线自选片段"),
+    shareCopy,
+    startIdx: parts ? parts[0].startIdx : startIdx,
+    endIdx: parts ? parts[parts.length - 1].endIdx : endIdx,
+    start: first.start,
+    end: last.end,
+    score: 90,
+    tags: [],
+    parts,
+    exact: true,
   };
 }
 
@@ -535,6 +602,12 @@ export async function extractHighlights(opts: {
       } finally {
         finished++;
         setProgress(ep.id, finished, windows.length);
+        if (candidates.length) {
+          const partial = deduplicateHighlights(candidates, profile.countHi);
+          useHighlights.setState((s) => ({
+            streaming: { ...s.streaming, [ep.id]: partial },
+          }));
+        }
       }
     }
   };
@@ -560,6 +633,7 @@ export async function extractHighlights(opts: {
     intent: intent?.trim() || undefined,
     model: `${provider.name} · ${provider.model}`,
     createdAt: Date.now(),
+    transcriptSig: transcriptSignature(segments),
   };
   await api.setBlob(ep.id, "highlights", JSON.stringify(bundle));
   return bundle;
@@ -572,6 +646,7 @@ export interface HighlightProgress {
 
 interface HighlightState {
   bundles: Record<string, HighlightBundle | null | undefined>;
+  streaming: Record<string, HighlightClip[] | undefined>;
   loading: Record<string, boolean>;
   progress: Record<string, HighlightProgress | undefined>;
   error: Record<string, string | null>;
@@ -580,6 +655,7 @@ interface HighlightState {
 
 export const useHighlights = create<HighlightState>(() => ({
   bundles: {},
+  streaming: {},
   loading: {},
   progress: {},
   error: {},
@@ -639,6 +715,7 @@ export function stopHighlights(episodeId: string) {
   useHighlights.setState((s) => ({
     loading: { ...s.loading, [episodeId]: false },
     progress: { ...s.progress, [episodeId]: undefined },
+    streaming: { ...s.streaming, [episodeId]: undefined },
   }));
 }
 
@@ -660,6 +737,7 @@ export async function runHighlights(
   useHighlights.setState((s) => ({
     loading: { ...s.loading, [ep.id]: true },
     progress: { ...s.progress, [ep.id]: { done: 0, total: 1 } },
+    streaming: { ...s.streaming, [ep.id]: undefined },
     error: { ...s.error, [ep.id]: null },
     needsSetup: { ...s.needsSetup, [ep.id]: false },
   }));
@@ -701,6 +779,7 @@ export async function runHighlights(
     useHighlights.setState((s) => ({
       loading: { ...s.loading, [ep.id]: false },
       progress: { ...s.progress, [ep.id]: undefined },
+      streaming: { ...s.streaming, [ep.id]: undefined },
     }));
   }
 }

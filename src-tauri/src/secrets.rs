@@ -131,10 +131,28 @@ fn keyring_set(provider: &str, key: &str) -> Result<()> {
     let entry = keyring::Entry::new(SERVICE, provider)?;
     if key.is_empty() {
         let _ = entry.delete_credential();
-    } else {
-        entry.set_password(key)?;
+        return Ok(());
     }
-    Ok(())
+    match entry.set_password(key) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let msg = err.to_string();
+            // macOS Keychain 重复项（errSecDuplicateItem = -25299）：先清旧条目再重试写入
+            if msg.contains("-25299") || msg.to_ascii_lowercase().contains("already exists") {
+                let _ = entry.delete_credential();
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = std::process::Command::new("/usr/bin/security")
+                        .args(["delete-generic-password", "-s", SERVICE, "-a", provider])
+                        .output();
+                }
+                entry.set_password(key)?;
+                Ok(())
+            } else {
+                Err(err.into())
+            }
+        }
+    }
 }
 
 pub fn set_key(provider: &str, key: &str) -> Result<()> {

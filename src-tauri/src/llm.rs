@@ -190,6 +190,25 @@ pub struct ChatOpts {
     pub json_mode: bool,
     /// 关闭深度思考，把预算留给正文（各厂商扩展字段尽力而为）。
     pub quick: bool,
+    /// auto | off | high（未设置时遵循 quick）
+    pub thinking_mode: Option<String>,
+}
+
+const REASONING_EXHAUSTED_TAG: &str = "模型把篇幅都用在了思考上";
+
+fn is_reasoning_exhausted(err: &anyhow::Error) -> bool {
+    err.to_string().contains(REASONING_EXHAUSTED_TAG)
+}
+
+fn effective_thinking_mode(opts: &ChatOpts) -> &str {
+    if opts.quick {
+        return "off";
+    }
+    match opts.thinking_mode.as_deref() {
+        Some("off") => "off",
+        Some("high") => "high",
+        _ => "auto",
+    }
 }
 
 pub async fn chat_once(cfg: &LlmConfig, messages: &[ChatMessage]) -> Result<String> {
@@ -204,7 +223,24 @@ pub async fn chat_once_opts(
     if cfg.protocol == "anthropic" {
         return anthropic_once(cfg, messages, opts).await;
     }
-    openai_once(cfg, messages, opts).await
+    // 推理耗尽自动重试（最多 3 次）：先提预算 → 取消上限 → 降思考档位
+    let mut attempt_opts = opts.clone();
+    for attempt in 1..=3 {
+        match openai_once(cfg, messages, &attempt_opts).await {
+            Ok(out) => return Ok(out),
+            Err(err) if is_reasoning_exhausted(&err) && attempt < 3 => {
+                if attempt == 1 {
+                    attempt_opts.max_tokens = Some(65_536);
+                } else {
+                    attempt_opts.max_tokens = None;
+                    attempt_opts.quick = true;
+                    attempt_opts.thinking_mode = Some("off".into());
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(anyhow!("模型请求重试次数耗尽"))
 }
 
 /// 按厂商和模型选择单一的降思考/关思考参数，避免混发不被识别的扩展字段。
@@ -213,7 +249,12 @@ fn quick_think_field(base_url: &str, model: &str) -> Option<(&'static str, Value
     let m = model.to_ascii_lowercase();
     if base.contains("deepseek.com") || (m.contains("deepseek") && !base.contains("openrouter")) {
         Some(("thinking", serde_json::json!({ "type": "disabled" })))
-    } else if base.contains("dashscope") || m.starts_with("qwen3") || m.starts_with("qwq") {
+    } else if base.contains("dashscope")
+        || base.contains("hunyuan")
+        || m.starts_with("qwen3")
+        || m.starts_with("qwq")
+        || m.contains("hunyuan")
+    {
         Some(("enable_thinking", Value::Bool(false)))
     } else if base.contains("bigmodel.cn")
         || m.starts_with("glm-4.5")
@@ -230,7 +271,34 @@ fn quick_think_field(base_url: &str, model: &str) -> Option<(&'static str, Value
     }
 }
 
-/// 向 OpenAI 兼容端点发请求；遇到 400/422 参数不兼容时自动降级重试（max_completion_tokens / json_mode / quick）。
+fn high_think_field(base_url: &str, model: &str) -> Option<(&'static str, Value)> {
+    let base = base_url.to_ascii_lowercase();
+    let m = model.to_ascii_lowercase();
+    if base.contains("api.openai.com") && (m.starts_with('o') || m.starts_with("gpt-5")) {
+        Some(("reasoning_effort", Value::String("high".into())))
+    } else if base.contains("dashscope")
+        || base.contains("hunyuan")
+        || m.starts_with("qwen3")
+        || m.contains("hunyuan")
+    {
+        Some(("enable_thinking", Value::Bool(true)))
+    } else {
+        None
+    }
+}
+
+fn step_down_budget(current: Option<u32>) -> Option<Option<u32>> {
+    const LADDER: &[u32] = &[65_536, 32_768, 16_384, 8_192, 4_096];
+    let cur = current?;
+    for &step in LADDER {
+        if step < cur {
+            return Some(Some(step));
+        }
+    }
+    Some(None)
+}
+
+/// 向 OpenAI 兼容端点发请求；遇到 400/422 参数不兼容时自动降级重试（max_completion_tokens / 预算阶梯降级 / json_mode / think）。
 async fn send_openai_with_fallback(
     cfg: &LlmConfig,
     messages: &[ChatMessage],
@@ -240,13 +308,14 @@ async fn send_openai_with_fallback(
     let url = openai_chat_url(&cfg.base_url);
     let mut use_completion_tokens = false;
     let mut use_json_mode = opts.json_mode;
-    let mut think_field = if opts.quick {
-        quick_think_field(&cfg.base_url, &cfg.model)
-    } else {
-        None
+    let mut max_tokens = opts.max_tokens;
+    let mut think_field = match effective_thinking_mode(opts) {
+        "off" => quick_think_field(&cfg.base_url, &cfg.model),
+        "high" => high_think_field(&cfg.base_url, &cfg.model),
+        _ => None,
     };
 
-    for attempt in 1..=4 {
+    for attempt in 1..=8 {
         let mut body = serde_json::json!({
             "model": cfg.model,
             "messages": messages,
@@ -254,7 +323,7 @@ async fn send_openai_with_fallback(
         if stream {
             body["stream"] = Value::Bool(true);
         }
-        if let Some(n) = opts.max_tokens {
+        if let Some(n) = max_tokens {
             let key = if use_completion_tokens {
                 "max_completion_tokens"
             } else {
@@ -281,13 +350,25 @@ async fn send_openai_with_fallback(
 
         let err_body = resp.text().await.unwrap_or_default();
         let lower = err_body.to_ascii_lowercase();
-        if matches!(status.as_u16(), 400 | 422) && attempt < 4 {
+        if matches!(status.as_u16(), 400 | 422) && attempt < 8 {
             if !use_completion_tokens
-                && opts.max_tokens.is_some()
+                && max_tokens.is_some()
                 && lower.contains("max_completion_tokens")
             {
                 use_completion_tokens = true;
                 continue;
+            }
+            if max_tokens.is_some()
+                && (lower.contains("max_tokens")
+                    || lower.contains("max_completion_tokens")
+                    || lower.contains("range")
+                    || lower.contains("too large")
+                    || lower.contains("exceed"))
+            {
+                if let Some(next_budget) = step_down_budget(max_tokens) {
+                    max_tokens = next_budget;
+                    continue;
+                }
             }
             if use_json_mode
                 && (lower.contains("response_format")
@@ -299,6 +380,8 @@ async fn send_openai_with_fallback(
             }
             if let Some((k, _)) = think_field {
                 if lower.contains(k)
+                    || lower.contains("reasoning")
+                    || lower.contains("thinking")
                     || lower.contains("unrecognized")
                     || lower.contains("unknown")
                     || lower.contains("extra")
@@ -346,13 +429,20 @@ async fn anthropic_once(
         .map(|m| m.content.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    let max_tokens = opts.max_tokens.unwrap_or(4096);
-    let body = serde_json::json!({
+    let high_think = effective_thinking_mode(opts) == "high";
+    let mut max_tokens = opts.max_tokens.unwrap_or(if high_think { 24_576 } else { 8_192 });
+    if high_think && max_tokens < 20_480 {
+        max_tokens = 24_576;
+    }
+    let mut body = serde_json::json!({
         "model": cfg.model,
         "max_tokens": max_tokens,
         "system": system,
         "messages": rest.iter().map(|m| serde_json::json!({"role": m.role, "content": m.content})).collect::<Vec<_>>(),
     });
+    if high_think {
+        body["thinking"] = serde_json::json!({ "type": "enabled", "budget_tokens": 16_384 });
+    }
     let resp = net::client()
         .post(&url)
         .header("x-api-key", &cfg.api_key)
@@ -361,6 +451,21 @@ async fn anthropic_once(
         .send()
         .await
         .map_err(net_err)?;
+    let resp = if matches!(resp.status().as_u16(), 400 | 422) && high_think {
+        // 模型不支持扩展思考时自动回退标准请求
+        body.as_object_mut().map(|m| m.remove("thinking"));
+        body["max_tokens"] = Value::from(opts.max_tokens.unwrap_or(8_192));
+        net::client()
+            .post(&url)
+            .header("x-api-key", &cfg.api_key)
+            .header("anthropic-version", "2023-06-01")
+            .json(&body)
+            .send()
+            .await
+            .map_err(net_err)?
+    } else {
+        resp
+    };
     if !resp.status().is_success() {
         let status = resp.status();
         let t = resp.text().await.unwrap_or_default();
@@ -399,30 +504,46 @@ pub async fn chat_stream_opts(
         on_delta(full.clone());
         return Ok(full);
     }
-    let resp = send_openai_with_fallback(cfg, messages, opts, true).await?;
-    let mut stream = resp.bytes_stream();
-    let mut full = String::new();
-    let mut raw_buf: Vec<u8> = Vec::new();
-    let mut stripper = ThinkStripper::default();
-    let mut state = StreamState::default();
-    while let Some(chunk) = stream.next().await {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(anyhow!("已取消"));
+    let mut attempt_opts = opts.clone();
+    for attempt in 1..=3 {
+        let resp = send_openai_with_fallback(cfg, messages, &attempt_opts, true).await?;
+        let mut stream = resp.bytes_stream();
+        let mut full = String::new();
+        let mut raw_buf: Vec<u8> = Vec::new();
+        let mut stripper = ThinkStripper::default();
+        let mut state = StreamState::default();
+        while let Some(chunk) = stream.next().await {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(anyhow!("已取消"));
+            }
+            let chunk = chunk.map_err(net_err)?;
+            raw_buf.extend_from_slice(&chunk);
+            drain_sse_lines(&mut raw_buf, &mut full, &mut stripper, &mut state, &mut on_delta)?;
         }
-        let chunk = chunk.map_err(net_err)?;
-        raw_buf.extend_from_slice(&chunk);
-        drain_sse_lines(&mut raw_buf, &mut full, &mut stripper, &mut state, &mut on_delta)?;
+        if !raw_buf.is_empty() {
+            raw_buf.push(b'\n');
+            drain_sse_lines(&mut raw_buf, &mut full, &mut stripper, &mut state, &mut on_delta)?;
+        }
+        let tail = stripper.flush();
+        if !tail.is_empty() {
+            full.push_str(&tail);
+            on_delta(tail);
+        }
+        match finalize_reply(full, state.saw_reasoning || stripper.saw_think, state.hit_limit) {
+            Ok(out) => return Ok(out),
+            Err(err) if is_reasoning_exhausted(&err) && attempt < 3 => {
+                if attempt == 1 {
+                    attempt_opts.max_tokens = Some(65_536);
+                } else {
+                    attempt_opts.max_tokens = None;
+                    attempt_opts.quick = true;
+                    attempt_opts.thinking_mode = Some("off".into());
+                }
+            }
+            Err(err) => return Err(err),
+        }
     }
-    if !raw_buf.is_empty() {
-        raw_buf.push(b'\n');
-        drain_sse_lines(&mut raw_buf, &mut full, &mut stripper, &mut state, &mut on_delta)?;
-    }
-    let tail = stripper.flush();
-    if !tail.is_empty() {
-        full.push_str(&tail);
-        on_delta(tail);
-    }
-    finalize_reply(full, state.saw_reasoning || stripper.saw_think, state.hit_limit)
+    Err(anyhow!("模型请求重试次数耗尽"))
 }
 
 #[derive(Default)]

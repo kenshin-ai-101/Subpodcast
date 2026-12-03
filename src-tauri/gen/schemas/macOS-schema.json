@@ -357,10 +357,28 @@
           "markdownDescription": "Enables the align_audio command without any pre-configured scope."
         },
         {
+          "description": "Enables the align_video command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-align-video",
+          "markdownDescription": "Enables the align_video command without any pre-configured scope."
+        },
+        {
           "description": "Enables the asr_models command without any pre-configured scope.",
           "type": "string",
           "const": "allow-asr-models",
           "markdownDescription": "Enables the asr_models command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the audio_stream command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-audio-stream",
+          "markdownDescription": "Enables the audio_stream command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the cache_video command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-cache-video",
+          "markdownDescription": "Enables the cache_video command without any pre-configured scope."
         },
         {
           "description": "Enables the cached_show command without any pre-configured scope.",
@@ -397,6 +415,12 @@
           "type": "string",
           "const": "allow-clear-tts-cache",
           "markdownDescription": "Enables the clear_tts_cache command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the clear_video_cache command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-clear-video-cache",
+          "markdownDescription": "Enables the clear_video_cache command without any pre-configured scope."
         },
         {
           "description": "Enables the cli_install command without any pre-configured scope.",
@@ -465,6 +489,12 @@
           "markdownDescription": "Enables the export_opml command without any pre-configured scope."
         },
         {
+          "description": "Enables the extract_takeout_zip command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-extract-takeout-zip",
+          "markdownDescription": "Enables the extract_takeout_zip command without any pre-configured scope."
+        },
+        {
           "description": "Enables the fetch_cover_data_url command without any pre-configured scope.",
           "type": "string",
           "const": "allow-fetch-cover-data-url",
@@ -513,6 +543,12 @@
           "markdownDescription": "Enables the learn_clip command without any pre-configured scope."
         },
         {
+          "description": "Enables the library_stats command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-library-stats",
+          "markdownDescription": "Enables the library_stats command without any pre-configured scope."
+        },
+        {
           "description": "Enables the list_audio_cache command without any pre-configured scope.",
           "type": "string",
           "const": "allow-list-audio-cache",
@@ -543,6 +579,12 @@
           "markdownDescription": "Enables the list_shows command without any pre-configured scope."
         },
         {
+          "description": "Enables the list_video_cache command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-list-video-cache",
+          "markdownDescription": "Enables the list_video_cache command without any pre-configured scope."
+        },
+        {
           "description": "Enables the listening_stats command without any pre-configured scope.",
           "type": "string",
           "const": "allow-listening-stats",
@@ -555,10 +597,22 @@
           "markdownDescription": "Enables the llm_chat command without any pre-configured scope."
         },
         {
+          "description": "Enables the load_more_episodes command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-load-more-episodes",
+          "markdownDescription": "Enables the load_more_episodes command without any pre-configured scope."
+        },
+        {
           "description": "Enables the load_transcript command without any pre-configured scope.",
           "type": "string",
           "const": "allow-load-transcript",
           "markdownDescription": "Enables the load_transcript command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the local_media_url command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-local-media-url",
+          "markdownDescription": "Enables the local_media_url command without any pre-configured scope."
         },
         {
           "description": "Enables the local_transcribe command without any pre-configured scope.",
@@ -591,6 +645,12 @@
           "markdownDescription": "Enables the log_listen command without any pre-configured scope."
         },
         {
+          "description": "Enables the mark_show_seen command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-mark-show-seen",
+          "markdownDescription": "Enables the mark_show_seen command without any pre-configured scope."
+        },
+        {
           "description": "Enables the mcp_agent_connect command without any pre-configured scope.",
           "type": "string",
           "const": "allow-mcp-agent-connect",
@@ -621,10 +681,22 @@
           "markdownDescription": "Enables the network_check command without any pre-configured scope."
         },
         {
+          "description": "Enables the official_transcript_doc command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-official-transcript-doc",
+          "markdownDescription": "Enables the official_transcript_doc command without any pre-configured scope."
+        },
+        {
           "description": "Enables the open_data_folder command without any pre-configured scope.",
           "type": "string",
           "const": "allow-open-data-folder",
           "markdownDescription": "Enables the open_data_folder command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the open_mic_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-open-mic-settings",
+          "markdownDescription": "Enables the open_mic_settings command without any pre-configured scope."
         },
         {
           "description": "Enables the open_privacy_settings command without any pre-configured scope.",
@@ -681,6 +753,12 @@
           "markdownDescription": "Enables the rescan_asr_models command without any pre-configured scope."
         },
         {
+          "description": "Enables the retranscribe_clip command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-retranscribe-clip",
+          "markdownDescription": "Enables the retranscribe_clip command without any pre-configured scope."
+        },
+        {
           "description": "Enables the reveal_file command without any pre-configured scope.",
           "type": "string",
           "const": "allow-reveal-file",
@@ -703,6 +781,18 @@
           "type": "string",
           "const": "allow-save-time-map",
           "markdownDescription": "Enables the save_time_map command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the save_transcript command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-save-transcript",
+          "markdownDescription": "Enables the save_transcript command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the search_library command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-search-library",
+          "markdownDescription": "Enables the search_library command without any pre-configured scope."
         },
         {
           "description": "Enables the search_podcasts command without any pre-configured scope.",
@@ -735,10 +825,46 @@
           "markdownDescription": "Enables the set_settings command without any pre-configured scope."
         },
         {
+          "description": "Enables the shadow_clear command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-shadow-clear",
+          "markdownDescription": "Enables the shadow_clear command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the shadow_hear command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-shadow-hear",
+          "markdownDescription": "Enables the shadow_hear command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the shadow_ready command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-shadow-ready",
+          "markdownDescription": "Enables the shadow_ready command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the shadow_start command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-shadow-start",
+          "markdownDescription": "Enables the shadow_start command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the shadow_stop command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-shadow-stop",
+          "markdownDescription": "Enables the shadow_stop command without any pre-configured scope."
+        },
+        {
           "description": "Enables the share_guide command without any pre-configured scope.",
           "type": "string",
           "const": "allow-share-guide",
           "markdownDescription": "Enables the share_guide command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the share_polished command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-share-polished",
+          "markdownDescription": "Enables the share_polished command without any pre-configured scope."
         },
         {
           "description": "Enables the share_translation command without any pre-configured scope.",
@@ -771,6 +897,54 @@
           "markdownDescription": "Enables the storage_info command without any pre-configured scope."
         },
         {
+          "description": "Enables the sync_cloud_create command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-sync-cloud-create",
+          "markdownDescription": "Enables the sync_cloud_create command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the sync_cloud_info command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-sync-cloud-info",
+          "markdownDescription": "Enables the sync_cloud_info command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the sync_cloud_join command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-sync-cloud-join",
+          "markdownDescription": "Enables the sync_cloud_join command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the sync_cloud_leave command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-sync-cloud-leave",
+          "markdownDescription": "Enables the sync_cloud_leave command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the sync_icloud_check command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-sync-icloud-check",
+          "markdownDescription": "Enables the sync_icloud_check command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the sync_now command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-sync-now",
+          "markdownDescription": "Enables the sync_now command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the sync_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-sync-status",
+          "markdownDescription": "Enables the sync_status command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the sync_webdav_test command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-sync-webdav-test",
+          "markdownDescription": "Enables the sync_webdav_test command without any pre-configured scope."
+        },
+        {
           "description": "Enables the translate_batch command without any pre-configured scope.",
           "type": "string",
           "const": "allow-translate-batch",
@@ -781,6 +955,12 @@
           "type": "string",
           "const": "allow-translate-texts",
           "markdownDescription": "Enables the translate_texts command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the trim_video_cache command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-trim-video-cache",
+          "markdownDescription": "Enables the trim_video_cache command without any pre-configured scope."
         },
         {
           "description": "Enables the tts_speak command without any pre-configured scope.",
@@ -805,6 +985,12 @@
           "type": "string",
           "const": "allow-use-youtube-track",
           "markdownDescription": "Enables the use_youtube_track command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the video_clip_analyze command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-video-clip-analyze",
+          "markdownDescription": "Enables the video_clip_analyze command without any pre-configured scope."
         },
         {
           "description": "Enables the video_clip_env command without any pre-configured scope.",
@@ -837,6 +1023,30 @@
           "markdownDescription": "Enables the video_clip_warm command without any pre-configured scope."
         },
         {
+          "description": "Enables the youtube_audio_stream command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-youtube-audio-stream",
+          "markdownDescription": "Enables the youtube_audio_stream command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the youtube_sign_in command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-youtube-sign-in",
+          "markdownDescription": "Enables the youtube_sign_in command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the youtube_sign_out command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-youtube-sign-out",
+          "markdownDescription": "Enables the youtube_sign_out command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the youtube_signed_in command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-youtube-signed-in",
+          "markdownDescription": "Enables the youtube_signed_in command without any pre-configured scope."
+        },
+        {
           "description": "Enables the youtube_stream command without any pre-configured scope.",
           "type": "string",
           "const": "allow-youtube-stream",
@@ -847,6 +1057,12 @@
           "type": "string",
           "const": "allow-youtube-subscriptions",
           "markdownDescription": "Enables the youtube_subscriptions command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the youtube_subscriptions_from_cookies command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-youtube-subscriptions-from-cookies",
+          "markdownDescription": "Enables the youtube_subscriptions_from_cookies command without any pre-configured scope."
         },
         {
           "description": "Enables the youtube_tracks command without any pre-configured scope.",
@@ -867,10 +1083,28 @@
           "markdownDescription": "Denies the align_audio command without any pre-configured scope."
         },
         {
+          "description": "Denies the align_video command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-align-video",
+          "markdownDescription": "Denies the align_video command without any pre-configured scope."
+        },
+        {
           "description": "Denies the asr_models command without any pre-configured scope.",
           "type": "string",
           "const": "deny-asr-models",
           "markdownDescription": "Denies the asr_models command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the audio_stream command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-audio-stream",
+          "markdownDescription": "Denies the audio_stream command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the cache_video command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-cache-video",
+          "markdownDescription": "Denies the cache_video command without any pre-configured scope."
         },
         {
           "description": "Denies the cached_show command without any pre-configured scope.",
@@ -907,6 +1141,12 @@
           "type": "string",
           "const": "deny-clear-tts-cache",
           "markdownDescription": "Denies the clear_tts_cache command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the clear_video_cache command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-clear-video-cache",
+          "markdownDescription": "Denies the clear_video_cache command without any pre-configured scope."
         },
         {
           "description": "Denies the cli_install command without any pre-configured scope.",
@@ -975,6 +1215,12 @@
           "markdownDescription": "Denies the export_opml command without any pre-configured scope."
         },
         {
+          "description": "Denies the extract_takeout_zip command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-extract-takeout-zip",
+          "markdownDescription": "Denies the extract_takeout_zip command without any pre-configured scope."
+        },
+        {
           "description": "Denies the fetch_cover_data_url command without any pre-configured scope.",
           "type": "string",
           "const": "deny-fetch-cover-data-url",
@@ -1023,6 +1269,12 @@
           "markdownDescription": "Denies the learn_clip command without any pre-configured scope."
         },
         {
+          "description": "Denies the library_stats command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-library-stats",
+          "markdownDescription": "Denies the library_stats command without any pre-configured scope."
+        },
+        {
           "description": "Denies the list_audio_cache command without any pre-configured scope.",
           "type": "string",
           "const": "deny-list-audio-cache",
@@ -1053,6 +1305,12 @@
           "markdownDescription": "Denies the list_shows command without any pre-configured scope."
         },
         {
+          "description": "Denies the list_video_cache command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-list-video-cache",
+          "markdownDescription": "Denies the list_video_cache command without any pre-configured scope."
+        },
+        {
           "description": "Denies the listening_stats command without any pre-configured scope.",
           "type": "string",
           "const": "deny-listening-stats",
@@ -1065,10 +1323,22 @@
           "markdownDescription": "Denies the llm_chat command without any pre-configured scope."
         },
         {
+          "description": "Denies the load_more_episodes command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-load-more-episodes",
+          "markdownDescription": "Denies the load_more_episodes command without any pre-configured scope."
+        },
+        {
           "description": "Denies the load_transcript command without any pre-configured scope.",
           "type": "string",
           "const": "deny-load-transcript",
           "markdownDescription": "Denies the load_transcript command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the local_media_url command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-local-media-url",
+          "markdownDescription": "Denies the local_media_url command without any pre-configured scope."
         },
         {
           "description": "Denies the local_transcribe command without any pre-configured scope.",
@@ -1101,6 +1371,12 @@
           "markdownDescription": "Denies the log_listen command without any pre-configured scope."
         },
         {
+          "description": "Denies the mark_show_seen command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-mark-show-seen",
+          "markdownDescription": "Denies the mark_show_seen command without any pre-configured scope."
+        },
+        {
           "description": "Denies the mcp_agent_connect command without any pre-configured scope.",
           "type": "string",
           "const": "deny-mcp-agent-connect",
@@ -1131,10 +1407,22 @@
           "markdownDescription": "Denies the network_check command without any pre-configured scope."
         },
         {
+          "description": "Denies the official_transcript_doc command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-official-transcript-doc",
+          "markdownDescription": "Denies the official_transcript_doc command without any pre-configured scope."
+        },
+        {
           "description": "Denies the open_data_folder command without any pre-configured scope.",
           "type": "string",
           "const": "deny-open-data-folder",
           "markdownDescription": "Denies the open_data_folder command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the open_mic_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-open-mic-settings",
+          "markdownDescription": "Denies the open_mic_settings command without any pre-configured scope."
         },
         {
           "description": "Denies the open_privacy_settings command without any pre-configured scope.",
@@ -1191,6 +1479,12 @@
           "markdownDescription": "Denies the rescan_asr_models command without any pre-configured scope."
         },
         {
+          "description": "Denies the retranscribe_clip command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-retranscribe-clip",
+          "markdownDescription": "Denies the retranscribe_clip command without any pre-configured scope."
+        },
+        {
           "description": "Denies the reveal_file command without any pre-configured scope.",
           "type": "string",
           "const": "deny-reveal-file",
@@ -1213,6 +1507,18 @@
           "type": "string",
           "const": "deny-save-time-map",
           "markdownDescription": "Denies the save_time_map command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the save_transcript command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-save-transcript",
+          "markdownDescription": "Denies the save_transcript command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the search_library command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-search-library",
+          "markdownDescription": "Denies the search_library command without any pre-configured scope."
         },
         {
           "description": "Denies the search_podcasts command without any pre-configured scope.",
@@ -1245,10 +1551,46 @@
           "markdownDescription": "Denies the set_settings command without any pre-configured scope."
         },
         {
+          "description": "Denies the shadow_clear command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-shadow-clear",
+          "markdownDescription": "Denies the shadow_clear command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the shadow_hear command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-shadow-hear",
+          "markdownDescription": "Denies the shadow_hear command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the shadow_ready command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-shadow-ready",
+          "markdownDescription": "Denies the shadow_ready command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the shadow_start command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-shadow-start",
+          "markdownDescription": "Denies the shadow_start command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the shadow_stop command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-shadow-stop",
+          "markdownDescription": "Denies the shadow_stop command without any pre-configured scope."
+        },
+        {
           "description": "Denies the share_guide command without any pre-configured scope.",
           "type": "string",
           "const": "deny-share-guide",
           "markdownDescription": "Denies the share_guide command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the share_polished command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-share-polished",
+          "markdownDescription": "Denies the share_polished command without any pre-configured scope."
         },
         {
           "description": "Denies the share_translation command without any pre-configured scope.",
@@ -1281,6 +1623,54 @@
           "markdownDescription": "Denies the storage_info command without any pre-configured scope."
         },
         {
+          "description": "Denies the sync_cloud_create command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-sync-cloud-create",
+          "markdownDescription": "Denies the sync_cloud_create command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the sync_cloud_info command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-sync-cloud-info",
+          "markdownDescription": "Denies the sync_cloud_info command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the sync_cloud_join command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-sync-cloud-join",
+          "markdownDescription": "Denies the sync_cloud_join command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the sync_cloud_leave command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-sync-cloud-leave",
+          "markdownDescription": "Denies the sync_cloud_leave command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the sync_icloud_check command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-sync-icloud-check",
+          "markdownDescription": "Denies the sync_icloud_check command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the sync_now command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-sync-now",
+          "markdownDescription": "Denies the sync_now command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the sync_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-sync-status",
+          "markdownDescription": "Denies the sync_status command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the sync_webdav_test command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-sync-webdav-test",
+          "markdownDescription": "Denies the sync_webdav_test command without any pre-configured scope."
+        },
+        {
           "description": "Denies the translate_batch command without any pre-configured scope.",
           "type": "string",
           "const": "deny-translate-batch",
@@ -1291,6 +1681,12 @@
           "type": "string",
           "const": "deny-translate-texts",
           "markdownDescription": "Denies the translate_texts command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the trim_video_cache command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-trim-video-cache",
+          "markdownDescription": "Denies the trim_video_cache command without any pre-configured scope."
         },
         {
           "description": "Denies the tts_speak command without any pre-configured scope.",
@@ -1315,6 +1711,12 @@
           "type": "string",
           "const": "deny-use-youtube-track",
           "markdownDescription": "Denies the use_youtube_track command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the video_clip_analyze command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-video-clip-analyze",
+          "markdownDescription": "Denies the video_clip_analyze command without any pre-configured scope."
         },
         {
           "description": "Denies the video_clip_env command without any pre-configured scope.",
@@ -1347,6 +1749,30 @@
           "markdownDescription": "Denies the video_clip_warm command without any pre-configured scope."
         },
         {
+          "description": "Denies the youtube_audio_stream command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-youtube-audio-stream",
+          "markdownDescription": "Denies the youtube_audio_stream command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the youtube_sign_in command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-youtube-sign-in",
+          "markdownDescription": "Denies the youtube_sign_in command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the youtube_sign_out command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-youtube-sign-out",
+          "markdownDescription": "Denies the youtube_sign_out command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the youtube_signed_in command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-youtube-signed-in",
+          "markdownDescription": "Denies the youtube_signed_in command without any pre-configured scope."
+        },
+        {
           "description": "Denies the youtube_stream command without any pre-configured scope.",
           "type": "string",
           "const": "deny-youtube-stream",
@@ -1357,6 +1783,12 @@
           "type": "string",
           "const": "deny-youtube-subscriptions",
           "markdownDescription": "Denies the youtube_subscriptions command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the youtube_subscriptions_from_cookies command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-youtube-subscriptions-from-cookies",
+          "markdownDescription": "Denies the youtube_subscriptions_from_cookies command without any pre-configured scope."
         },
         {
           "description": "Denies the youtube_tracks command without any pre-configured scope.",

@@ -130,7 +130,31 @@ fn url_ext(url: &str) -> Option<String> {
     }
 }
 
+/// 复用单个 FormatReader 批量截取多个本地文件窗口（探针对齐提速，避免反复建解码器）。
+pub fn cut_file_windows(path: &Path, windows: &[(f64, f64)]) -> Result<Vec<Vec<f32>>> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_string);
+    let file = std::fs::File::open(path)?;
+    extract_windows(Box::new(file), ext.as_deref(), windows, false)
+}
+
+/// 复用单个 HTTP RangeReader 与 FormatReader 批量截取远程音频窗口（探针对齐免下整集）。
+pub async fn cut_url_windows(url: &str, windows: &[(f64, f64)]) -> Result<Vec<Vec<f32>>> {
+    let ext = url_ext(url);
+    let url = url.to_string();
+    let wins = windows.to_vec();
+    let rt = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let reader = RangeReader::connect(rt, url)?;
+        extract_windows(Box::new(reader), ext.as_deref(), &wins, false)
+    })
+    .await?
+}
+
 /// 精确截取 `[start, end]` 为 16kHz 单声道 PCM（无留白/淡入淡出，供字幕语音探针对齐复用）。
+#[allow(dead_code)]
 pub fn extract_raw(
     src: Box<dyn MediaSource>,
     ext: Option<&str>,
@@ -157,6 +181,19 @@ fn extract_window(
     to: f64,
     apply_fade: bool,
 ) -> Result<Vec<f32>> {
+    let mut list = extract_windows(src, ext, &[(from, to)], apply_fade)?;
+    Ok(list.pop().unwrap_or_default())
+}
+
+fn extract_windows(
+    src: Box<dyn MediaSource>,
+    ext: Option<&str>,
+    windows: &[(f64, f64)],
+    apply_fade: bool,
+) -> Result<Vec<Vec<f32>>> {
+    if windows.is_empty() {
+        return Ok(Vec::new());
+    }
     let stream = MediaSourceStream::new(src, Default::default());
     let mut hint = Hint::new();
     if let Some(e) = ext {
@@ -185,19 +222,6 @@ fn extract_window(
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|err| anyhow!("不支持的音频编码：{err}"))?;
 
-    if from > 1.0 {
-        let t = Time::new(from.floor() as u64, from.fract());
-        fmt.seek(
-            SeekMode::Coarse,
-            SeekTo::Time {
-                time: t,
-                track_id: Some(track_id),
-            },
-        )
-        .map_err(|err| anyhow!("这个音频不能跳转：{err}"))?;
-        decoder.reset();
-    }
-
     let ts_secs = |ts: u64| match time_base {
         Some(tb) => {
             let t = tb.calc_time(ts);
@@ -206,58 +230,115 @@ fn extract_window(
         None => ts as f64 / rate as f64,
     };
 
-    let mut resample = Resampler::new(rate, SAMPLE_RATE);
+    let mut results = Vec::with_capacity(windows.len());
     let mut buf: Option<SampleBuffer<f32>> = None;
-    loop {
-        let packet = match fmt.next_packet() {
-            Ok(p) => p,
-            Err(SymError::IoError(io)) if io.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(SymError::ResetRequired) => break,
-            Err(err) => return Err(anyhow!("读取音频失败：{err}")),
-        };
-        if packet.track_id() != track_id {
+
+    for &(raw_from, to) in windows {
+        let from = raw_from.max(0.0);
+        if to <= from {
+            results.push(Vec::new());
             continue;
         }
-        let t0 = ts_secs(packet.ts());
-        if t0 > to {
-            break;
+        // 多窗口场景总是尝试跳转到目标起点前 0.5s 以降低粗跳转越界概率
+        let seek_target = (from - 0.5).max(0.0);
+        if seek_target > 0.0 || results.len() > 0 {
+            let t = Time::new(seek_target.floor() as u64, seek_target.fract());
+            if fmt
+                .seek(
+                    SeekMode::Coarse,
+                    SeekTo::Time {
+                        time: t,
+                        track_id: Some(track_id),
+                    },
+                )
+                .is_err()
+                && windows.len() == 1
+                && from > 1.0
+            {
+                return Err(anyhow!("这个音频不能跳转"));
+            }
+            decoder.reset();
         }
-        let decoded = match decoder.decode(&packet) {
-            Ok(d) => d,
-            Err(SymError::DecodeError(_)) => continue,
-            Err(err) => return Err(anyhow!("解码失败：{err}")),
-        };
-        let spec = *decoded.spec();
-        let ch = spec.channels.count().max(1);
-        if buf
-            .as_ref()
-            .is_none_or(|b| b.capacity() < decoded.capacity() * ch)
-        {
-            buf = Some(SampleBuffer::new(decoded.capacity() as u64, spec));
-        }
-        let slot = buf.as_mut().unwrap();
-        slot.copy_interleaved_ref(decoded);
-        for (i, frame) in slot.samples().chunks(ch).enumerate() {
-            let t = t0 + i as f64 / spec.rate as f64;
-            if t >= from && t <= to {
-                let mono = frame.iter().sum::<f32>() / ch as f32;
-                resample.push(mono);
+
+        let mut resample = Resampler::new(rate, SAMPLE_RATE);
+        let mut first_kept_t: Option<f64> = None;
+        loop {
+            let packet = match fmt.next_packet() {
+                Ok(p) => p,
+                Err(SymError::IoError(io)) if io.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    break
+                }
+                Err(SymError::ResetRequired) => break,
+                Err(err) => {
+                    if windows.len() > 1 {
+                        break;
+                    }
+                    return Err(anyhow!("读取音频失败：{err}"));
+                }
+            };
+            if packet.track_id() != track_id {
+                continue;
+            }
+            let t0 = ts_secs(packet.ts());
+            if t0 > to {
+                break;
+            }
+            let decoded = match decoder.decode(&packet) {
+                Ok(d) => d,
+                Err(SymError::DecodeError(_)) => continue,
+                Err(err) => {
+                    if windows.len() > 1 {
+                        break;
+                    }
+                    return Err(anyhow!("解码失败：{err}"));
+                }
+            };
+            let spec = *decoded.spec();
+            let ch = spec.channels.count().max(1);
+            if buf
+                .as_ref()
+                .is_none_or(|b| b.capacity() < decoded.capacity() * ch)
+            {
+                buf = Some(SampleBuffer::new(decoded.capacity() as u64, spec));
+            }
+            let slot = buf.as_mut().unwrap();
+            slot.copy_interleaved_ref(decoded);
+            for (i, frame) in slot.samples().chunks(ch).enumerate() {
+                let t = t0 + i as f64 / spec.rate as f64;
+                if t >= from && t <= to {
+                    if first_kept_t.is_none() {
+                        first_kept_t = Some(t);
+                    }
+                    let mono = frame.iter().sum::<f32>() / ch as f32;
+                    resample.push(mono);
+                }
             }
         }
-    }
 
-    let mut out = resample.finish();
-    if apply_fade {
-        // ~20ms 淡入淡出，避免咔哒声。
-        let fade = ((SAMPLE_RATE as usize) / 50).min(out.len() / 2);
-        let n = out.len();
-        for i in 0..fade {
-            let g = i as f32 / fade as f32;
-            out[i] *= g;
-            out[n - 1 - i] *= g;
+        let mut out = resample.finish();
+        // 粗跳转若越过 `from` 超过 50ms，前置补静音保持相对时间轴严格准确（探针对齐关键）
+        if let Some(actual_start) = first_kept_t {
+            let overshoot = actual_start - from;
+            if overshoot > 0.05 && overshoot < (to - from) {
+                let pad_len = (overshoot * SAMPLE_RATE as f64).round() as usize;
+                let mut padded = vec![0.0f32; pad_len];
+                padded.extend_from_slice(&out);
+                out = padded;
+            }
         }
+        if apply_fade {
+            // ~20ms 淡入淡出，避免咔哒声。
+            let fade = ((SAMPLE_RATE as usize) / 50).min(out.len() / 2);
+            let n = out.len();
+            for i in 0..fade {
+                let g = i as f32 / fade as f32;
+                out[i] *= g;
+                out[n - 1 - i] *= g;
+            }
+        }
+        results.push(out);
     }
-    Ok(out)
+    Ok(results)
 }
 
 /// 经 HTTP Range 按 96KB 分片读远程音频；跟随重定向后的落地 URL。

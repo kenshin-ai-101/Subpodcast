@@ -66,6 +66,8 @@ export function ShowView({ showId }: { showId: string }) {
   const show = shows.find((s) => s.id === showId);
   const [eps, setEps] = useState<Episode[] | null>(null);
   const [busy, setBusy] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [hasMoreHistory, setHasMoreHistory] = useState(true);
   const [filter, setFilter] = useState<Filter>("all");
   const [expanded, setExpanded] = useState(false);
   const [menu, setMenu] = useState(false);
@@ -78,16 +80,18 @@ export function ShowView({ showId }: { showId: string }) {
     setExpanded(false);
     setMenu(false);
     setQuery("");
+    setHasMoreHistory(true);
+    void api.markShowSeen(showId).catch(() => {});
     void api
       .listEpisodes(showId, 10_000)
       .then((list) => {
         setEps(list);
-        // 打开详情时用列表长度回写侧栏，避免刷新后角标与本页「全部」漂移
+        // 打开详情时用列表长度回写侧栏，并清零未读计数
         const n = list.length;
         const cur = useStore.getState().shows;
-        if (cur.some((s) => s.id === showId && (s.episodeCount ?? 0) !== n)) {
+        if (cur.some((s) => s.id === showId && ((s.episodeCount ?? 0) !== n || (s.newCount ?? 0) > 0))) {
           useStore.getState().set({
-            shows: cur.map((s) => (s.id === showId ? { ...s, episodeCount: n } : s)),
+            shows: cur.map((s) => (s.id === showId ? { ...s, episodeCount: n, newCount: 0 } : s)),
           });
         }
       })
@@ -343,6 +347,37 @@ export function ShowView({ showId }: { showId: string }) {
         <>
           <MonthFilter episodes={byFilter} month={month} onChange={setMonth} />
           <EpisodeList episodes={list} onOpen={openEpisode} />
+          {show.kind === "youtube" && !month && filter === "all" && hasMoreHistory && (
+            <div className="show-load-more">
+              <button
+                type="button"
+                className="btn sm"
+                disabled={loadingMore}
+                onClick={async () => {
+                  setLoadingMore(true);
+                  try {
+                    const res = await api.loadMoreEpisodes(showId, 30);
+                    setHasMoreHistory(res.hasMore && res.added > 0);
+                    const updated = await api.listEpisodes(showId, 10_000);
+                    setEps(updated);
+                    await reloadShows();
+                    notify(
+                      res.added > 0
+                        ? t("已加载 {n} 期更早的节目，当前共 {total} 期", { n: res.added, total: res.total })
+                        : t("已经加载到最早一期了"),
+                    );
+                  } catch (e) {
+                    notify(errText(e));
+                  } finally {
+                    setLoadingMore(false);
+                  }
+                }}
+              >
+                {loadingMore ? <Loader2 size={13} className="spin" /> : null}{" "}
+                {loadingMore ? t("正在加载更早的节目…") : t("加载更早的节目")}
+              </button>
+            </div>
+          )}
         </>
       )}
     </div>

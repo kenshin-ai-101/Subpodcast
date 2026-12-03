@@ -9,6 +9,15 @@
 pub const LOCAL_PORT: u16 = 14427;
 pub const UI_PORTS: u16 = 20;
 
+static BOUND_PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+
+/// 若本地 UI 服务已启动，返回 `/__yt-login` 过渡页地址（消除 WebView2 外部跳转白屏）。
+pub fn yt_login_splash_url() -> Option<String> {
+    BOUND_PORT
+        .get()
+        .map(|port| format!("http://127.0.0.1:{port}/__yt-login"))
+}
+
 #[cfg(not(debug_assertions))]
 fn bind_ui_port(preferred: u16) -> Option<(u16, Vec<std::net::TcpListener>)> {
     use std::net::TcpListener;
@@ -39,6 +48,7 @@ pub fn serve_bundled_ui(app: &tauri::AppHandle) -> anyhow::Result<u16> {
     if port != LOCAL_PORT {
         eprintln!("Subpodcast: port {LOCAL_PORT} busy, using {port}");
     }
+    let _ = BOUND_PORT.set(port);
     let allowed_hosts = [
         format!("localhost:{port}"),
         format!("127.0.0.1:{port}"),
@@ -63,6 +73,20 @@ pub fn serve_bundled_ui(app: &tauri::AppHandle) -> anyhow::Result<u16> {
                     continue;
                 }
                 let path = req.url().split(['?', '#']).next().unwrap_or("/").to_string();
+                if path == "/__yt-login" {
+                    let html = crate::ytlogin::splash_html();
+                    let mut resp = tiny_http::Response::from_data(html.into_bytes());
+                    for (k, v) in [
+                        ("Content-Type", "text/html; charset=utf-8"),
+                        ("Cache-Control", "no-store"),
+                    ] {
+                        if let Ok(h) = tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()) {
+                            resp.add_header(h);
+                        }
+                    }
+                    let _ = req.respond(resp);
+                    continue;
+                }
                 let Some(asset) = resolver.get(path) else {
                     let _ = req.respond(tiny_http::Response::empty(404));
                     continue;

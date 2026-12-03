@@ -58,6 +58,9 @@ pub fn set_proxy(proxy: Option<String>) -> Result<()> {
     };
     *proxy_cell().write().unwrap_or_else(|e| e.into_inner()) = trimmed;
     *client_cell().write().unwrap_or_else(|e| e.into_inner()) = client;
+    crate::yt_stream::cache::clear();
+    crate::ytdlp::clear_needs_cookies();
+    crate::media_proxy::clear_caches();
     Ok(())
 }
 
@@ -135,6 +138,14 @@ fn macos_system_proxy() -> Option<String> {
 
 pub fn client() -> Client {
     client_cell().read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// 强制直连（跳过设置代理与系统代理）的 HTTP 客户端，用于代理失败回退或国内 CDN 直连。
+pub fn direct_client() -> Client {
+    static DIRECT: OnceCell<Client> = OnceCell::new();
+    DIRECT
+        .get_or_init(|| build(None, true).expect("direct http client"))
+        .clone()
 }
 
 fn http_err(url: &str, status: reqwest::StatusCode) -> anyhow::Error {

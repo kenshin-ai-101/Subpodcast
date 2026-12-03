@@ -8,6 +8,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  Check,
+  HardDriveDownload,
+  ListMusic,
   Loader2,
   Maximize2,
   Minimize2,
@@ -15,18 +18,20 @@ import {
   Play,
   RotateCcw,
   RotateCw,
+  SlidersHorizontal,
   Volume1,
   Volume2,
   VolumeX,
 } from "lucide-react";
-import type { Episode, Segment } from "../lib/api";
+import type { Episode, Segment, WordTiming } from "../lib/api";
 import { clock } from "../lib/format";
 import { useT } from "../lib/i18n";
 import { useJobs } from "../lib/jobs";
 import { releaseAudioHost, takeAudioEngine } from "../lib/audioHost";
 import { initialAudioOnly, preferAudio } from "../lib/media";
-import { audioSrc, useOffline } from "../lib/offline";
+import { audioSrc, cacheVideoNow, useOffline } from "../lib/offline";
 import { pieceIndex, pieces } from "../lib/pieces";
+import { useQueue } from "../lib/queue";
 import { openExternalUrl } from "../lib/safeUrl";
 import {
   activeIndex,
@@ -41,11 +46,79 @@ import { alignCurrent, currentMap, loadAlign, toContent } from "../lib/timemap";
 import { setLevel, toggleMute, useVolume } from "../lib/volume";
 import { kickYoutube } from "../lib/ytKick";
 import { useStore } from "../store";
+import { ChapterPopover, SeekChapters } from "./ChapterPopover";
 import { SeekHighlights } from "./HighlightViews";
+import { SleepTimerPopover } from "./SleepTimerPopover";
 import { SubtitleOverlay } from "./SubtitleOverlay";
 import { useYtUi, VideoSlot } from "./YtEngine";
 
 const isCjk = (x: string) => /[\u4e00-\u9fff]/.test(x);
+
+/** 60fps 词级卡拉 OK 扫读：直接操作 DOM class（零 React 帧级重渲），尊重 prefers-reduced-motion。 */
+function KaraokeText({
+  words,
+  episodeId,
+  fallback,
+}: {
+  words?: WordTiming[] | null;
+  episodeId: string;
+  fallback: string;
+}) {
+  const hostRef = useRef<HTMLSpanElement>(null);
+  const reduced =
+    typeof window !== "undefined" &&
+    window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+
+  useEffect(() => {
+    if (!words?.length || reduced) return;
+    let raf = 0;
+    const paint = () => {
+      const el = hostRef.current;
+      if (!el) return;
+      const st = useStore.getState();
+      const now = st.current?.id === episodeId ? (st.scrubTime ?? st.time) : -1;
+      const nodes = el.children;
+      for (let i = 0; i < words.length && i < nodes.length; i++) {
+        const w = words[i]!;
+        const span = nodes[i] as HTMLElement;
+        const past = now >= w.e;
+        const cur = now >= w.s && now < w.e;
+        span.classList.toggle("kw-past", past);
+        span.classList.toggle("kw-now", cur);
+      }
+      if (st.playing && st.current?.id === episodeId) {
+        raf = requestAnimationFrame(paint);
+      }
+    };
+    paint();
+    const off = useStore.subscribe((s, prev) => {
+      if (
+        s.current?.id === episodeId &&
+        (s.playing !== prev.playing || s.scrubTime !== prev.scrubTime || Math.abs(s.time - prev.time) > 0.25)
+      ) {
+        cancelAnimationFrame(raf);
+        paint();
+      }
+    });
+    return () => {
+      cancelAnimationFrame(raf);
+      off();
+    };
+  }, [words, episodeId, reduced]);
+
+  if (!words?.length || reduced) return <>{fallback}</>;
+  const cjk = isCjk(fallback);
+  return (
+    <span ref={hostRef} className="karaoke-line">
+      {words.map((w, idx) => (
+        <span key={`${w.s}-${idx}`} className="kw">
+          {w.w}
+          {!cjk && idx < words.length - 1 ? " " : ""}
+        </span>
+      ))}
+    </span>
+  );
+}
 
 /** 加载中转圈；悬停变暂停，点击取消。 */
 function LoadingIcon({ size }: { size: number }) {
@@ -158,7 +231,7 @@ function AudioSubtitles({
           : null;
 
   const line = (
-    l: { orig: string; zh?: string | null },
+    l: { orig: string; zh?: string | null; words?: WordTiming[] | null },
     role: "now" | "next",
     key: string,
   ) => {
@@ -168,14 +241,25 @@ function AudioSubtitles({
     return (
       <div key={key} className={`asub-line ${role}`} aria-hidden={role === "next"}>
         {showZh && <p className="sub-zh">{l.zh}</p>}
-        {showOrig && <p className="sub-orig">{l.orig}</p>}
+        {showOrig && (
+          <p className="sub-orig">
+            {role === "now" && l.words?.length && readIndex == null ? (
+              <KaraokeText words={l.words} episodeId={episodeId} fallback={l.orig} />
+            ) : (
+              l.orig
+            )}
+          </p>
+        )}
       </div>
     );
   };
 
+  const nowWithWords =
+    seg.words?.length && origPs.length === 1 ? { ...nowLine, words: seg.words } : nowLine;
+
   return (
     <div className="asub" aria-live="off">
-      {line(nowLine, "now", `${i}-${k}`)}
+      {line(nowWithWords, "now", `${i}-${k}`)}
       {nextLine && line(nextLine, "next", `${i}-${k}-n`)}
     </div>
   );
@@ -234,7 +318,177 @@ function VolumeControl() {
   );
 }
 
+function DspControl() {
+  const t = useT();
+  const { voiceBoost, trimSilence, saveSettings } = useStore(
+    useShallow((s) => ({
+      voiceBoost: !!s.settings.voiceBoost,
+      trimSilence: !!s.settings.trimSilence,
+      saveSettings: s.saveSettings,
+    })),
+  );
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: PointerEvent) => {
+      if (!box.current?.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener("pointerdown", onDown);
+    return () => document.removeEventListener("pointerdown", onDown);
+  }, [open]);
+
+  const anyOn = voiceBoost || trimSilence;
+  return (
+    <div className="media-pop-wrap" ref={box}>
+      <button
+        type="button"
+        className={`icon-btn dsp-btn${anyOn ? " on" : ""}`}
+        title={t("音效增强（人声增强 / 跳过静音）")}
+        aria-label={t("音效增强")}
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <SlidersHorizontal size={15} />
+      </button>
+      {open && (
+        <div className="media-pop" role="menu">
+          <div className="pop-label">{t("播客音效")}</div>
+          <button
+            type="button"
+            role="menuitemcheckbox"
+            aria-checked={voiceBoost}
+            onClick={() => void saveSettings({ voiceBoost: !voiceBoost })}
+          >
+            <span>{t("人声增强")}</span>
+            {voiceBoost && <Check size={13} />}
+          </button>
+          <button
+            type="button"
+            role="menuitemcheckbox"
+            aria-checked={trimSilence}
+            onClick={() => void saveSettings({ trimSilence: !trimSilence })}
+          >
+            <span>{t("跳过静音停顿")}</span>
+            {trimSilence && <Check size={13} />}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function QualityControl({ videoId }: { videoId: string }) {
+  const t = useT();
+  const { streamSource, qualityLevels, activeLevel, setQuality } = useYtUi(
+    useShallow((s) => ({
+      streamSource: s.streamSource,
+      qualityLevels: s.qualityLevels,
+      activeLevel: s.activeLevel,
+      setQuality: s.setQuality,
+    })),
+  );
+  const cached = useOffline((s) => s.videoCached[videoId]);
+  const cachingPct = useOffline((s) => s.videoProgress[videoId]);
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: PointerEvent) => {
+      if (!box.current?.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener("pointerdown", onDown);
+    return () => document.removeEventListener("pointerdown", onDown);
+  }, [open]);
+
+  const badge =
+    cachingPct != null
+      ? `${t("缓存中")} ${Math.round(cachingPct * 100)}%`
+      : streamSource === "local" || cached
+        ? t("本地高清")
+        : activeLevel >= 0 && qualityLevels.find((l) => l.index === activeLevel)
+          ? `${qualityLevels.find((l) => l.index === activeLevel)!.height}p`
+          : streamSource === "hls"
+            ? "HLS"
+            : streamSource === "mp4"
+              ? "MP4"
+              : t("画质");
+
+  return (
+    <div className="media-pop-wrap" ref={box}>
+      <button
+        type="button"
+        className="btn ghost sm"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <HardDriveDownload size={13} /> {badge}
+      </button>
+      {open && (
+        <div className="media-pop down" role="menu">
+          {qualityLevels.length > 0 && setQuality && (
+            <>
+              <div className="pop-label">{t("在线画质")}</div>
+              <button
+                type="button"
+                role="menuitemradio"
+                aria-checked={activeLevel === -1}
+                onClick={() => {
+                  setQuality(-1);
+                  setOpen(false);
+                }}
+              >
+                <span>{t("自动清晰度")}</span>
+                {activeLevel === -1 && <Check size={13} />}
+              </button>
+              {[...qualityLevels]
+                .sort((a, b) => b.height - a.height)
+                .map((lv) => (
+                  <button
+                    key={lv.index}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={activeLevel === lv.index}
+                    onClick={() => {
+                      setQuality(lv.index);
+                      setOpen(false);
+                    }}
+                  >
+                    <span>{lv.height}p</span>
+                    {activeLevel === lv.index && <Check size={13} />}
+                  </button>
+                ))}
+              <div className="menu-sep" role="separator" />
+            </>
+          )}
+          <button
+            type="button"
+            role="menuitem"
+            disabled={!!cached || cachingPct != null}
+            onClick={() => {
+              setOpen(false);
+              void cacheVideoNow(videoId, 1080);
+            }}
+          >
+            <span>
+              {cached
+                ? t("已缓存本地高清")
+                : cachingPct != null
+                  ? t("正在缓存… {pct}%", { pct: Math.round(cachingPct * 100) })
+                  : t("缓存 1080p 本地播放")}
+            </span>
+            {cached && <Check size={13} />}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ControlsBar({
+  episode,
   episodeId,
   live,
   busy,
@@ -248,7 +502,9 @@ function ControlsBar({
   cancelDrag,
   onPlayToggle,
   compact = false,
+  showDsp = false,
 }: {
+  episode?: Episode;
   episodeId: string;
   live: boolean;
   busy: boolean;
@@ -262,8 +518,10 @@ function ControlsBar({
   cancelDrag: () => void;
   onPlayToggle: () => void;
   compact?: boolean;
+  showDsp?: boolean;
 }) {
   const t = useT();
+  const queueLen = useQueue((s) => s.items.length);
   const fill = `${shownLength ? Math.min(100, (shownBarTime / shownLength) * 100) : 0}%`;
   return (
     <div className={`controls${compact ? " compact" : ""}`}>
@@ -310,6 +568,13 @@ function ControlsBar({
             onSeek={(sec) => useStore.getState().player?.seek(sec)}
           />
         )}
+        {!compact && (
+          <SeekChapters
+            episodeId={episodeId}
+            length={shownLength}
+            onSeek={(sec) => useStore.getState().player?.seek(sec)}
+          />
+        )}
         <input
           className="seek"
           type="range"
@@ -319,6 +584,13 @@ function ControlsBar({
           value={Math.min(shownBarTime, shownLength || shownBarTime)}
           style={{ "--fill": fill } as React.CSSProperties}
           disabled={!live}
+          onPointerDown={(e) => {
+            try {
+              e.currentTarget.setPointerCapture(e.pointerId);
+            } catch {
+              /* ignore */
+            }
+          }}
           onChange={(e) => onDrag(Number(e.target.value))}
           onPointerUp={commitDrag}
           onPointerCancel={cancelDrag}
@@ -341,15 +613,45 @@ function ControlsBar({
         />
       </div>
       <span className="time">{clock(shownLength)}</span>
+      {!compact && episode && (
+        <ChapterPopover
+          ep={episode}
+          time={shownSubTime}
+          onSeek={(sec) => useStore.getState().player?.seek(sec)}
+        />
+      )}
+      {!compact && <SleepTimerPopover />}
+      {!compact && (
+        <button
+          type="button"
+          className={`icon-btn queue-btn${queueLen > 0 ? " has-q" : ""}`}
+          title={t("待播列表（Q）")}
+          aria-label={t("待播列表")}
+          onClick={() => useQueue.getState().toggleOpen()}
+        >
+          <ListMusic size={15} />
+          {queueLen > 0 && <span className="q-badge">{queueLen > 9 ? "9+" : queueLen}</span>}
+        </button>
+      )}
+      {showDsp && !compact && <DspControl />}
       <VolumeControl />
       <button
         type="button"
         className={`rate-btn${rate >= 2 ? " fast" : ""}`}
-        title={t("播放速度")}
+        title={t("播放速度（按节目记忆）")}
         disabled={!live}
         onClick={() => {
           const next = RATES[(RATES.indexOf(rate) + 1) % RATES.length] ?? 1;
-          useStore.getState().player?.setRate(next);
+          const st = useStore.getState();
+          st.player?.setRate(next);
+          if (episode?.showId) {
+            void st.saveSettings({
+              playbackRate: next,
+              showRates: { ...(st.settings.showRates ?? {}), [episode.showId]: next },
+            });
+          } else {
+            void st.saveSettings({ playbackRate: next });
+          }
         }}
       >
         {rate}x
@@ -594,6 +896,7 @@ export function PlayerBar({ episode }: { episode: Episode }) {
               {t("仅音频")}
             </button>
           </div>
+          {!audioOnly && videoId && <QualityControl videoId={videoId} />}
         </div>
       )}
 
@@ -712,7 +1015,20 @@ export function PlayerBar({ episode }: { episode: Episode }) {
             }
             aria-label={busy ? t("正在加载…（点击取消）") : shownPlaying ? t("暂停") : t("播放")}
           >
-            {source.cover ? <img src={source.cover} alt="" /> : <span className="cover-fallback" />}
+            {source.cover ? (
+              <img
+                src={source.cover}
+                alt=""
+                onLoad={(e) => {
+                  const img = e.currentTarget;
+                  if (videoId && img.naturalWidth > 0 && img.naturalWidth <= 120 && !img.src.includes("hqdefault.jpg")) {
+                    img.src = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+                  }
+                }}
+              />
+            ) : (
+              <span className="cover-fallback" />
+            )}
             <span className={`cover-play-btn ${shownPlaying ? "playing" : ""}${busy ? " loading" : ""}`}>
               {busy ? (
                 <LoadingIcon size={30} />
@@ -738,6 +1054,7 @@ export function PlayerBar({ episode }: { episode: Episode }) {
       )}
 
       <ControlsBar
+        episode={source}
         episodeId={source.id}
         live={live}
         busy={busy}
@@ -750,6 +1067,7 @@ export function PlayerBar({ episode }: { episode: Episode }) {
         commitDrag={commitDrag}
         cancelDrag={cancelDrag}
         onPlayToggle={playToggle}
+        showDsp={!showVideo && hasFile}
       />
     </>
   );

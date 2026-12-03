@@ -13,16 +13,21 @@ import {
   Captions,
   ChevronDown,
   ExternalLink,
+  ListEnd,
+  ListStart,
   MessageCircle,
   MoreHorizontal,
   PanelRightClose,
   PanelRightOpen,
+  Quote,
+  Scissors,
   ScrollText,
   Trash2,
   Youtube,
 } from "lucide-react";
 import { openExternalUrl } from "../lib/safeUrl";
 import { api, type Episode } from "../lib/api";
+import { useClipMark } from "../lib/clipMark";
 import { ask } from "../lib/confirm";
 import { date, duration, parseClock, plainText } from "../lib/format";
 import { tNow, useT } from "../lib/i18n";
@@ -37,18 +42,21 @@ import {
   removeDownload,
   useOffline,
 } from "../lib/offline";
+import { useQueue } from "../lib/queue";
 import { mayHaveYoutubeTwin, showLinks } from "../lib/showLinks";
 import { useStore } from "../store";
 import { ChatPane } from "./ChatPane";
 import { TopBar } from "./Chrome";
+import { ClipTimelineDrawer } from "./ClipTimelineDrawer";
 import { DeepRead } from "./DeepRead";
 import { PlayerBar } from "./PlayerBar";
 import { YtVideoStrip, usePromo } from "./PromoBanner";
+import { QuotesPanel } from "./QuotesPanel";
 import { Splitter } from "./Splitter";
 import { SummaryPane } from "./SummaryPane";
 import { TranscriptPane } from "./TranscriptPane";
 
-type Tab = "transcript" | "deep" | "summary" | "chat";
+type Tab = "transcript" | "deep" | "summary" | "quotes" | "chat";
 
 /** 简介章节时间（`00:00 开场`）→ 跳转按钮；链接外开浏览器。 */
 function withStamps(text: string, seek: (sec: number) => void): ReactNode[] {
@@ -162,6 +170,28 @@ function EpisodeMoreMenu({
           <button
             type="button"
             role="menuitem"
+            onClick={() => {
+              setOpen(false);
+              useQueue.getState().addNext(ep);
+            }}
+          >
+            <ListStart size={14} />
+            {t("下一集播放")}
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setOpen(false);
+              useQueue.getState().addToQueue(ep);
+            }}
+          >
+            <ListEnd size={14} />
+            {t("加入待播列表")}
+          </button>
+          <button
+            type="button"
+            role="menuitem"
             className={fav ? "on" : undefined}
             onClick={() => {
               setOpen(false);
@@ -261,6 +291,7 @@ export function EpisodeView({ episodeId }: { episodeId: string }) {
     useShallow((s) => ({ current: s.current, load: s.load, shows: s.shows })),
   );
   const fav = useLibrary((s) => s.favorites.some((f) => f.id === episodeId));
+  const clipDrawerOpen = useClipMark((s) => s.open && s.episodeId === episodeId);
   const ytPromo = usePromo();
   const { panel, panelOpen, below, put: putLayout } = useLayout(
     useShallow((l) => ({
@@ -384,9 +415,8 @@ export function EpisodeView({ episodeId }: { episodeId: string }) {
   }
 
   const notes = plainText(ep.notes);
-  const showDeep = !!ep.deep && noDeep !== ep.id;
-  // 字幕在播放器下方时，右栏只保留精读/导读/问答，并打开其中第一项
-  const shownTab: Tab = below && tab === "transcript" ? (showDeep ? "deep" : "summary") : tab;
+  // 精读 Tab 始终可见：有策展精读看精读，有精校稿看精校稿，其余自动提供 AI 精读长文
+  const shownTab: Tab = below && tab === "transcript" ? (ep.deep && noDeep !== ep.id ? "deep" : "summary") : tab;
   const epShow = shows.find((x) => x.id === ep.showId);
   const ytChannel = showLinks(epShow?.feedUrl).youtube;
   const isCurrent = current?.id === ep.id;
@@ -421,11 +451,28 @@ export function EpisodeView({ episodeId }: { episodeId: string }) {
                   <PanelRightOpen size={15} />
                 </button>
               )}
+              {(ep.videoId || ep.audioUrl) && (
+                <button
+                  type="button"
+                  className={`round-btn${clipDrawerOpen ? " on" : ""}`}
+                  title={clipDrawerOpen ? t("收起时间线剪辑") : t("展开时间线剪辑")}
+                  aria-pressed={clipDrawerOpen}
+                  onClick={() => {
+                    const st = useStore.getState();
+                    const cur = st.current?.id === ep.id ? st.time : ep.progress ?? 0;
+                    const dur = st.current?.id === ep.id && st.length > 0 ? st.length : ep.duration ?? 0;
+                    useClipMark.getState().toggle(ep.id, cur, dur);
+                  }}
+                >
+                  <Scissors size={15} />
+                </button>
+              )}
               <DownloadButton ep={ep} />
               <EpisodeMoreMenu ep={ep} isCurrent={isCurrent} fav={fav} />
             </div>
 
             <PlayerBar episode={ep} />
+            <ClipTimelineDrawer ep={ep} />
 
             {below && (
               <section className="ep-transcript" aria-label={t("字幕")}>
@@ -498,18 +545,16 @@ export function EpisodeView({ episodeId }: { episodeId: string }) {
                   <span>{t("字幕")}</span>
                 </button>
               )}
-              {showDeep && (
-                <button
-                  role="tab"
-                  className={shownTab === "deep" ? "on" : ""}
-                  aria-selected={shownTab === "deep"}
-                  title={t("精读")}
-                  onClick={() => setTab("deep")}
-                >
-                  <BookOpen size={15} />
-                  <span>{t("精读")}</span>
-                </button>
-              )}
+              <button
+                role="tab"
+                className={shownTab === "deep" ? "on" : ""}
+                aria-selected={shownTab === "deep"}
+                title={t("精读")}
+                onClick={() => setTab("deep")}
+              >
+                <BookOpen size={15} />
+                <span>{t("精读")}</span>
+              </button>
               <button
                 role="tab"
                 className={shownTab === "summary" ? "on" : ""}
@@ -519,6 +564,16 @@ export function EpisodeView({ episodeId }: { episodeId: string }) {
               >
                 <ScrollText size={15} />
                 <span>{t("导读")}</span>
+              </button>
+              <button
+                role="tab"
+                className={shownTab === "quotes" ? "on" : ""}
+                aria-selected={shownTab === "quotes"}
+                title={t("金句")}
+                onClick={() => setTab("quotes")}
+              >
+                <Quote size={15} />
+                <span>{t("金句")}</span>
               </button>
               <button
                 role="tab"
@@ -542,15 +597,9 @@ export function EpisodeView({ episodeId }: { episodeId: string }) {
             </div>
             <div className="tab-body">
               {shownTab === "transcript" && <TranscriptPane episode={ep} />}
-              {shownTab === "deep" && (
-                <DeepRead ep={ep} onMissing={onMissingDeep}>
-                  <div className="panel-empty">
-                    <p className="lead">{t("这一集还没有精读")}</p>
-                    <p className="muted">{t("这期没有精读长文，字幕和 AI 导读依然可以帮你。")}</p>
-                  </div>
-                </DeepRead>
-              )}
+              {shownTab === "deep" && <DeepRead ep={ep} onMissing={onMissingDeep} />}
               {shownTab === "summary" && <SummaryPane episode={ep} />}
+              {shownTab === "quotes" && <QuotesPanel episode={ep} />}
               {shownTab === "chat" && <ChatPane episode={ep} />}
             </div>
           </section>

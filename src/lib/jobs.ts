@@ -9,7 +9,7 @@ import { create } from "zustand";
 import { api, errText, type Episode, type Segment, type Transcript } from "./api";
 import { useAsrModels } from "./asrModels";
 import { tNow } from "./i18n";
-import { resolveChatModel } from "./modelResolve";
+import { resolveTaskModel, resolveTaskProvider } from "./modelResolve";
 import { loadDownloads } from "./offline";
 import { activeCloudAsr } from "./settings";
 import { loadAlign } from "./timemap";
@@ -19,8 +19,10 @@ export type OfficialState = "idle" | "searching" | "found" | "none" | "error";
 export type TranslateEngine = "google" | "llm" | "youtube" | "shared";
 
 const RATE_LIMIT = /429|rate.?limit|quota|too many|限流|超限/i;
+const TRANSIENT_SERVER = /50[0234]|timeout|timed out|超时|overloaded|temporarily/i;
 const FATAL = /401|403|invalid.?api|api.?key|未配置|没有.?key/i;
-const BATCH = 6;
+const BATCH_FIRST = 12;
+const BATCH_MAIN = 24;
 
 type Batch = { ids: number[] };
 
@@ -48,19 +50,56 @@ function sleep(ms: number, signal?: AbortSignal) {
   });
 }
 
-function toBatches(segments: readonly Segment[], items: (string | null)[]): Batch[] {
+function toBatches(segments: readonly Segment[], items: (string | null)[], playheadSec = 0): Batch[] {
   const missing = segments
     .map((seg, i) => (items[i] == null && seg.text.trim().length > 0 ? i : -1))
     .filter((i) => i >= 0);
-  const out: Batch[] = [];
-  for (let i = 0; i < missing.length; i += BATCH) {
-    out.push({ ids: missing.slice(i, i + BATCH) });
+  if (!missing.length) return [];
+  // 在播放头附近切一个 12 行微批，让首屏 1 秒内出译文，其余按 24 行高吞吐打包
+  let pivot = missing.findIndex((i) => segments[i]!.end >= playheadSec);
+  if (pivot < 0) pivot = 0;
+  const microStart = Math.max(0, pivot - 2);
+  const microIds = missing.slice(microStart, microStart + BATCH_FIRST);
+  const microSet = new Set(microIds);
+  const rest = missing.filter((id) => !microSet.has(id));
+  const out: Batch[] = [{ ids: microIds }];
+  for (let i = 0; i < rest.length; i += BATCH_MAIN) {
+    out.push({ ids: rest.slice(i, i + BATCH_MAIN) });
   }
   return out;
 }
 
 function concurrencyLimits(engine: TranslateEngine): { start: number; max: number } {
-  return engine === "google" ? { start: 2, max: 2 } : { start: 2, max: 4 };
+  return engine === "google" ? { start: 3, max: 4 } : { start: 4, max: 8 };
+}
+
+export function classifyTranslationError(raw: string): {
+  text: string;
+  needsSetup: boolean;
+  retryable: boolean;
+} {
+  if (FATAL.test(raw)) {
+    return {
+      text: tNow("翻译服务鉴权失败，请检查设置中的 API Key 或模型配置：{msg}", { msg: raw }),
+      needsSetup: true,
+      retryable: false,
+    };
+  }
+  if (RATE_LIMIT.test(raw)) {
+    return {
+      text: tNow("翻译触发接口限流（429），已保留已译内容，可稍后点击重试补全未译句"),
+      needsSetup: false,
+      retryable: true,
+    };
+  }
+  if (TRANSIENT_SERVER.test(raw)) {
+    return {
+      text: tNow("翻译服务暂时繁忙或超时，已保留已译内容，点击即可重试未译句"),
+      needsSetup: false,
+      retryable: true,
+    };
+  }
+  return { text: raw, needsSetup: false, retryable: true };
 }
 
 export type AsrProgress = {
@@ -112,7 +151,13 @@ async function ensureAsrListen() {
     const { episodeId, stage, progress, message, segment } = e.payload;
     const cur = useJobs.getState().asrProgress[episodeId];
     const live = cur?.live ? [...cur.live] : [];
-    if (segment?.text) live.push(segment);
+    if (segment?.text) {
+      live.push(segment);
+      // 并发云端分片或增量回传可能乱序：按起点单调排序
+      if (live.length > 1 && live[live.length - 2]!.start > segment.start) {
+        live.sort((a, b) => a.start - b.start);
+      }
+    }
     patch("asrProgress", episodeId, {
       stage,
       progress,
@@ -190,10 +235,25 @@ export async function ensureTranscript(ep: Episode) {
       return false;
     };
 
-    // 即使前端看不到 videoId，也要调官方拉取：Rust 会给词元等双形态回填 YouTube 轨
+    // 官方与共享协同：若官方仅返回 youtube-auto（无标点自动字幕），优先采用共享库里更优质的润色/模型识别版
     try {
       const t = await api.fetchOfficialTranscript(ep.id);
       if (t?.segments?.length) {
+        if (t.source === "youtube-auto") {
+          const sh = await api.sharedTranscript(ep.id).catch(() => null);
+          const betterShared =
+            sh?.segments?.length &&
+            sh.source !== "shared:youtube-auto" &&
+            (sh.source.includes("polished") ||
+              sh.source.includes("qwen3") ||
+              sh.source.includes("whisper") ||
+              sh.source.includes("cloud") ||
+              sh.source === "shared:youtube");
+          if (betterShared) {
+            acceptTranscript(ep.id, sh);
+            return;
+          }
+        }
         acceptTranscript(ep.id, t);
         if (stale && !t.language.toLowerCase().startsWith("zh")) {
           void api.setBlob(ep.id, "track-picked", "auto");
@@ -371,7 +431,8 @@ export async function translateEpisode(ep: Episode, t: Transcript, force?: Trans
       ? t.segments.map(() => null)
       : [...job.items];
   const label: TranslateEngine = keepLabel ? job.engine! : engine;
-  const queue = toBatches(t.segments, items);
+  const playhead = useStore.getState().current?.id === ep.id ? useStore.getState().time : 0;
+  const queue = toBatches(t.segments, items, playhead);
   if (!queue.length) {
     patch("translations", ep.id, { items, running: false, engine: label, error: undefined });
     return;
@@ -385,8 +446,8 @@ export async function translateEpisode(ep: Episode, t: Transcript, force?: Trans
   patch("translations", ep.id, { items, running: true, engine: label, error: undefined });
   void api.setBlob(ep.id, "zh-engine", label);
 
-  const provider =
-    settings.providers[settings.translateProvider] ?? settings.providers[settings.chatProvider];
+  const provider = resolveTaskProvider(settings, "translate");
+  const translateModel = resolveTaskModel(settings, "translate", provider);
   const save = () => {
     globalThis.clearTimeout(saveTimers.get(ep.id));
     saveTimers.set(
@@ -446,13 +507,13 @@ export async function translateEpisode(ep: Episode, t: Transcript, force?: Trans
           quality: settings.translateQuality,
           provider: provider?.id,
           baseUrl: provider?.baseUrl,
-          model: provider?.model,
+          model: translateModel,
           protocol: provider?.protocol,
         });
         merge(new Map(b.ids.map((id, j) => [id, out[j] ?? ""])));
       }
       limited = 0;
-      if (++streak >= 20 && limit < limits.max) {
+      if (++streak >= 10 && limit < limits.max) {
         limit++;
         streak = 0;
       }
@@ -515,7 +576,7 @@ export async function translateEpisode(ep: Episode, t: Transcript, force?: Trans
     countMissingTranslations(t.segments, final.items) === 0
   ) {
     void api
-      .shareTranslation(ep.id, engine, engine === "llm" ? provider?.model ?? "" : "")
+      .shareTranslation(ep.id, engine, engine === "llm" ? translateModel : "")
       .catch(() => {});
   }
 }
@@ -546,15 +607,50 @@ export async function switchYoutubeTrack(ep: Episode, language: string, auto: bo
   autoTranslate(ep);
 }
 
+/** 切回 YouTube 官方字幕（从模型重转写/润色版本恢复）。 */
+export async function restoreYoutubeTranscript(ep: Episode): Promise<Transcript | null> {
+  stopTranslation(ep.id);
+  const t = await api.fetchOfficialTranscript(ep.id);
+  if (!t?.segments?.length) return null;
+  acceptTranscript(ep.id, t);
+  const st = useStore.getState();
+  if (st.current?.id === ep.id) {
+    void loadAlign(ep.id, !ep.videoId || st.audioOnly);
+  }
+  autoTranslate(ep);
+  return t;
+}
+
+/** 替换当前字幕（如 AI 补标点后立即生效，并重跑翻译）。 */
+export function applyTranscriptUpdate(ep: Episode, t: Transcript) {
+  stopTranslation(ep.id);
+  acceptTranscript(ep.id, t);
+  autoTranslate(ep);
+}
+
 /** @deprecated 用 generateTranscript；保留别名以免旧调用断裂 */
 export async function runCloudAsr(ep: Episode) {
   return generateTranscript(ep);
 }
 
-/** 按设置走本机（Qwen3/Whisper）或云端；缺本机模型时先下载。 */
-export async function generateTranscript(ep: Episode) {
+export interface GenerateTranscriptOptions {
+  /** 用户主动重新转写时跳过共享库缓存。 */
+  skipShared?: boolean;
+  /** 临时覆盖引擎："local" 或云端服务 id。 */
+  engine?: string;
+  /** 临时覆盖本机模型 id。 */
+  model?: string;
+  /** 指定语种（默认 "auto"）。 */
+  language?: string;
+}
+
+/** 按设置（或临时指定引擎/模型）走本机或云端识别；缺本机模型时先下载。重转写期间保留旧字幕。 */
+export async function generateTranscript(ep: Episode, opts?: GenerateTranscriptOptions) {
   const settings = useStore.getState().settings;
-  const local = settings.asrEngine === "local";
+  const effEngine = opts?.engine ?? settings.asrEngine;
+  const local = effEngine === "local";
+  const language = opts?.language || "auto";
+  const skipShared = Boolean(opts?.skipShared);
   if (!ep.audioUrl && !ep.videoId) throw new Error(tNow("这集没有可识别的音频"));
 
   await ensureAsrListen();
@@ -565,7 +661,7 @@ export async function generateTranscript(ep: Episode) {
   try {
     let t: Transcript;
     if (local) {
-      const modelId = settings.asrModel || "qwen3-asr";
+      const modelId = opts?.model || settings.asrModel || "qwen3-asr";
       await useAsrModels.getState().refresh();
       let info = useAsrModels.getState().models.find((m) => m.id === modelId);
       if (!info?.installed) {
@@ -576,17 +672,25 @@ export async function generateTranscript(ep: Episode) {
         patch("asrProgress", ep.id, { stage: "download", progress: 0, message: tNow("下载本机模型…") });
         await useAsrModels.getState().download(modelId);
       }
-      t = await api.localTranscribe({ episodeId: ep.id, model: modelId, language: "auto" });
+      t = await api.localTranscribe({
+        episodeId: ep.id,
+        model: modelId,
+        language,
+        skipShared,
+      });
     } else {
-      const cloud = activeCloudAsr(settings);
-      if (!cloud) throw new Error(tNow("请先在设置 › 字幕里选择云端识别服务"));
+      const cloud = activeCloudAsr(
+        effEngine !== "local" ? { ...settings, asrEngine: effEngine } : settings,
+      );
+      if (!cloud) throw new Error(tNow("请先在设置 › 语音识别里选择云端识别服务"));
       t = await api.cloudTranscribe({
         episodeId: ep.id,
         audioUrl: ep.audioUrl ?? undefined,
         provider: cloud.needsKey ? `asr.${cloud.id}` : cloud.id,
         baseUrl: cloud.baseUrl,
         model: cloud.model,
-        language: "auto",
+        language,
+        skipShared,
       });
     }
     patch("transcripts", ep.id, t);
@@ -614,14 +718,11 @@ export async function cancelAsr(epId: string) {
   await api.cancelJob(epId);
 }
 
-/** 问答/导读用的模型是否已就绪（有模型，且需要 Key 时已填）。 */
-export async function llmReady(use: "chat" | "translate" = "chat"): Promise<boolean> {
+/** 问答/导读/翻译用的模型是否已就绪（有模型，且需要 Key 时已填）。 */
+export async function llmReady(use: "chat" | "guide" | "translate" = "chat"): Promise<boolean> {
   const settings = useStore.getState().settings;
   if (use === "translate" && settings.translateMode === "google") return false;
-  const p =
-    use === "translate"
-      ? (settings.providers[settings.translateProvider] ?? settings.providers[settings.chatProvider])
-      : settings.providers[settings.chatProvider];
-  const model = use === "chat" ? resolveChatModel(settings, p) : (p?.model ?? "");
+  const p = resolveTaskProvider(settings, use);
+  const model = resolveTaskModel(settings, use, p);
   return Boolean(model && p && p.baseUrl !== "" && (!p.needsKey || (await api.hasApiKey(p.id))));
 }

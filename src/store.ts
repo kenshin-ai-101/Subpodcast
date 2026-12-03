@@ -34,12 +34,45 @@ function prepareEngines(ep: Episode, audioOnly: boolean) {
 export type View =
   | { kind: "home" }
   | { kind: "discover" }
+  | { kind: "research"; prompt?: string }
+  | { kind: "notes" }
   | { kind: "stats" }
   | { kind: "recent" }
   | { kind: "words" }
   | { kind: "channel"; input: string }
   | { kind: "show"; id: string }
   | { kind: "episode"; id: string };
+
+const CHECKPOINT_KEY = "subpodcast.checkpoint";
+
+interface PlaybackCheckpoint {
+  episodeId: string;
+  time: number;
+  savedAt: number;
+}
+
+export function savePlaybackCheckpoint(episodeId: string, time: number) {
+  try {
+    const payload: PlaybackCheckpoint = { episodeId, time: Math.max(0, Math.round(time * 10) / 10), savedAt: Date.now() };
+    localStorage.setItem(CHECKPOINT_KEY, JSON.stringify(payload));
+  } catch {
+    /* ignore */
+  }
+}
+
+function readPlaybackCheckpoint(): PlaybackCheckpoint | null {
+  try {
+    const raw = localStorage.getItem(CHECKPOINT_KEY);
+    if (!raw) return null;
+    const v = JSON.parse(raw) as Partial<PlaybackCheckpoint>;
+    if (typeof v.episodeId === "string" && v.episodeId && typeof v.time === "number" && Number.isFinite(v.time)) {
+      return { episodeId: v.episodeId, time: v.time, savedAt: Number(v.savedAt ?? 0) };
+    }
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
 
 export interface PlayerHandle {
   /** 字幕时间 → 引擎自行 toPlay */
@@ -155,6 +188,25 @@ export const useStore = create<State>((set, get) => ({
     await downloadsP;
     lastDbVersion = dbVer;
     set({ settings, shows, ready: true, rate: settings.playbackRate ?? 1 });
+    // 重启恢复上次播放的单集（暂停状态停在上次位置，不自动出声）
+    const cp = readPlaybackCheckpoint();
+    if (cp && !get().current) {
+      void api
+        .getEpisode(cp.episodeId)
+        .then((ep) => {
+          if (!ep || get().current) return;
+          const resumed = cp.time > (ep.progress ?? 0) ? { ...ep, progress: cp.time } : ep;
+          const effRate = settings.showRates?.[ep.showId] ?? settings.playbackRate ?? 1;
+          set({
+            current: resumed,
+            time: resumed.progress || 0,
+            length: resumed.duration || 0,
+            audioOnly: initialAudioOnly(resumed),
+            rate: effRate,
+          });
+        })
+        .catch(() => {});
+    }
   },
   async syncFromDisk() {
     const nextVer = await api.dbDataVersion().catch(() => 0);
@@ -232,24 +284,35 @@ export const useStore = create<State>((set, get) => ({
     const audioOnly = initialAudioOnly(ep);
     const keep =
       get().player?.episodeId === ep.id ? get().player : null;
+    const settings = get().settings;
+    const showRate = settings.showRates?.[ep.showId];
+    const effRate = showRate ?? settings.playbackRate ?? get().rate ?? 1;
+    const introSkip = settings.showSkips?.[ep.showId]?.intro ?? 0;
+    const startAt =
+      (ep.progress || 0) < 2 && introSkip > 0 && (!ep.duration || introSkip < ep.duration - 15)
+        ? introSkip
+        : ep.progress || 0;
+    const loadedEp = startAt !== (ep.progress || 0) ? { ...ep, progress: startAt } : ep;
     set({
-      current: ep,
-      time: ep.progress || 0,
+      current: loadedEp,
+      time: startAt,
       rawTime: undefined,
       scrubTime: null,
       gapEnd: null,
       align: null,
       length: ep.duration || 0,
       playing: false,
+      rate: effRate,
       loadingSince: null,
       playWhenReady: null,
       seekWhenReady: null,
       audioOnly,
       player: keep,
     });
-    prepareEngines(ep, audioOnly);
+    savePlaybackCheckpoint(ep.id, startAt);
+    prepareEngines(loadedEp, audioOnly);
     // 走 HTMLAudio 时装 TimeMap（含「有视频但播音轨」——字幕常来自视频轨，需可手动对齐）
-    if (usesAudioEngine(ep, audioOnly) && ep.audioUrl) void loadAlign(ep.id, true);
+    if (usesAudioEngine(loadedEp, audioOnly) && loadedEp.audioUrl) void loadAlign(loadedEp.id, true);
   },
   notify(text, action) {
     set({ toast: text, toastAction: action ?? null });

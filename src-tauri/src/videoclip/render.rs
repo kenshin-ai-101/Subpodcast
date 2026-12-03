@@ -146,11 +146,13 @@ pub struct GraphSpec<'a> {
     pub frame: Option<&'a Frame>,
     /// 静态层（标题、品牌）所在输入号。
     pub static_input: Option<usize>,
-    /// (起, 止, y, 输入号)，时间已在倍速后的时钟上。
-    pub cues: &'a [(f64, f64, i32, usize)],
+    /// (起, 止, x, y, 输入号)，时间已在倍速后的时钟上。
+    pub cues: &'a [(f64, f64, i32, i32, usize)],
     pub cover: Cover,
     pub has_audio: bool,
     pub speed: f64,
+    /// 恒定输出帧率（CFR），解决倍速与非标源帧率导出卡顿。
+    pub out_fps: u32,
 }
 
 #[derive(Debug, PartialEq)]
@@ -163,30 +165,35 @@ pub struct Graph {
 pub fn filter_graph(g: &GraphSpec) -> Graph {
     let mut chains: Vec<String> = Vec::new();
     let sped = (g.speed - 1.0).abs() > 1e-3;
+    let out_fps = g.out_fps.clamp(24, 60);
     let src = if sped {
-        chains.push(format!("[0:v]setpts=PTS/{:.4}[sv]", g.speed));
+        chains.push(format!(
+            "[0:v]setpts=(PTS-STARTPTS)/{:.4},fps={out_fps}[sv]",
+            g.speed
+        ));
         "sv"
     } else {
-        "0:v"
+        chains.push(format!("[0:v]setpts=PTS-STARTPTS,fps={out_fps}[sv]"));
+        "sv"
     };
     chains.push(base_chain(&canvas(g.layout, g.card_bg, g.frame), src, g.crop_x));
 
     let mut cur = String::from("base");
-    let mut layer = |chains: &mut Vec<String>, input: usize, y: i32, enable: Option<String>| {
+    let mut layer = |chains: &mut Vec<String>, input: usize, x: i32, y: i32, enable: Option<String>| {
         let next = format!("l{}", chains.len());
         let when = enable.map(|e| format!(":enable='{e}'")).unwrap_or_default();
         chains.push(format!(
-            "[{cur}][{input}:v]overlay=0:{y}{when}:eof_action=repeat:format=auto[{next}]"
+            "[{cur}][{input}:v]overlay={x}:{y}{when}:eof_action=repeat:format=auto[{next}]"
         ));
         cur = next;
     };
     if let Some(i) = g.static_input {
-        layer(&mut chains, i, 0, None);
+        layer(&mut chains, i, 0, 0, None);
     }
-    for &(s, e, y, i) in g.cues {
+    for &(s, e, x, y, i) in g.cues {
         let s = s.max(0.0);
         let e = e.max(s + 0.05);
-        layer(&mut chains, i, y, Some(format!("between(t,{s:.3},{e:.3})")));
+        layer(&mut chains, i, x, y, Some(format!("between(t,{s:.3},{e:.3})")));
     }
 
     match g.cover {
@@ -353,7 +360,7 @@ async fn compose(
     let mut cues = Vec::with_capacity(req.cues.len());
     for (k, cue) in req.cues.iter().enumerate() {
         inputs.push(add(format!("c{k}.png"), png_bytes(&cue.png_base64)?).await?);
-        cues.push((cue.start, cue.end, cue.y, inputs.len()));
+        cues.push((cue.start, cue.end, cue.x, cue.y, inputs.len()));
     }
     let mode = req.cover_mode.as_str();
     let cover_input = match cover {
@@ -364,8 +371,11 @@ async fn compose(
         _ => None,
     };
 
-    let has_audio = ffmpeg::probe(bin, raw).await.map(|m| m.has_audio).unwrap_or(true);
+    let probed = ffmpeg::probe(bin, raw).await;
+    let has_audio = probed.map(|m| m.has_audio).unwrap_or(true);
+    let src_fps = probed.map(|m| m.fps).unwrap_or(30.0);
     let speed = if req.speed > 0.0 { req.speed.clamp(0.5, 2.0) } else { 1.0 };
+    let out_fps = ffmpeg::target_output_fps(src_fps, speed);
     let cover_kind = match (cover_input, mode) {
         (Some(i), "flash") => Cover::Flash(i),
         (Some(i), "hold") => Cover::Hold(i),
@@ -381,10 +391,14 @@ async fn compose(
         cover: cover_kind,
         has_audio,
         speed,
+        out_fps,
     });
     let held = if matches!(cover_kind, Cover::Hold(_)) { HOLD_SECS } else { 0.0 };
     let total = req.duration / speed + held;
     let tmp = work.join("out.mp4");
+    let lead = req.lead.max(0.0);
+    // 仅当无音频滤镜且无需裁前导 lead 时才允许直接拷贝音频，否则重编 AAC 避免声画错拍
+    let copy_audio = has_audio && !graph.audio_out && lead <= 0.001;
 
     on_progress("render", 0.12, "正在合成视频…");
     ffmpeg::encode_h264(
@@ -395,12 +409,15 @@ async fn compose(
         cancel,
         |p| on_progress("render", 0.12 + p * 0.85, "正在合成视频…"),
         |hw| {
-            let mut a: Vec<String> = vec![
-                "-y".into(),
-                "-ss".into(), format!("{:.3}", req.lead.max(0.0)),
+            let mut a: Vec<String> = vec!["-y".into()];
+            if cfg!(target_os = "macos") && hw {
+                a.extend(["-hwaccel".into(), "videotoolbox".into()]);
+            }
+            a.extend([
+                "-ss".into(), format!("{lead:.3}"),
                 "-t".into(), format!("{:.3}", req.duration),
                 "-i".into(), raw.to_string_lossy().into_owned(),
-            ];
+            ]);
             for name in &inputs {
                 a.extend(["-i".into(), name.clone()]);
             }
@@ -410,7 +427,7 @@ async fn compose(
                 "-map".into(), "[vout]".into(),
                 "-map".into(), audio.into(),
             ]);
-            a.extend(ffmpeg::h264(hw, ":v:0", false));
+            a.extend(ffmpeg::h264_with_fps(hw, ":v:0", false, out_fps));
             if let Some(i) = cover_input.filter(|_| req.embed_thumbnail) {
                 a.extend([
                     "-map".into(), format!("{i}:v"),
@@ -419,9 +436,13 @@ async fn compose(
                     "-disposition:v:1".into(), "attached_pic".into(),
                 ]);
             }
+            if copy_audio {
+                a.extend(["-c:a".into(), "copy".into()]);
+            } else {
+                a.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
+            }
             a.extend([
-                "-c:a".into(), "aac".into(),
-                "-b:a".into(), "192k".into(),
+                "-avoid_negative_ts".into(), "make_zero".into(),
                 "-movflags".into(), "+faststart".into(),
                 "out.mp4".into(),
             ]);
@@ -451,6 +472,7 @@ mod tests {
             cover: Cover::None,
             has_audio: true,
             speed: 1.0,
+            out_fps: 30,
         }
     }
 
@@ -460,7 +482,7 @@ mod tests {
 
     #[test]
     fn layers_cover_and_audio() {
-        let cues = [(0.5, 2.0, 820, 2)];
+        let cues = [(0.5, 2.0, 40, 820, 2)];
         let g = filter_graph(&GraphSpec {
             static_input: Some(1),
             cues: &cues,
@@ -470,7 +492,7 @@ mod tests {
         assert!(g.filter.contains("scale=1920:1080:force_original_aspect_ratio=decrease"));
         assert!(g.filter.contains("color=black"));
         assert!(g.filter.contains("[1:v]overlay=0:0:eof_action=repeat"));
-        assert!(g.filter.contains("[2:v]overlay=0:820:enable='between(t,0.500,2.000)'"));
+        assert!(g.filter.contains("[2:v]overlay=40:820:enable='between(t,0.500,2.000)'"));
         assert!(g.filter.contains("[3:v]overlay=0:0:enable='lt(t,0.140)'"));
         assert!(g.filter.ends_with("format=yuv420p[vout]"));
         assert!(!g.audio_out);
@@ -485,8 +507,8 @@ mod tests {
         });
         assert!(!silent.audio_out && !silent.filter.contains("adelay"));
 
-        let fast = filter_graph(&GraphSpec { speed: 1.5, cover: Cover::Hold(1), ..spec("x", "night", None) });
-        assert!(fast.filter.starts_with("[0:v]setpts=PTS/1.5000[sv];[sv]"));
+        let fast = filter_graph(&GraphSpec { speed: 1.5, out_fps: 60, cover: Cover::Hold(1), ..spec("x", "night", None) });
+        assert!(fast.filter.starts_with("[0:v]setpts=(PTS-STARTPTS)/1.5000,fps=60[sv];[sv]"));
         assert!(fast.filter.contains("[0:a]atempo=1.5000,adelay=1000:all=1[aout]"));
     }
 

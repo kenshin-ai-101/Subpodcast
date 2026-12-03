@@ -1203,6 +1203,7 @@ async fn clip_video_core(
             audio_url,
             cover.as_deref(),
             &[(start, end)],
+            None,
             cancel.clone(),
             |_st, p, m| rpc.progress(progress_token, p * 0.55, 1.0, m),
         )
@@ -1268,7 +1269,11 @@ async fn clip_video_core(
         let mut zh = Vec::new();
         for (i, line) in tr.segments.into_iter().enumerate() {
             if line.end <= start || line.start >= end { continue; }
-            segments.push(Segment { start: (line.start-start).max(0.0), end: line.end.min(end)-start, text: line.text });
+            segments.push(Segment::plain(
+                (line.start - start).max(0.0),
+                line.end.min(end) - start,
+                line.text,
+            ));
             zh.push(translations.as_ref().and_then(|items| items.get(i)).cloned().flatten());
         }
         if !segments.is_empty() {
@@ -1948,7 +1953,7 @@ mod tests {
             has_transcript: true,
             show_title: Some("Show".into()),
         };
-        let segs = vec![Segment { start: 1.5, end: 4.0, text: "Hello world".into() }];
+        let segs = vec![Segment::plain(1.5, 4.0, "Hello world".into())];
         let zh = vec![Some("你好世界".into())];
         let srt = render_transcript_text(&ep, &segs, Some(&zh), "srt", "bilingual");
         assert!(srt.contains("00:00:01,500 --> 00:00:04,000"));

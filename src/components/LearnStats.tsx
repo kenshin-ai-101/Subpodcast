@@ -138,7 +138,9 @@ export function LearnStats({ onOpen }: { onOpen: (id: string) => void }) {
   };
 
   const sel = picked ? days.get(picked) : null;
-  const chips = sel ? [...new Set([...sel.added, ...sel.reviewed])].filter((id) => words[id]) : [];
+  const chips = sel
+    ? [...new Set([...sel.added, ...sel.reviewed])].filter((id) => Object.prototype.hasOwnProperty.call(words, id))
+    : [];
 
   return (
     <section className="hm-box">

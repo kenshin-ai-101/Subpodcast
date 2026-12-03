@@ -6,16 +6,20 @@
  */
 import { Suspense, lazy, useEffect, type CSSProperties } from "react";
 import { useShallow } from "zustand/react/shallow";
-import { useStore } from "./store";
+import { savePlaybackCheckpoint, useStore } from "./store";
 import { api } from "./lib/api";
 import { useLayout, SIDEBAR } from "./lib/layout";
 import { tNow, useT } from "./lib/i18n";
 import { stepSubScale, useReadingSettings } from "./lib/reading";
 import { loadFavorites } from "./lib/library";
 import { flushListening, noteListening } from "./lib/listening";
+import { installMediaSession } from "./lib/mediaSession";
+import { loadNotes, snipCurrentMoment } from "./lib/notes";
 import { activeIndex, armPlayerIntentListener } from "./lib/playback";
+import { useQueue } from "./lib/queue";
 import { useJobs } from "./lib/jobs";
 import { comboOf, keymap, useKeysHelp } from "./lib/shortcuts";
+import { startAutoSync } from "./lib/sync";
 import { stepVolume, toggleMute } from "./lib/volume";
 import { loadYouTube } from "./lib/youtube";
 import { AudioEngine } from "./components/AudioEngine";
@@ -28,6 +32,7 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { HomeView } from "./components/HomeView";
 import { MiniPlayer } from "./components/MiniPlayer";
 import { toggleTheater } from "./components/PlayerBar";
+import { QueueDrawer } from "./components/QueueDrawer";
 import { RecentView } from "./components/RecentView";
 import { ShortcutsHelpModal } from "./components/ShortcutsHelpModal";
 import { ShowView } from "./components/ShowView";
@@ -42,6 +47,8 @@ import { YtEngine } from "./components/YtEngine";
 
 const StatsView = lazy(() => import("./components/StatsView").then((m) => ({ default: m.StatsView })));
 const WordsView = lazy(() => import("./components/WordsBook").then((m) => ({ default: m.WordsView })));
+const NotesView = lazy(() => import("./components/NotesView").then((m) => ({ default: m.NotesView })));
+const ResearchView = lazy(() => import("./components/ResearchView").then((m) => ({ default: m.ResearchView })));
 const SettingsDialog = lazy(() =>
   import("./components/SettingsDialog").then((m) => ({ default: m.SettingsDialog })),
 );
@@ -60,22 +67,41 @@ export default function App() {
   useReadingSettings();
 
   useEffect(() => {
+    let stopSync: (() => void) | undefined;
     void init().then(() => {
       loadFavorites();
+      void useQueue.getState().load();
+      void loadNotes();
       // 预热 iframe API，视频首点少等一轮脚本
       void loadYouTube().catch(() => {});
       window.setTimeout(() => void remindReview(), 4000);
+      stopSync = startAutoSync();
     });
+    return () => {
+      stopSync?.();
+    };
   }, [init]);
 
   useEffect(() => {
+    let lastCpSave = 0;
     const offListen = useStore.subscribe((s, prev) => {
       if (prev.playing && !s.playing && s.current) noteListening(s.current, false);
+      if (s.current && (s.current.id !== prev.current?.id || Math.abs(s.time - prev.time) >= 4)) {
+        const now = Date.now();
+        if (s.current.id !== prev.current?.id || now - lastCpSave >= 5000) {
+          lastCpSave = now;
+          savePlaybackCheckpoint(s.current.id, s.time);
+        }
+      }
     });
     const offIntent = armPlayerIntentListener();
     const onUnload = () => {
-      const c = useStore.getState().current;
-      if (c) noteListening(c, false);
+      const st = useStore.getState();
+      const c = st.current;
+      if (c) {
+        noteListening(c, false);
+        savePlaybackCheckpoint(c.id, st.time);
+      }
       flushListening();
     };
     const onFocus = () => {
@@ -85,6 +111,8 @@ export default function App() {
         .then((changed) => {
           if (!changed) return;
           loadFavorites();
+          void loadNotes(true);
+          void useQueue.getState().load(true);
           if (useWords.getState().loaded) void useWords.getState().load(true);
           // 外部 CLI / MCP 可能写入了新的字幕、译文或导读：清掉空闲的字幕内存缓存，让单集页重新从库读取
           const jobs = useJobs.getState();
@@ -115,48 +143,7 @@ export default function App() {
     };
     window.addEventListener("focus", onFocus);
     window.addEventListener("beforeunload", onUnload);
-    // 接入系统媒体键（MediaSession）
-    const syncMediaSession = () => {
-      if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
-      const st = useStore.getState();
-      const ep = st.current;
-      if (!ep) {
-        navigator.mediaSession.playbackState = "none";
-        return;
-      }
-      navigator.mediaSession.playbackState = st.playing ? "playing" : "paused";
-      if (typeof MediaMetadata !== "undefined") {
-        navigator.mediaSession.metadata = new MediaMetadata({
-          title: ep.title,
-          artist: ep.showTitle ?? tNow("声译"),
-          artwork: ep.cover ? [{ src: ep.cover }] : [],
-        });
-      }
-      const tryHandler = (action: MediaSessionAction, fn: MediaSessionActionHandler) => {
-        try {
-          navigator.mediaSession.setActionHandler(action, fn);
-        } catch {
-          /* 部分 WebView 不支持该 action */
-        }
-      };
-      tryHandler("play", () => useStore.getState().player?.play());
-      tryHandler("pause", () => {
-        const s = useStore.getState();
-        if (s.playing) s.player?.toggle();
-      });
-      tryHandler("seekbackward", (d) => {
-        const s = useStore.getState();
-        s.player?.seek(Math.max(0, s.time - (d?.seekOffset ?? 15)));
-      });
-      tryHandler("seekforward", (d) => {
-        const s = useStore.getState();
-        const max = s.length > 0 ? s.length : Number.POSITIVE_INFINITY;
-        s.player?.seek(Math.min(max, s.time + (d?.seekOffset ?? 30)));
-      });
-    };
-    const offMedia = useStore.subscribe((s, prev) => {
-      if (s.current?.id !== prev.current?.id || s.playing !== prev.playing) syncMediaSession();
-    });
+    const offMedia = installMediaSession();
     return () => {
       offListen();
       offIntent();
@@ -197,6 +184,11 @@ export default function App() {
         input?.focus();
         return;
       }
+      if (hit("research")) {
+        e.preventDefault();
+        st.go({ kind: "research" });
+        return;
+      }
       if (hit("settings")) {
         e.preventDefault();
         st.set({ settingsOpen: !st.settingsOpen });
@@ -228,6 +220,16 @@ export default function App() {
       if (hit("fullscreen") && document.querySelector(".video")) {
         e.preventDefault();
         toggleTheater();
+        return;
+      }
+      if (hit("snip") && !document.querySelector(".clip-drawer")) {
+        e.preventDefault();
+        void snipCurrentMoment();
+        return;
+      }
+      if (hit("queue")) {
+        e.preventDefault();
+        useQueue.getState().toggleOpen();
         return;
       }
       if (hit("subtitleMode")) {
@@ -354,6 +356,16 @@ export default function App() {
         <ErrorBoundary>
           {view.kind === "home" && <HomeView />}
           {view.kind === "discover" && <DiscoverView />}
+          {view.kind === "research" && (
+            <Suspense fallback={<div className="page" />}>
+              <ResearchView initialPrompt={view.prompt} />
+            </Suspense>
+          )}
+          {view.kind === "notes" && (
+            <Suspense fallback={<div className="page" />}>
+              <NotesView />
+            </Suspense>
+          )}
           {view.kind === "stats" && (
             <Suspense fallback={<div className="page stats" />}>
               <StatsView />
@@ -373,6 +385,7 @@ export default function App() {
       <AudioEngine />
       <YtEngine />
       <MiniPlayer />
+      <QueueDrawer />
       <Suspense fallback={null}>
         <AddDialog />
         <SettingsDialog />

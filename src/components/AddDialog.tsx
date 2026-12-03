@@ -8,8 +8,9 @@ import { useEffect, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { Import, Link2, Loader2, Plus, Search, X } from "lucide-react";
 import { api, errText, type Show } from "../lib/api";
-import { looksLikeLink } from "../lib/feeds";
+import { looksLikeLink, sameFeed } from "../lib/feeds";
 import { useT } from "../lib/i18n";
+import { PICKS, pickName } from "../lib/picks";
 import { useStore } from "../store";
 import { ImportPanel } from "./ImportPanel";
 
@@ -52,8 +53,34 @@ export function AddDialog() {
     timer.current = window.setTimeout(async () => {
       setSearching(true);
       try {
-        const country = /[\u4e00-\u9fff]/.test(q) ? "CN" : "US";
-        setResults((await api.searchPodcasts(q.trim(), country)).slice(0, 12));
+        const term = q.trim();
+        const country = /[\u4e00-\u9fff]/.test(term) ? "CN" : "US";
+        const remote = await api.searchPodcasts(term, country);
+        const ql = term.toLowerCase();
+        const localHits: Show[] = PICKS.filter(
+          (p) =>
+            p.title.toLowerCase().includes(ql) ||
+            p.zh.toLowerCase().includes(ql) ||
+            p.by.toLowerCase().includes(ql),
+        )
+          .slice(0, 4)
+          .map((p) => ({
+            id: `pick-${p.id}`,
+            kind: p.video ? "youtube" : p.deep ? "qiaomu" : "podcast",
+            title: pickName(p),
+            author: p.by,
+            cover: p.cover,
+            feedUrl: p.input,
+            description: p.intro,
+            updatedAt: 0,
+          }));
+        const merged: Show[] = [...localHits];
+        for (const r of remote) {
+          if (!merged.some((m) => sameFeed(m.feedUrl, r.feedUrl))) {
+            merged.push(r);
+          }
+        }
+        setResults(merged.slice(0, 14));
       } catch {
         setResults([]);
       } finally {
@@ -147,7 +174,7 @@ export function AddDialog() {
               onSubmit={(e) => {
                 e.preventDefault();
                 if (pastedLink) void add(q.trim());
-                else if (results?.[0] && !shows.some((s) => s.feedUrl === results[0].feedUrl))
+                else if (results?.[0] && !shows.some((s) => sameFeed(s.feedUrl, results[0].feedUrl)))
                   void add(results[0].feedUrl);
               }}
             >
@@ -185,7 +212,7 @@ export function AddDialog() {
                   </div>
                 ) : (
                   results?.map((r) => {
-                    const done = shows.some((s) => s.feedUrl === r.feedUrl);
+                    const done = shows.some((s) => sameFeed(s.feedUrl, r.feedUrl));
                     return (
                       <div key={r.feedUrl} className="drop-row">
                         {r.cover ? (

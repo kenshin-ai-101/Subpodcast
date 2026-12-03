@@ -4,6 +4,7 @@
  * [POS]: 字幕时钟 ↔ 播放文件时钟；自动声纹/语音探针对齐 + 手动锚点对齐；变更后通过桥接同步音频源与 store.time
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
+import { listen } from "@tauri-apps/api/event";
 import { api, errText } from "./api";
 import { tNow } from "./i18n";
 import { usesYtEngine } from "./media";
@@ -17,7 +18,7 @@ export interface Piece {
 
 export interface TimeMap {
   playBytes: number;
-  method: "same" | "fingerprint" | "probe" | "manual";
+  method: "same" | "window" | "fingerprint" | "probe" | "manual";
   pieces: Piece[];
 }
 
@@ -36,6 +37,36 @@ interface AudioAlignBridge {
 }
 
 let audioBridge: AudioAlignBridge | null = null;
+let alignListening = false;
+
+function ensureAlignListen() {
+  if (alignListening) return;
+  alignListening = true;
+  void listen<{
+    episodeId: string;
+    stage?: "quick" | "refine" | "video";
+    map?: TimeMap | null;
+  }>("align", (ev) => {
+    const { episodeId, stage, map } = ev.payload;
+    if (!map?.pieces?.length || !stage) return;
+    const s = useStore.getState();
+    if (s.current?.id !== episodeId) return;
+    const isYt = usesYtEngine(s.current, s.audioOnly);
+    if (stage === "video" && !isYt) return;
+    if (stage !== "video" && isYt) return;
+    const prev = s.align?.id === episodeId ? s.align : null;
+    s.set({
+      align: {
+        id: episodeId,
+        status: stage === "quick" && prev?.status === "working" ? "working" : "aligned",
+        map,
+        path: prev?.path ?? null,
+        localBytes: prev?.localBytes ?? map.playBytes ?? 0,
+      },
+    });
+    if (!isYt) audioBridge?.onMapUpdated(episodeId, null, prev?.localBytes ?? map.playBytes ?? 0);
+  });
+}
 
 /** 由 audioHost 注册，避免 timemap ↔ audioHost 循环依赖。 */
 export function registerAudioAlignBridge(bridge: AudioAlignBridge) {
@@ -148,26 +179,27 @@ export function anchorAt(
   };
 }
 
-/** 当前集的 TimeMap。YouTube 引擎播片时恒等（片源与字幕同源）；仅 HTMLAudio 走映射。 */
+/** 当前集的 TimeMap（HTMLAudio 用 tmap；YouTube 视频播非 YT 字幕时用 tmap-video）。 */
 export function currentMap(id: string): TimeMap | null {
   const s = useStore.getState();
   const a = s.align;
   if (!a || a.id !== id || !a.map) return null;
-  if (s.current?.id === id && usesYtEngine(s.current, s.audioOnly)) return null;
   return a.map;
 }
 
-/** 装入本集已存的 tmap；无则 unknown。音频引擎会同步校准 pendingSeek / time。 */
+/** 装入本集已存的 tmap 或 tmap-video；无则 unknown。音频引擎会同步校准 pendingSeek / time。 */
 export async function loadAlign(episodeId: string, hasAudio: boolean) {
-  if (!hasAudio) {
-    const s = useStore.getState();
+  ensureAlignListen();
+  const s = useStore.getState();
+  const isYt = s.current?.id === episodeId && usesYtEngine(s.current, s.audioOnly);
+  if (!hasAudio && !isYt) {
     if (s.align?.id === episodeId) s.set({ align: null, rawTime: undefined, gapEnd: null });
     return;
   }
-  const s = useStore.getState();
   if (s.align?.id === episodeId && s.align.status === "working") return;
+  const blobKind = isYt ? "tmap-video" : "tmap";
   try {
-    const raw = await api.getBlob(episodeId, "tmap");
+    const raw = await api.getBlob(episodeId, blobKind);
     if (useStore.getState().current?.id !== episodeId) return;
     if (!raw) {
       useStore.getState().set({
@@ -186,7 +218,7 @@ export async function loadAlign(episodeId: string, hasAudio: boolean) {
         localBytes: map.playBytes ?? 0,
       },
     });
-    audioBridge?.onMapUpdated(episodeId, null, map.playBytes ?? 0);
+    if (!isYt) audioBridge?.onMapUpdated(episodeId, null, map.playBytes ?? 0);
   } catch {
     if (useStore.getState().current?.id === episodeId) {
       useStore.getState().set({
@@ -197,15 +229,16 @@ export async function loadAlign(episodeId: string, hasAudio: boolean) {
 }
 
 /**
- * 自动对齐当前正在走 HTMLAudio 的单集。
- * - `force = false`：命中缓存/同字节瞬时返回；有参考声纹但音频不同时自动下载并做声纹对齐；无参考声纹返回 unknown。
- * - `force = true`：无声纹时改用本机 ASR 做语音探针对齐（YouTube 字幕播 RSS 音频 / 旧共享字幕 / Podscribe）。
+ * 自动对齐当前单集（HTMLAudio 走 alignAudio + playhead Range 预对齐；双形态视频播非 YT 字幕走 alignVideo）。
  */
 export async function alignCurrent(force = false) {
+  ensureAlignListen();
   const s = useStore.getState();
   const ep = s.current;
-  if (!ep || !ep.audioUrl) return;
-  if (usesYtEngine(ep, s.audioOnly)) return;
+  if (!ep) return;
+  const isYt = usesYtEngine(ep, s.audioOnly);
+  if (!isYt && !ep.audioUrl) return;
+  if (isYt && !ep.videoId) return;
   if (s.align?.id === ep.id && s.align.status === "working") return;
 
   const prev = s.align?.id === ep.id ? s.align : null;
@@ -220,7 +253,10 @@ export async function alignCurrent(force = false) {
   });
 
   try {
-    const r = await api.alignAudio(ep.id, force, force ? s.settings.asrModel : undefined);
+    const playhead = audioBridge?.getRawTime(ep.id) ?? s.rawTime ?? s.time;
+    const r = isYt
+      ? await api.alignVideo(ep.id, force)
+      : await api.alignAudio(ep.id, force, s.settings.asrModel || undefined, playhead);
     if (useStore.getState().current?.id !== ep.id) return;
     const map = r.map && r.map.pieces.length ? r.map : null;
     useStore.getState().set({
@@ -232,7 +268,7 @@ export async function alignCurrent(force = false) {
         localBytes: r.localBytes,
       },
     });
-    audioBridge?.onMapUpdated(ep.id, r.path, r.localBytes);
+    if (!isYt) audioBridge?.onMapUpdated(ep.id, r.path, r.localBytes);
     if (force) {
       if (r.status === "aligned") {
         useStore.getState().notify(tNow("字幕已按你听到的音频重新对齐"));

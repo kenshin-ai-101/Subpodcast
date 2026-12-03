@@ -7,7 +7,7 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { create } from "zustand";
-import { api, errText, type Episode } from "./api";
+import { api, errText, type Episode, type VideoCached } from "./api";
 import { tNow } from "./i18n";
 import { useStore } from "../store";
 
@@ -21,6 +21,8 @@ export interface Saved {
 interface OfflineState {
   saved: Record<string, Saved>;
   cached: Record<string, Saved>;
+  videoCached: Record<string, VideoCached>;
+  videoProgress: Record<string, number | null>;
   progress: Record<string, number | null>;
   ready: boolean;
 }
@@ -28,6 +30,8 @@ interface OfflineState {
 export const useOffline = create<OfflineState>(() => ({
   saved: {},
   cached: {},
+  videoCached: {},
+  videoProgress: {},
   progress: {},
   ready: false,
 }));
@@ -42,22 +46,79 @@ async function ensureListen() {
       progress: { ...s.progress, [payload.episodeId]: payload.progress },
     }));
   });
+  await listen<{ videoId: string; progress: number }>("video-cache", ({ payload }) => {
+    useOffline.setState((s) => ({
+      videoProgress: { ...s.videoProgress, [payload.videoId]: payload.progress },
+    }));
+  });
 }
 
 export async function loadDownloads() {
   await ensureListen();
   try {
-    const [list, cachedList] = await Promise.all([
+    const [list, cachedList, videoList] = await Promise.all([
       api.listDownloads(),
       api.listAudioCache().catch(() => [] as Saved[]),
+      api.listVideoCache().catch(() => [] as VideoCached[]),
     ]);
     useOffline.setState({
       saved: Object.fromEntries(list.map((x) => [x.episodeId, x])),
       cached: Object.fromEntries(cachedList.map((x) => [x.episodeId, x])),
+      videoCached: Object.fromEntries(videoList.map((x) => [x.videoId, x])),
       ready: true,
     });
   } catch {
     useOffline.setState({ ready: true });
+  }
+}
+
+export async function cacheVideoNow(
+  videoId: string,
+  quality?: number,
+  limitGb?: number,
+  quiet = false,
+): Promise<VideoCached | null> {
+  await ensureListen();
+  if (useOffline.getState().videoProgress[videoId] != null) return null;
+  useOffline.setState((s) => ({
+    videoProgress: { ...s.videoProgress, [videoId]: 0 },
+  }));
+  try {
+    const settings = useStore.getState().settings;
+    const saved = await api.cacheVideo(
+      videoId,
+      quality ?? settings.videoCacheQuality ?? 1080,
+      limitGb ?? settings.videoCacheLimitGb ?? 8,
+    );
+    useOffline.setState((s) => {
+      const { [videoId]: _, ...rest } = s.videoProgress;
+      return {
+        videoCached: { ...s.videoCached, [videoId]: saved },
+        videoProgress: rest,
+      };
+    });
+    if (!quiet) useStore.getState().notify(tNow("已缓存高清视频到本地"));
+    return saved;
+  } catch (e) {
+    useOffline.setState((s) => {
+      const { [videoId]: _, ...rest } = s.videoProgress;
+      return { videoProgress: rest };
+    });
+    if (!quiet) useStore.getState().notify(errText(e));
+    return null;
+  }
+}
+
+export async function clearVideoCache(videoId?: string) {
+  await api.clearVideoCache(videoId);
+  if (videoId) {
+    useOffline.setState((s) => {
+      const next = { ...s.videoCached };
+      delete next[videoId];
+      return { videoCached: next };
+    });
+  } else {
+    useOffline.setState({ videoCached: {} });
   }
 }
 
@@ -70,9 +131,17 @@ export function noteCachedAudio(episodeId: string, path: string, bytesCount: num
   }));
 }
 
-export async function clearAudioCache() {
-  await api.clearAudioCache();
-  useOffline.setState({ cached: {} });
+export async function clearAudioCache(episodeId?: string) {
+  await api.clearAudioCache(episodeId);
+  if (episodeId) {
+    useOffline.setState((s) => {
+      const next = { ...s.cached };
+      delete next[episodeId];
+      return { cached: next };
+    });
+  } else {
+    useOffline.setState({ cached: {} });
+  }
 }
 
 export const isSaved = (id: string) => !!useOffline.getState().saved[id];

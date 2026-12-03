@@ -26,6 +26,9 @@ export type ActionId =
   | "toggleSidebar"
   | "togglePanel"
   | "search"
+  | "research"
+  | "snip"
+  | "queue"
   | "settings"
   | "keysHelp";
 
@@ -59,6 +62,9 @@ export const ACTIONS: ActionDef[] = [
   { id: "toggleSidebar", label: "显示 / 收起侧栏", group: "窗口", keys: ["Mod+B"], global: true },
   { id: "togglePanel", label: "显示 / 收起字幕栏", group: "窗口", keys: ["Mod+\\"], global: true },
   { id: "search", label: "搜索节目", group: "窗口", keys: ["Mod+L"], global: true },
+  { id: "research", label: "跨节目研究工作台", group: "窗口", keys: ["Mod+Shift+F"], global: true },
+  { id: "snip", label: "闪记当前片段到笔记", group: "播放", keys: ["S"] },
+  { id: "queue", label: "打开 / 收起待播列表", group: "播放", keys: ["Q"] },
   { id: "settings", label: "打开设置", group: "窗口", keys: ["Mod+,"], global: true },
   { id: "keysHelp", label: "查看快捷键", group: "窗口", keys: ["Mod+/"], global: true },
 ];

@@ -5,13 +5,14 @@
  * [PROTOCOL]: 变更时更新此头部，然后检查 src/CLAUDE.md
  */
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Copy, Image as ImageIcon, Languages, Loader2, Scissors } from "lucide-react";
+import { BookmarkPlus, Copy, Image as ImageIcon, Languages, Loader2, Scissors, Sparkles } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { api, type Episode } from "../lib/api";
 import { writeClipboardText } from "../lib/clipboard";
 import { createManualClip } from "../lib/highlights";
 import { useT } from "../lib/i18n";
 import { useJobs } from "../lib/jobs";
+import { addNote } from "../lib/notes";
 import { showName } from "../lib/picks";
 import { useStore } from "../store";
 import { openQuotePosterDialog } from "./QuotePosterDialog";
@@ -284,6 +285,42 @@ export function SelectionTools() {
     openVideoClipDialog({ ep, segments: trData.segments, zh: zhItems, clip });
   };
 
+  const saveNote = async () => {
+    if (!sel) return;
+    const picked = sel;
+    const ep = await episode();
+    if (!ep) return;
+    const jobs = useJobs.getState();
+    const trData = jobs.transcripts[ep.id];
+    const zhItems = jobs.translations[ep.id]?.items;
+    const seg = picked.startIdx != null ? trData?.segments[picked.startIdx] : undefined;
+    const zhLine = picked.startIdx != null ? zhItems?.[picked.startIdx] ?? undefined : undefined;
+    setSel(null);
+    window.getSelection()?.removeAllRanges();
+    await addNote({
+      ep,
+      quote: picked.text.replace(/\s+/g, " ").trim(),
+      translation: zhLine && !picked.text.includes(zhLine) ? zhLine : undefined,
+      time: seg?.start ?? null,
+      segIdx: picked.startIdx ?? null,
+    });
+    useStore.getState().notify(t("已记入个人笔记"), {
+      label: t("查看笔记"),
+      run: () => useStore.getState().go({ kind: "notes" }),
+    });
+  };
+
+  const askAi = () => {
+    if (!sel) return;
+    const quote = sel.text.replace(/\s+/g, " ").trim().slice(0, 180);
+    setSel(null);
+    window.getSelection()?.removeAllRanges();
+    useStore.getState().go({
+      kind: "research",
+      prompt: t("请结合我的播客资料库，解释并延伸这段话：“{quote}”", { quote }),
+    });
+  };
+
   if (!sel) return null;
   return (
     <div
@@ -298,8 +335,14 @@ export function SelectionTools() {
         <button type="button" onClick={() => void copy()}>
           <Copy size={13} /> {t("复制")}
         </button>
+        <button type="button" onClick={() => void saveNote()}>
+          <BookmarkPlus size={13} /> {t("记笔记")}
+        </button>
         <button type="button" onClick={() => void translate()}>
           <Languages size={13} /> {t("翻译")}
+        </button>
+        <button type="button" onClick={askAi}>
+          <Sparkles size={13} /> {t("问 AI")}
         </button>
         <button type="button" onClick={() => void makePoster()}>
           <ImageIcon size={13} /> {t("生成海报")}

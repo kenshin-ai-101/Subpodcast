@@ -7,12 +7,30 @@
 use super::ffmpeg;
 use base64::Engine;
 use futures_util::future::join_all;
+use regex::Regex;
+use serde::Serialize;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
+#[allow(dead_code)]
 const BAND_W: usize = 480;
+#[allow(dead_code)]
 const BAND_H: usize = 96;
+const SCAN_W: usize = 480;
+const SCAN_H: usize = 270;
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipAnalysis {
+    pub has_burned_subtitles: bool,
+    pub frames: Vec<String>,
+    pub best_frame: usize,
+    /// 智能主体水平中心（0.0..1.0，用于竖屏构图参考）。
+    pub subject_x: Option<f64>,
+    /// 片段内检测到的长静音区间（相对片段正文起点秒数）。
+    pub silences: Vec<(f64, f64)>,
+}
 
 async fn grab(bin: &Path, path: &Path, at: f64, filter: &str, format: &[&str]) -> Option<Vec<u8>> {
     let mut cmd = ffmpeg::command(bin);
@@ -89,6 +107,7 @@ pub fn decide_burned(frames: &[Vec<u8>], w: usize, h: usize) -> bool {
 }
 
 /// 在正文里均匀取 6 帧的底部 35% 条带（缩到 480×96 灰度）判定。
+#[allow(dead_code)]
 pub async fn burned_subtitles(bin: &Path, path: &Path, from: f64, span: f64) -> bool {
     const SAMPLES: usize = 6;
     if span <= 0.6 {
@@ -132,6 +151,159 @@ pub async fn candidate_frames(bin: &Path, path: &Path, from: f64, span: f64) -> 
         .map(|j| format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(j)))
         .collect();
     (urls, best)
+}
+
+/// 单次 480×270 RGB 采样同时完成：底部 35% 硬字幕检测 + 96×54 主体水平中心追踪。
+async fn single_pass_visual_scan(bin: &Path, path: &Path, from: f64, span: f64) -> (bool, Option<f64>) {
+    if span <= 0.6 {
+        return (false, None);
+    }
+    const SAMPLES: usize = 6;
+    let rate = (SAMPLES as f64 / span.max(1.0)).clamp(0.05, 4.0);
+    let mut cmd = ffmpeg::command(bin);
+    cmd.args([
+        "-v",
+        "error",
+        "-ss",
+        &format!("{from:.2}"),
+        "-t",
+        &format!("{span:.2}"),
+        "-i",
+    ])
+    .arg(path)
+    .args([
+        "-vf",
+        &format!("fps={rate:.4},scale={SCAN_W}:{SCAN_H},format=rgb24"),
+        "-frames:v",
+        &SAMPLES.to_string(),
+        "-f",
+        "rawvideo",
+        "-",
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(12), cmd.output()).await else {
+        return (false, None);
+    };
+    if !out.status.success() {
+        return (false, None);
+    }
+    let frame_bytes = SCAN_W * SCAN_H * 3;
+    let n_frames = out.stdout.len() / frame_bytes;
+    if n_frames == 0 {
+        return (false, None);
+    }
+
+    let band_y0 = (SCAN_H * 65) / 100;
+    let band_h = SCAN_H - band_y0;
+    let mut gray_bands: Vec<Vec<u8>> = Vec::with_capacity(n_frames);
+    let mut col_weights = vec![0.0f64; 96];
+
+    for f in 0..n_frames {
+        let rgb = &out.stdout[f * frame_bytes..(f + 1) * frame_bytes];
+        // 1) 底部 35% 灰度条带（480×band_h）
+        let mut band = Vec::with_capacity(SCAN_W * band_h);
+        for y in band_y0..SCAN_H {
+            for x in 0..SCAN_W {
+                let p = (y * SCAN_W + x) * 3;
+                let luma = ((rgb[p] as u16 * 77 + rgb[p + 1] as u16 * 150 + rgb[p + 2] as u16 * 29) >> 8) as u8;
+                band.push(luma);
+            }
+        }
+        gray_bands.push(band);
+
+        // 2) 下采样到 96×54，用水平梯度 + 肤色倾向加权估算主体 X 中心
+        for sy in 4..50usize {
+            let y = sy * 5;
+            for sx in 1..95usize {
+                let x = sx * 5;
+                let p = (y * SCAN_W + x) * 3;
+                let pl = (y * SCAN_W + (x - 5)) * 3;
+                let (r, g, b) = (rgb[p] as i32, rgb[p + 1] as i32, rgb[p + 2] as i32);
+                let luma = (r * 77 + g * 150 + b * 29) >> 8;
+                let luma_l = (rgb[pl] as i32 * 77 + rgb[pl + 1] as i32 * 150 + rgb[pl + 2] as i32 * 29) >> 8;
+                let edge = (luma - luma_l).abs() as f64;
+                let skin = if r > 95 && g > 40 && b > 20 && r > g && r > b && (r - g) > 15 {
+                    18.0
+                } else {
+                    0.0
+                };
+                col_weights[sx] += edge + skin;
+            }
+        }
+    }
+
+    let burned = decide_burned(&gray_bands, SCAN_W, band_h);
+    let total_w: f64 = col_weights.iter().sum();
+    let subject_x = if total_w > 1.0 {
+        let weighted: f64 = col_weights
+            .iter()
+            .enumerate()
+            .map(|(x, &w)| ((x as f64 + 0.5) / 96.0) * w)
+            .sum();
+        Some((weighted / total_w).clamp(0.15, 0.85))
+    } else {
+        None
+    };
+    (burned, subject_x)
+}
+
+async fn detect_silences(bin: &Path, path: &Path, from: f64, span: f64) -> Vec<(f64, f64)> {
+    if span <= 1.0 {
+        return Vec::new();
+    }
+    let mut cmd = ffmpeg::command(bin);
+    cmd.args([
+        "-v",
+        "info",
+        "-ss",
+        &format!("{from:.2}"),
+        "-t",
+        &format!("{span:.2}"),
+        "-i",
+    ])
+    .arg(path)
+    .args(["-af", "silencedetect=noise=-35dB:d=0.6", "-f", "null", "-"])
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(10), cmd.output()).await else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&out.stderr);
+    static RE_START: once_cell::sync::Lazy<Regex> =
+        once_cell::sync::Lazy::new(|| Regex::new(r"silence_start:\s*([0-9.]+)").unwrap());
+    static RE_END: once_cell::sync::Lazy<Regex> =
+        once_cell::sync::Lazy::new(|| Regex::new(r"silence_end:\s*([0-9.]+)").unwrap());
+    let mut silences = Vec::new();
+    let mut cur_start: Option<f64> = None;
+    for line in text.lines() {
+        if let Some(c) = RE_START.captures(line) {
+            cur_start = c[1].parse::<f64>().ok();
+        } else if let Some(c) = RE_END.captures(line) {
+            if let (Some(s), Ok(e)) = (cur_start.take(), c[1].parse::<f64>()) {
+                if e > s + 0.4 {
+                    silences.push((s, e.min(span)));
+                }
+            }
+        }
+    }
+    silences
+}
+
+/// 异步片段完整分析（硬字幕 + 主体位置 + 5 帧候选封面 + 静音区间），不阻塞弹窗秒开。
+pub async fn analyze_clip(bin: &Path, path: &Path, from: f64, span: f64) -> ClipAnalysis {
+    let ((has_burned_subtitles, subject_x), (frames, best_frame), silences) = tokio::join!(
+        single_pass_visual_scan(bin, path, from, span),
+        candidate_frames(bin, path, from, span),
+        detect_silences(bin, path, from, span)
+    );
+    ClipAnalysis {
+        has_burned_subtitles,
+        frames,
+        best_frame,
+        subject_x,
+        silences,
+    }
 }
 
 #[cfg(test)]

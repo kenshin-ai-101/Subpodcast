@@ -157,6 +157,121 @@ struct Streams {
 }
 
 static RESOLVED: Lazy<Mutex<HashMap<String, Streams>>> = Lazy::new(Default::default);
+/// 64 条分段 MP4 `sidx` 初始化段与索引缓存（按直链 URL 键），同一视频连续剪多段免重复拉取头部。
+static SIDX_CACHE: Lazy<Mutex<HashMap<String, (Vec<u8>, Index)>>> = Lazy::new(Default::default);
+const SIDX_CACHE_MAX: usize = 64;
+
+fn sidx_cache_get(url: &str) -> Option<(Vec<u8>, Index)> {
+    SIDX_CACHE.lock().unwrap().get(url).cloned()
+}
+
+fn sidx_cache_put(url: &str, init: Vec<u8>, idx: Index) {
+    let mut map = SIDX_CACHE.lock().unwrap();
+    if map.len() >= SIDX_CACHE_MAX && !map.contains_key(url) {
+        if let Some(oldest) = map.keys().next().cloned() {
+            map.remove(&oldest);
+        }
+    }
+    map.insert(url.to_string(), (init, idx));
+}
+
+/// 快速 InnerTube ANDROID/IOS 探测：直取带 `indexRange` 的 H.264 + AAC 自适应直链，绕开 yt-dlp 冷启动。
+async fn innertube_adaptive_pair(video_id: &str) -> Option<Streams> {
+    let clients = [
+        serde_json::json!({
+            "clientName": "ANDROID",
+            "clientVersion": "20.10.38",
+            "androidSdkVersion": 34,
+            "hl": "en"
+        }),
+        serde_json::json!({
+            "clientName": "IOS",
+            "clientVersion": "20.10.3",
+            "deviceMake": "Apple",
+            "deviceModel": "iPhone16,2",
+            "hl": "en"
+        }),
+    ];
+    for client in clients {
+        let body = serde_json::json!({
+            "context": { "client": client },
+            "videoId": video_id,
+            "contentCheckOk": true,
+            "racyCheckOk": true
+        });
+        let Ok(resp) = crate::net::client()
+            .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .timeout(Duration::from_secs(6))
+            .json(&body)
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(v) = resp.json::<serde_json::Value>().await else {
+            continue;
+        };
+        if v["playabilityStatus"]["status"].as_str() != Some("OK") {
+            continue;
+        }
+        let Some(arr) = v["streamingData"]["adaptiveFormats"].as_array() else {
+            continue;
+        };
+        let vf = arr
+            .iter()
+            .filter(|f| {
+                let mime = f["mimeType"].as_str().unwrap_or("");
+                mime.starts_with("video/mp4")
+                    && mime.contains("avc1")
+                    && f["url"].as_str().is_some_and(|u| !u.is_empty())
+                    && f["indexRange"].is_object()
+                    && f["height"].as_u64().is_some_and(|h| h <= MAX_HEIGHT)
+            })
+            .max_by_key(|f| (f["height"].as_u64().unwrap_or(0), f["bitrate"].as_u64().unwrap_or(0)));
+        let af = arr
+            .iter()
+            .filter(|f| {
+                let mime = f["mimeType"].as_str().unwrap_or("");
+                mime.starts_with("audio/mp4")
+                    && mime.contains("mp4a")
+                    && f["url"].as_str().is_some_and(|u| !u.is_empty())
+                    && f["indexRange"].is_object()
+            })
+            .max_by_key(|f| {
+                let dn = f["audioTrack"]["displayName"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let orig_rank = if dn.contains("original") {
+                    2i64
+                } else if dn.contains("dubbed") {
+                    -2i64
+                } else {
+                    0i64
+                };
+                (orig_rank, f["bitrate"].as_i64().unwrap_or(0))
+            });
+        if let (Some(vf), Some(af)) = (vf, af) {
+            let video = vf["url"].as_str()?.to_string();
+            let audio = af["url"].as_str()?.to_string();
+            let expires = expire_of(&video)
+                .into_iter()
+                .chain(expire_of(&audio))
+                .min()
+                .unwrap_or(now_secs() + 3 * 3600);
+            return Some(Streams {
+                video,
+                audio,
+                headers: Vec::new(),
+                expires,
+            });
+        }
+    }
+    None
+}
 
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
@@ -220,6 +335,10 @@ async fn resolve(ytdlp: &Path, video_id: &str) -> Result<Streams> {
         if s.expires > now_secs() + 300 {
             return Ok(s);
         }
+    }
+    if let Some(fast) = innertube_adaptive_pair(video_id).await {
+        RESOLVED.lock().unwrap().insert(video_id.to_string(), fast.clone());
+        return Ok(fast);
     }
     let url = format!("https://www.youtube.com/watch?v={video_id}");
     let info: serde_json::Value = crate::ytdlp::with_bot_fallback(|extra| {
@@ -323,13 +442,24 @@ async fn fetch_stretch(
     cancel: &AtomicBool,
     tally: &Tally,
 ) -> Result<f64> {
-    let mut want = 256 * 1024u64;
-    let (head, index) = loop {
-        let head = range(url, headers, 0, want - 1, cancel).await?;
-        match parse_index(&head) {
-            Ok(ix) => break (head, ix),
-            Err(Parse::Need(n)) if n > want && n <= HEAD_CAP => want = n,
-            Err(_) => bail!("视频没有分段索引"),
+    let (init_bytes, index) = match sidx_cache_get(url) {
+        Some(hit) => hit,
+        None => {
+            let mut want = 256 * 1024u64;
+            let (head, ix) = loop {
+                let head = range(url, headers, 0, want - 1, cancel).await?;
+                match parse_index(&head) {
+                    Ok(ix) => break (head, ix),
+                    Err(Parse::Need(n)) if n > want && n <= HEAD_CAP => want = n,
+                    Err(_) => bail!("视频没有分段索引"),
+                }
+            };
+            let init = head
+                .get(..ix.init_len as usize)
+                .context("初始化段不完整")?
+                .to_vec();
+            sidx_cache_put(url, init.clone(), ix.clone());
+            (init, ix)
         }
     };
     let frs = covering(&index.fragments, start, end);
@@ -347,9 +477,7 @@ async fn fetch_stretch(
     }
     let span_len = b.checked_sub(a).and_then(|d| d.checked_add(1)).context("分片长度溢出")?;
     tally.total.fetch_add(span_len, Ordering::Relaxed);
-    let init = head
-        .get(..index.init_len as usize)
-        .context("初始化段不完整")?;
+    let init = init_bytes.as_slice();
     let init_len = init.len() as u64;
     let part_file = std::sync::Arc::new(tokio::sync::Mutex::new({
         use tokio::io::AsyncWriteExt;

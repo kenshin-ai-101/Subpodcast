@@ -23,6 +23,7 @@
     "@tauri-apps/plugin-opener": "^2",
     "canvas-confetti": "^1.9.4",
     "dompurify": "^3.5.0",
+    "hls.js": "^1.7.4",
     "lucide-react": "^0.460.0",
     "qrcode-generator": "^2.0.4",
     "react": "^19.1.0",

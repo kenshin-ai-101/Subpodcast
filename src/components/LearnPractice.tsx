@@ -5,14 +5,40 @@
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { create } from "zustand";
-import { Loader2, Mic, Play, SkipForward, Volume2 } from "lucide-react";
-import { type Episode, type Segment } from "../lib/api";
+import {
+  ChevronDown,
+  Headphones,
+  Loader2,
+  Mic,
+  MicOff,
+  Play,
+  RotateCcw,
+  Settings,
+  SkipForward,
+  Square,
+  Volume2,
+} from "lucide-react";
+import { api, errText, type Episode, type Segment } from "../lib/api";
 import { playClip, prefetchClip, stopClip } from "../lib/clip";
 import { WORD_RE, isNew, lookup, tagLabel, useDict, type Entry } from "../lib/dict";
 import { clock } from "../lib/format";
 import { useT } from "../lib/i18n";
 import type { LearnLevel } from "../lib/settings";
+import {
+  computeSessionDisplay,
+  computeShadowWaitMs,
+  normalizeShadowPauseSec,
+  passesShadow,
+  recordBestScore,
+  scoreShadowAttempt,
+  SHADOW_PAUSE_MAX,
+  SHADOW_PAUSE_MIN,
+  type ShadowPauseSetting,
+  type ShadowScoreResult,
+  type ShadowSessionStats,
+} from "../lib/shadowing";
 import { useWords } from "../lib/words";
 import { useStore } from "../store";
 import { LearnModal } from "./LearnModal";
@@ -155,97 +181,415 @@ export function EpisodeWords({
   );
 }
 
-type ShadowPhase = "playing" | "waiting";
+type ShadowPhase = "playing" | "waiting" | "recording" | "scoring" | "result";
 interface ShadowPiece {
+  key: string;
   start: number;
   end: number;
   text: string;
 }
+type FallbackKind = "no_model" | "no_mic" | "mic_denied" | null;
+
 interface ShadowState {
   phase: ShadowPhase;
   piece: ShadowPiece | null;
   waitTotal: number;
   waitUntil: number;
+  scoringReady: boolean;
+  fallbackKind: FallbackKind;
+  level: number;
+  heard: string;
+  scoreResult: ShadowScoreResult | null;
+  hasRecording: boolean;
+  error: string | null;
+  session: ShadowSessionStats;
 }
-const shadowInitial: ShadowState = { phase: "playing", piece: null, waitTotal: 0, waitUntil: 0 };
+const shadowInitial: ShadowState = {
+  phase: "playing",
+  piece: null,
+  waitTotal: 0,
+  waitUntil: 0,
+  scoringReady: false,
+  fallbackKind: null,
+  level: 0,
+  heard: "",
+  scoreResult: null,
+  hasRecording: false,
+  error: null,
+  session: { bestByLine: {} },
+};
 const useShadow = create<ShadowState>(() => shadowInitial);
 
-let shadowControls: { replay: () => void; skip: () => void } | null = null;
+let shadowControls: {
+  replay: () => void;
+  skip: () => void;
+  startRec: () => void;
+  stopRec: () => void;
+  hearSelf: () => void;
+} | null = null;
 
-/** 跟读：每句结束后定时停顿（倒计时条 + 重听/下一句）；不做本机 ASR 打分。 */
+let selfAudio: HTMLAudioElement | null = null;
+function stopSelfAudio() {
+  if (selfAudio) {
+    try {
+      selfAudio.pause();
+      selfAudio.src = "";
+    } catch {
+      /* ignore */
+    }
+    selfAudio = null;
+  }
+}
+
+/** 跟读引擎：支持「智能/自定义定时停顿」与「原生 cpal 麦克风录音 + 本机 ASR 逐词打分」（无限重试、保留每句最佳分、手动下一句）。 */
 export function useShadowing(on: boolean, epId: string, segments: Segment[]) {
   useEffect(() => {
     if (!on) return;
     let alive = true;
     let resume: number | undefined;
     let lastEnd = -1;
+    let unlistenLevel: (() => void) | undefined;
+
     useShadow.setState({ ...shadowInitial });
 
+    const refreshReady = async () => {
+      try {
+        const st = await api.shadowReady();
+        if (!alive) return;
+        const fk: FallbackKind =
+          st.reason === "no_model" || st.reason === "no_mic" || st.reason === "mic_denied"
+            ? st.reason
+            : null;
+        useShadow.setState({ scoringReady: st.ready, fallbackKind: fk });
+      } catch {
+        if (alive) useShadow.setState({ scoringReady: false, fallbackKind: "no_mic" });
+      }
+    };
+    void refreshReady();
+
+    void listen<{ level?: number }>("shadow-level", (ev) => {
+      if (!alive) return;
+      if (useShadow.getState().phase === "recording") {
+        useShadow.setState({ level: Math.max(0, Math.min(1, Number(ev.payload.level ?? 0))) });
+      }
+    }).then((fn) => {
+      if (!alive) fn();
+      else unlistenLevel = fn;
+    });
+
     const play = () => {
+      stopSelfAudio();
       const st = useStore.getState();
       if (st.current?.id === epId && !st.playing) st.player?.play();
     };
     const next = () => {
-      useShadow.setState({ phase: "playing", piece: null, waitTotal: 0, waitUntil: 0 });
+      stopSelfAudio();
+      window.clearTimeout(resume);
+      useShadow.setState({
+        phase: "playing",
+        piece: null,
+        waitTotal: 0,
+        waitUntil: 0,
+        level: 0,
+        heard: "",
+        scoreResult: null,
+        hasRecording: false,
+        error: null,
+      });
       play();
+    };
+
+    const beginTimedWait = (piece: ShadowPiece) => {
+      const pauseSetting = useStore.getState().settings.shadowPauseSec ?? "smart";
+      const ms = computeShadowWaitMs(piece.end - piece.start, pauseSetting);
+      useShadow.setState({
+        phase: "waiting",
+        piece,
+        waitTotal: ms,
+        waitUntil: Date.now() + ms,
+        error: null,
+      });
+      window.clearTimeout(resume);
+      resume = window.setTimeout(() => {
+        if (alive && useShadow.getState().phase === "waiting") next();
+      }, ms);
+    };
+
+    const startMicFor = async (piece: ShadowPiece) => {
+      stopSelfAudio();
+      window.clearTimeout(resume);
+      useShadow.setState({
+        phase: "recording",
+        piece,
+        waitTotal: 0,
+        waitUntil: 0,
+        level: 0,
+        heard: "",
+        scoreResult: null,
+        error: null,
+      });
+      try {
+        await api.shadowStart();
+      } catch (e) {
+        if (!alive) return;
+        const msg = errText(e);
+        const denied = /MIC_DENIED|permission|denied|权限/i.test(msg);
+        useShadow.setState({
+          scoringReady: false,
+          fallbackKind: denied ? "mic_denied" : "no_mic",
+          error: denied ? null : msg,
+        });
+        // 无法录音时平滑退回定时停顿模式，不打断练习
+        beginTimedWait(piece);
+      }
+    };
+
+    const stopMicAndScore = async () => {
+      const st = useShadow.getState();
+      const piece = st.piece;
+      if (st.phase !== "recording" || !piece) return;
+      useShadow.setState({ phase: "scoring", level: 0, error: null });
+      try {
+        const res = await api.shadowStop("en");
+        if (!alive) return;
+        const scored = scoreShadowAttempt(piece.text, res.heard);
+        const curSession = useShadow.getState().session;
+        const nextSession = recordBestScore(curSession, piece.key, scored.score);
+        useShadow.setState({
+          phase: "result",
+          heard: res.heard,
+          scoreResult: scored,
+          hasRecording: !!res.recordingPath,
+          session: nextSession,
+        });
+      } catch (e) {
+        if (!alive) return;
+        useShadow.setState({
+          phase: "result",
+          heard: "",
+          scoreResult: null,
+          hasRecording: false,
+          error: errText(e),
+        });
+      }
     };
 
     shadowControls = {
       replay: () => {
         const p = useShadow.getState().piece;
         window.clearTimeout(resume);
+        stopSelfAudio();
+        if (useShadow.getState().phase === "recording") {
+          void api.shadowClear().catch(() => {});
+        }
         if (!p) return;
         lastEnd = -1;
-        useShadow.setState({ phase: "playing", piece: null, waitTotal: 0, waitUntil: 0 });
+        useShadow.setState({
+          phase: "playing",
+          piece: null,
+          waitTotal: 0,
+          waitUntil: 0,
+          level: 0,
+          scoreResult: null,
+          error: null,
+        });
         const st = useStore.getState();
         st.player?.seek(p.start);
         play();
       },
       skip: () => {
-        window.clearTimeout(resume);
+        if (useShadow.getState().phase === "recording") {
+          void api.shadowClear().catch(() => {});
+        }
         next();
+      },
+      startRec: () => {
+        const p = useShadow.getState().piece;
+        if (p) void startMicFor(p);
+      },
+      stopRec: () => {
+        void stopMicAndScore();
+      },
+      hearSelf: () => {
+        stopSelfAudio();
+        void api
+          .shadowHear()
+          .then((url) => {
+            if (!url || !alive) return;
+            const a = new Audio(url);
+            selfAudio = a;
+            void a.play().catch(() => {});
+          })
+          .catch(() => {});
       },
     };
 
     const unsub = useStore.subscribe((s, prev) => {
       if (s.current?.id !== epId) return;
-      // 手动续播：结束当前停顿
-      if (s.playing && !prev.playing && useShadow.getState().phase === "waiting") {
+      if (s.playing && !prev.playing && useShadow.getState().phase !== "playing") {
         window.clearTimeout(resume);
-        useShadow.setState({ phase: "playing", piece: null, waitTotal: 0, waitUntil: 0 });
+        if (useShadow.getState().phase === "recording") {
+          void api.shadowClear().catch(() => {});
+        }
+        useShadow.setState({
+          phase: "playing",
+          piece: null,
+          waitTotal: 0,
+          waitUntil: 0,
+          level: 0,
+          scoreResult: null,
+        });
       }
       if (!s.playing || s.time === prev.time) return;
       const seg = segments.find((x) => prev.time < x.end && s.time >= x.end && s.time - x.end < 1.5);
       if (!seg || seg.end === lastEnd) return;
       lastEnd = seg.end;
       s.player?.toggle();
-      const gap = Math.min(12, Math.max(1.5, (seg.end - seg.start) * 1.1 + 0.6));
-      const ms = Math.round(gap * 1000);
-      useShadow.setState({
-        phase: "waiting",
-        piece: { start: seg.start, end: seg.end, text: seg.text },
-        waitTotal: ms,
-        waitUntil: Date.now() + ms,
-      });
-      resume = window.setTimeout(() => {
-        if (alive && useShadow.getState().phase === "waiting") next();
-      }, ms);
+      const piece: ShadowPiece = {
+        key: `${seg.start.toFixed(2)}-${seg.end.toFixed(2)}`,
+        start: seg.start,
+        end: seg.end,
+        text: seg.text,
+      };
+      const wantScoring = !!s.settings.shadowScoring && useShadow.getState().scoringReady;
+      if (wantScoring) {
+        void startMicFor(piece);
+      } else {
+        beginTimedWait(piece);
+      }
     });
 
     return () => {
       alive = false;
       shadowControls = null;
       unsub();
+      unlistenLevel?.();
+      stopSelfAudio();
       window.clearTimeout(resume);
+      void api.shadowClear().catch(() => {});
       useShadow.setState({ ...shadowInitial });
     };
   }, [on, epId, segments]);
 }
 
-/** 跟读条：等待倒计时 + 重听原句 / 下一句。 */
+const PAUSE_PRESETS: ShadowPauseSetting[] = ["smart", 3, 5, 8, 12];
+
+/** 跟读停顿设置选择器（供设置页与行内浮层共用）。 */
+export function ShadowPausePicker({
+  value,
+  onChange,
+  compact = false,
+}: {
+  value?: ShadowPauseSetting;
+  onChange: (next: ShadowPauseSetting) => void;
+  compact?: boolean;
+}) {
+  const t = useT();
+  const norm = normalizeShadowPauseSec(value);
+  const custom = norm !== "smart" && !PAUSE_PRESETS.includes(norm);
+
+  return (
+    <div className={`shadow-pause-picker${compact ? " compact" : ""}`}>
+      <div className="seg-control" role="radiogroup" aria-label={t("停顿时长")}>
+        {PAUSE_PRESETS.map((p) => (
+          <button
+            key={String(p)}
+            type="button"
+            role="radio"
+            aria-checked={norm === p}
+            className={norm === p ? "on" : ""}
+            onClick={() => onChange(p)}
+          >
+            {p === "smart" ? t("智能") : `${p}s`}
+          </button>
+        ))}
+      </div>
+      <label className="shadow-custom-sec small muted">
+        <span>{t("自定义")}</span>
+        <input
+          type="number"
+          min={SHADOW_PAUSE_MIN}
+          max={SHADOW_PAUSE_MAX}
+          value={norm === "smart" ? "" : norm}
+          placeholder={custom ? String(norm) : "2–60"}
+          onChange={(e) => {
+            const raw = e.target.value.trim();
+            if (!raw) return;
+            const n = Number(raw);
+            if (Number.isFinite(n)) onChange(normalizeShadowPauseSec(n));
+          }}
+        />
+        <span>s</span>
+      </label>
+    </div>
+  );
+}
+
+/** 跟读条内停顿时长快捷浮层。 */
+function ShadowPauseControl() {
+  const t = useT();
+  const pauseSetting = useStore((s) => s.settings.shadowPauseSec ?? "smart");
+  const saveSettings = useStore((s) => s.saveSettings);
+  const [open, setOpen] = useState(false);
+  const boxRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: PointerEvent) => {
+      if (!boxRef.current?.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener("pointerdown", away);
+    return () => document.removeEventListener("pointerdown", away);
+  }, [open]);
+
+  const norm = normalizeShadowPauseSec(pauseSetting);
+  return (
+    <div className="media-pop-wrap" ref={boxRef}>
+      <button
+        type="button"
+        className="btn ghost sm"
+        onClick={() => setOpen((v) => !v)}
+        title={t("调整每句停顿时间")}
+      >
+        <span>{norm === "smart" ? t("智能停顿") : t("停顿 {s}s", { s: norm })}</span>
+        <ChevronDown size={11} />
+      </button>
+      {open && (
+        <div className="media-pop down shadow-pause-pop">
+          <span className="pop-label">{t("每句停顿（智能：1.8×句长+2.5s，5–30s）")}</span>
+          <ShadowPausePicker
+            compact
+            value={norm}
+            onChange={(next) => {
+              void saveSettings({ shadowPauseSec: next });
+            }}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** 跟读条：支持智能/自定义倒计时停顿 + 原生麦克风录音与逐词打分（无限重试、手动下一句）。 */
 export function ShadowBar({ onExit }: { onExit: () => void }) {
   const t = useT();
-  const { phase, piece, waitTotal, waitUntil } = useShadow();
+  const {
+    phase,
+    piece,
+    waitTotal,
+    waitUntil,
+    scoringReady,
+    fallbackKind,
+    level,
+    heard,
+    scoreResult,
+    hasRecording,
+    error,
+    session,
+  } = useShadow();
+  const scoringOn = useStore((s) => !!s.settings.shadowScoring);
+  const saveSettings = useStore((s) => s.saveSettings);
+  const setStore = useStore((s) => s.set);
   const [waitLeft, setWaitLeft] = useState(0);
 
   useEffect(() => {
@@ -260,20 +604,80 @@ export function ShadowBar({ onExit }: { onExit: () => void }) {
   }, [phase, waitUntil]);
 
   const waitPct = waitTotal > 0 ? Math.min(100, Math.max(0, (waitLeft / waitTotal) * 100)) : 0;
+  const stats = useMemo(() => computeSessionDisplay(session), [session]);
+
   const status =
-    phase === "waiting"
-      ? t("轮到你了，跟着说一遍（{s}s 后继续）", { s: Math.max(1, Math.ceil(waitLeft / 1000)) })
-      : t("跟读模式：每句说完会停一下，跟着说一遍");
+    phase === "recording"
+      ? t("正在听你跟读…说完点「停止并打分」")
+      : phase === "scoring"
+        ? t("正在本机识别与比对发音…")
+        : phase === "result"
+          ? scoreResult
+            ? passesShadow(scoreResult.score)
+              ? t("很棒！匹配度 {score}%（可重读或点下一句）", { score: scoreResult.score })
+              : t("匹配度 {score}%（可无限次重读，或直接下一句）", { score: scoreResult.score })
+            : t("未识别到清晰语音，可重读或下一句")
+          : phase === "waiting"
+            ? t("轮到你了，跟着说一遍（{s}s 后继续）", { s: Math.max(1, Math.ceil(waitLeft / 1000)) })
+            : scoringOn && scoringReady
+              ? t("跟读打分模式：每句说完自动开始录音")
+              : t("跟读模式：每句说完会停一下，跟着说一遍");
 
   return (
     <div className="shadow-bar">
       <div className="shadow-head">
-        <Mic size={13} />
+        {phase === "recording" ? <Mic size={13} className="shadow-rec-dot" /> : <Mic size={13} />}
         <span className="shadow-status">{status}</span>
+        {stats.attempted > 0 && (
+          <span className="shadow-stat-pill num">
+            {t("已练 {n} 句 · 均分 {avg}%", { n: stats.attempted, avg: stats.avgScore })}
+          </span>
+        )}
+        <button
+          type="button"
+          className={`btn ghost sm${scoringOn && scoringReady ? " on" : ""}`}
+          title={t("开启或关闭麦克风录音打分")}
+          onClick={() => void saveSettings({ shadowScoring: !scoringOn })}
+        >
+          {scoringOn ? <Mic size={12} /> : <MicOff size={12} />}
+          {scoringOn ? t("打分开") : t("仅停顿")}
+        </button>
+        {(!scoringOn || !scoringReady) && <ShadowPauseControl />}
         <button type="button" className="btn ghost sm" onClick={onExit}>
           {t("退出")}
         </button>
       </div>
+
+      {scoringOn && !scoringReady && fallbackKind && (
+        <div className="shadow-fallback-tip">
+          <span className="small muted">
+            {fallbackKind === "no_model"
+              ? t("需先下载本机语音模型才能开启录音打分，当前已切回定时停顿。")
+              : fallbackKind === "mic_denied"
+                ? t("系统麦克风权限未开启，当前已切回定时停顿。")
+                : t("未检测到可用麦克风，当前已切回定时停顿。")}
+          </span>
+          {fallbackKind === "no_model" && (
+            <button
+              type="button"
+              className="link-btn small"
+              onClick={() => setStore({ settingsOpen: true, settingsSection: "asr" })}
+            >
+              <Settings size={11} /> {t("去下载语音模型")}
+            </button>
+          )}
+          {fallbackKind === "mic_denied" && (
+            <button
+              type="button"
+              className="link-btn small"
+              onClick={() => void api.openMicSettings().catch(() => {})}
+            >
+              {t("打开麦克风权限")}
+            </button>
+          )}
+        </div>
+      )}
+
       {piece && phase === "waiting" && (
         <>
           <p className="shadow-line">{piece.text}</p>
@@ -281,10 +685,80 @@ export function ShadowBar({ onExit }: { onExit: () => void }) {
             <span style={{ width: `${waitPct}%` }} />
           </div>
           <div className="shadow-actions">
+            {scoringReady && (
+              <button type="button" className="btn ghost sm" onClick={() => shadowControls?.startRec()}>
+                <Mic size={13} /> {t("录音打分")}
+              </button>
+            )}
             <button type="button" className="btn ghost sm" onClick={() => shadowControls?.replay()}>
               <Volume2 size={13} /> {t("重听原句")}
             </button>
             <button type="button" className="btn ghost sm" onClick={() => shadowControls?.skip()}>
+              <SkipForward size={13} /> {t("下一句")}
+            </button>
+          </div>
+        </>
+      )}
+
+      {piece && phase === "recording" && (
+        <>
+          <p className="shadow-line">{piece.text}</p>
+          <div className="shadow-meter" aria-hidden>
+            <span style={{ width: `${Math.max(4, Math.round(level * 100))}%` }} />
+          </div>
+          <div className="shadow-actions">
+            <button type="button" className="btn primary sm" onClick={() => shadowControls?.stopRec()}>
+              <Square size={11} fill="currentColor" /> {t("停止并打分")}
+            </button>
+            <button type="button" className="btn ghost sm" onClick={() => shadowControls?.replay()}>
+              <Volume2 size={13} /> {t("重听原句")}
+            </button>
+            <button type="button" className="btn ghost sm" onClick={() => shadowControls?.skip()}>
+              <SkipForward size={13} /> {t("下一句")}
+            </button>
+          </div>
+        </>
+      )}
+
+      {piece && phase === "scoring" && (
+        <div className="shadow-scoring-row">
+          <Loader2 size={14} className="spin" />
+          <span className="small muted">{t("正在本机识别你的发音…")}</span>
+        </div>
+      )}
+
+      {piece && phase === "result" && (
+        <>
+          {scoreResult ? (
+            <div className="shadow-words" aria-label={t("逐词比对结果")}>
+              {scoreResult.words.map((w, idx) => (
+                <span key={`${w.word}-${idx}`} className={`sw-chip ${w.hit ? "hit" : "miss"}`}>
+                  {w.word}
+                </span>
+              ))}
+            </div>
+          ) : (
+            <p className="shadow-line">{piece.text}</p>
+          )}
+          {heard && (
+            <p className="muted small shadow-heard">
+              {t("识别结果")}：{heard}
+            </p>
+          )}
+          {error && <p className="error-text small">{error}</p>}
+          <div className="shadow-actions">
+            <button type="button" className="btn sm" onClick={() => shadowControls?.startRec()}>
+              <RotateCcw size={12} /> {t("再读一遍")}
+            </button>
+            {hasRecording && (
+              <button type="button" className="btn ghost sm" onClick={() => shadowControls?.hearSelf()}>
+                <Headphones size={13} /> {t("听自己录音")}
+              </button>
+            )}
+            <button type="button" className="btn ghost sm" onClick={() => shadowControls?.replay()}>
+              <Volume2 size={13} /> {t("重听原句")}
+            </button>
+            <button type="button" className="btn primary sm" onClick={() => shadowControls?.skip()}>
               <SkipForward size={13} /> {t("下一句")}
             </button>
           </div>

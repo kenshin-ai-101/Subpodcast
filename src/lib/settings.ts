@@ -32,10 +32,11 @@ export interface CloudAsr {
 }
 
 export type SubtitleMode = "bilingual" | "original" | "translation";
-export type SettingsSection = "subtitles" | "ai" | "tts" | "general" | "learn" | "agents";
+export type SettingsSection = "subtitles" | "asr" | "ai" | "tts" | "general" | "learn" | "sync" | "agents";
 export type LangSetting = "auto" | "zh-CN" | "zh-TW" | "en";
 export type ThemeSetting = "system" | "light" | "dark";
 export type LearnLevel = "cet4" | "cet6" | "ky" | "ielts";
+export type ThinkingMode = "auto" | "off" | "high";
 
 export interface QuickPrompt {
   id: string;
@@ -47,6 +48,8 @@ export interface QuickPrompt {
 export interface Settings {
   providers: Record<string, Provider>;
   chatProvider: string;
+  /** 导读服务商；留空跟随 chatProvider。 */
+  guideProvider?: string;
   translateProvider: string;
   /** auto：跟默认模型；google：始终谷歌；llm：始终模型（迁移为 auto）。 */
   translateMode: "auto" | "google" | "llm";
@@ -57,6 +60,12 @@ export interface Settings {
   asrModel: string;
   cloudAsr: Record<string, CloudAsr>;
   chatModel: string;
+  /** 导读专用模型；留空跟随导读服务商默认模型。 */
+  guideModel?: string;
+  /** 字幕翻译专用模型；留空跟随翻译服务商默认模型。 */
+  translateModel?: string;
+  /** 推理思考深度：auto | off | high。 */
+  thinkingMode?: ThinkingMode;
   /** 问答全局指令；chatPromptOn 关闭时不注入。 */
   chatPrompt: string;
   chatPromptOn: boolean;
@@ -76,9 +85,27 @@ export interface Settings {
   audioNextLine?: boolean;
   /** 有 TimeMap 时自动跳过仅播放文件有的空隙（多半是广告）。 */
   skipAds?: boolean;
+  /** Web Audio 人声增强（高通 + 人声频段提升 + 动态压缩）。 */
+  voiceBoost?: boolean;
+  /** Web Audio 自动跳过长停顿静音（加速掠过 >450ms 低能段）。 */
+  trimSilence?: boolean;
+  /** 观看满 10 分钟后后台自动缓存高清视频到本地。 */
+  autoVideoCache?: boolean;
+  /** 视频缓存上限（GB，与高光切片共享配额）。 */
+  videoCacheLimitGb?: number;
+  /** 视频缓存最高清晰度（720 | 1080）。 */
+  videoCacheQuality?: number;
   autoNext?: boolean;
   /** 播放倍速（与控制条同步）。 */
   playbackRate?: number;
+  /** 按节目记忆的专属播放倍速。 */
+  showRates?: Record<string, number>;
+  /** 按节目记忆的跳过片头/片尾秒数。 */
+  showSkips?: Record<string, { intro?: number; outro?: number }>;
+  /** 跟读停顿策略："smart"（智能 1.8×+2.5s，5–30s）或自定义 2–60 秒。 */
+  shadowPauseSec?: number | "smart";
+  /** 跟读是否开启麦克风录音与本机 ASR 打分模式。 */
+  shadowScoring?: boolean;
   shortcuts?: Partial<Record<import("./shortcuts").ActionId, string[]>>;
   uiLang: LangSetting;
   theme?: ThemeSetting;
@@ -370,6 +397,7 @@ export const TTS_RATES = [0.8, 0.9, 1, 1.1, 1.25, 1.5] as const;
 export const DEFAULTS: Settings = {
   providers: Object.fromEntries(PRESETS.map((p) => [p.id, p])),
   chatProvider: "deepseek",
+  guideProvider: "",
   translateProvider: "deepseek",
   translateMode: "auto",
   translateQuality: "fast",
@@ -378,6 +406,9 @@ export const DEFAULTS: Settings = {
   asrModel: "qwen3-asr",
   cloudAsr: Object.fromEntries(ASR_SERVICES.map((a) => [a.id, a])),
   chatModel: "",
+  guideModel: "",
+  translateModel: "",
+  thinkingMode: "auto",
   chatPrompt: "",
   chatPromptOn: true,
   quickPrompts: null,
@@ -388,6 +419,11 @@ export const DEFAULTS: Settings = {
   chatSize: "m",
   audioNextLine: false,
   skipAds: false,
+  voiceBoost: false,
+  trimSilence: false,
+  autoVideoCache: true,
+  videoCacheLimitGb: 8,
+  videoCacheQuality: 1080,
   autoNext: false,
   playbackRate: 1,
   uiLang: "auto",

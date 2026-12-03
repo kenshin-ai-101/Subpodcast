@@ -42,8 +42,10 @@ export const fmtWait = (ms: number) => {
   return tNow("{n} 个月", { n: Math.round(d / 30) });
 };
 
+const hasOwn = (obj: object, key: string): boolean => Object.prototype.hasOwnProperty.call(obj, key);
+
 export const dueLabel = (w: Word, now: number) => {
-  if (w.card.state === 0) return { text: tNow("新词"), now: false };
+  if (!w.card || w.card.state === 0) return { text: tNow("新词"), now: false };
   if (w.card.due <= now) return { text: tNow("今天"), now: true };
   return { text: tNow("{wait}后", { wait: fmtWait(w.card.due - now) }), now: false };
 };
@@ -143,9 +145,9 @@ export const LearnText = memo(function LearnText({ text, marks }: { text: string
     const proper =
       /^[A-Z]/.test(m[0]) && ((i > 0 && !/[.?!]["”]?\s*$/.test(text.slice(0, i))) || !e?.tags);
     const cls =
-      e && marks.saved[e.lemma]
+      e && hasOwn(marks.saved, e.lemma)
         ? " saved"
-        : e && marks.mark && !proper && !marks.known[e.lemma] && isNew(e, marks.level)
+        : e && marks.mark && !proper && !hasOwn(marks.known, e.lemma) && isNew(e, marks.level)
           ? " new"
           : "";
     out.push(
@@ -172,8 +174,8 @@ export function WordCard({ target, ep, onClose }: { target: CardTarget; ep: Epis
   const data = useDict((s) => s.data);
   const entry = useMemo(() => (data ? lookup(data, target.token) : null), [data, target.token]);
   const id = entry?.lemma ?? target.token.toLowerCase();
-  const saved = useWords((s) => s.words[id]);
-  const isKnown = useWords((s) => !!s.known[id]);
+  const saved = useWords((s) => (hasOwn(s.words, id) ? s.words[id] : undefined));
+  const isKnown = useWords((s) => hasOwn(s.known, id));
   const aiOn = useStore((s) => s.settings.learnAi);
   const [ctx, setCtx] = useState<string | null>(saved?.ctx ?? null);
   const [ctxState, setCtxState] = useState<"idle" | "loading" | "none" | "error">("idle");
@@ -254,7 +256,7 @@ export function WordCard({ target, ep, onClose }: { target: CardTarget; ep: Epis
         const text = r.trim().replace(/^["“]|["”]$/g, "").slice(0, 120);
         setCtx(text);
         setCtxState("idle");
-        if (useWords.getState().words[id]) useWords.getState().update(id, { ctx: text });
+        if (hasOwn(useWords.getState().words, id)) useWords.getState().update(id, { ctx: text });
       } catch {
         if (live) setCtxState("error");
       }

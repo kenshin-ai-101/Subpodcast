@@ -118,6 +118,66 @@ fn ytdlp_asset() -> &'static str {
 
 static INSTALLING: Lazy<AsyncMutex<()>> = Lazy::new(|| AsyncMutex::new(()));
 static JS_RUNTIME: Lazy<Mutex<HashMap<PathBuf, bool>>> = Lazy::new(Default::default);
+static NEEDS_COOKIES: AtomicBool = AtomicBool::new(false);
+
+pub fn needs_cookies() -> bool {
+    NEEDS_COOKIES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn mark_needs_cookies() {
+    NEEDS_COOKIES.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn clear_needs_cookies() {
+    NEEDS_COOKIES.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 跨平台非 UTF-8 安全的子进程 stderr 摘要器：优先保留 `ERROR:` 行，避免尾行 WARNING 淹没真实报错。
+#[derive(Default)]
+pub struct StderrPicker {
+    error_line: Option<String>,
+    last_line: String,
+}
+
+impl StderrPicker {
+    pub fn push_bytes(&mut self, bytes: &[u8]) {
+        let line = String::from_utf8_lossy(bytes).trim().to_string();
+        if line.is_empty() {
+            return;
+        }
+        if line.starts_with("ERROR:") || line.contains("ERROR:") {
+            self.error_line = Some(line.clone());
+        }
+        self.last_line = line;
+    }
+
+    pub fn push_line(&mut self, line: &str) {
+        let line = line.trim();
+        if line.is_empty() {
+            return;
+        }
+        if line.starts_with("ERROR:") || line.contains("ERROR:") {
+            self.error_line = Some(line.to_string());
+        }
+        self.last_line = line.to_string();
+    }
+
+    pub fn summary(&self) -> String {
+        self.error_line
+            .as_deref()
+            .unwrap_or(&self.last_line)
+            .chars()
+            .take(240)
+            .collect()
+    }
+}
+
+pub fn is_live_stream_err(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    m.contains("does not pass filter") && m.contains("is_live")
+        || m.contains("live event will begin")
+        || m.contains("is currently live")
+}
 
 fn knows_js_runtimes(ytdlp: &Path) -> bool {
     if let Some(v) = JS_RUNTIME.lock().unwrap().get(ytdlp) {
@@ -165,7 +225,10 @@ pub fn ytdlp_command(ytdlp: &Path) -> tokio::process::Command {
     cmd.args(["--socket-timeout", "15"]);
     #[cfg(windows)]
     {
-        cmd.creation_flags(0x08000000);
+        cmd.args(["--encoding", "utf-8"])
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8")
+            .creation_flags(0x08000000);
     }
     cmd.kill_on_drop(true);
     cmd
@@ -197,12 +260,107 @@ async fn fetch_checked(
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+async fn try_install_macos_onedir(
+    base: &str,
+    data: &Path,
+    dest: &Path,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let archive_name = "yt-dlp_macos.zip";
+    let sums = crate::net::get_text(&format!("{base}/SHA2-256SUMS")).await?;
+    let want = sums
+        .lines()
+        .find_map(|l| {
+            let mut it = l.split_whitespace();
+            let (hash, file) = (it.next()?, it.next()?);
+            (file.trim_start_matches('*') == archive_name).then(|| hash.to_lowercase())
+        })
+        .ok_or_else(|| anyhow!("校验清单里没有 {archive_name}"))?;
+    let bin_dir = data.join("bin");
+    let zip_tmp = bin_dir.join(".yt-dlp_macos.zip.download");
+    crate::asr::download_file(&format!("{base}/{archive_name}"), &zip_tmp, cancel, |_, _| {})
+        .await?;
+    let got = hex::encode(Sha256::digest(tokio::fs::read(&zip_tmp).await?));
+    if got != want {
+        let _ = tokio::fs::remove_file(&zip_tmp).await;
+        return Err(anyhow!("yt-dlp onedir 校验失败（{base}）"));
+    }
+    let stage = bin_dir.join(".yt-dlp-onedir-stage");
+    let target_dir = bin_dir.join("yt-dlp-onedir");
+    let zip_clone = zip_tmp.clone();
+    let stage_clone = stage.clone();
+    let target_clone = target_dir.clone();
+    let dest_clone = dest.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let _ = std::fs::remove_dir_all(&stage_clone);
+        std::fs::create_dir_all(&stage_clone)?;
+        let f = std::fs::File::open(&zip_clone)?;
+        let mut archive = zip::ZipArchive::new(f)?;
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i)?;
+            let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+                continue;
+            };
+            let out_path = stage_clone.join(rel);
+            if entry.is_dir() {
+                std::fs::create_dir_all(&out_path)?;
+            } else {
+                if let Some(parent) = out_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let mut out_file = std::fs::File::create(&out_path)?;
+                std::io::copy(&mut entry, &mut out_file)?;
+                #[cfg(unix)]
+                if let Some(mode) = entry.unix_mode() {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &out_path,
+                        std::fs::Permissions::from_mode(mode),
+                    );
+                }
+            }
+        }
+        let exe_in_stage = [
+            stage_clone.join("yt-dlp_macos"),
+            stage_clone.join("yt-dlp_macos").join("yt-dlp_macos"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or_else(|| anyhow!("压缩包内未找到 yt-dlp_macos 可执行文件"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&exe_in_stage, std::fs::Permissions::from_mode(0o755));
+        }
+        let rel_exe = exe_in_stage
+            .strip_prefix(&stage_clone)
+            .unwrap_or(Path::new("yt-dlp_macos"))
+            .to_path_buf();
+        let _ = std::fs::remove_dir_all(&target_clone);
+        std::fs::rename(&stage_clone, &target_clone)?;
+        let final_exe = target_clone.join(rel_exe);
+        let _ = std::fs::remove_file(&dest_clone);
+        std::os::unix::fs::symlink(&final_exe, &dest_clone)?;
+        Ok(())
+    })
+    .await
+    .map_err(|err| anyhow!(err))??;
+    let _ = tokio::fs::remove_file(&zip_tmp).await;
+    Ok(())
+}
+
 pub async fn install_ytdlp(data: &Path, cancel: &AtomicBool) -> Result<PathBuf> {
     let name = ytdlp_asset();
     let dest = data.join("bin").join(exe("yt-dlp"));
     std::fs::create_dir_all(dest.parent().unwrap())?;
     let mut failure = None;
     for base in [YTDLP_MIRROR, YTDLP_GITHUB] {
+        #[cfg(target_os = "macos")]
+        if try_install_macos_onedir(base, data, &dest, cancel).await.is_ok() {
+            failure = None;
+            break;
+        }
         match fetch_checked(base, name, &dest, cancel).await {
             Ok(()) => {
                 failure = None;
@@ -216,7 +374,7 @@ pub async fn install_ytdlp(data: &Path, cancel: &AtomicBool) -> Result<PathBuf> 
         return Err(e);
     }
     #[cfg(unix)]
-    {
+    if !dest.is_symlink() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755))?;
     }
@@ -235,7 +393,7 @@ pub async fn ensure_ytdlp(data: &Path) -> Result<PathBuf> {
     install_ytdlp(data, &AtomicBool::new(false)).await
 }
 
-/// YouTube 机器人校验时换 client 再试一次。
+/// YouTube 机器人校验时换 client 再试一次（并记录本会话需要 cookies 的提示）。
 pub async fn with_bot_fallback<T, F, Fut>(job: F) -> Result<T>
 where
     F: Fn(Vec<String>) -> Fut,
@@ -243,25 +401,24 @@ where
 {
     match job(vec![]).await {
         Err(e) if bot_check(&e.to_string()) => {
+            mark_needs_cookies();
             let alt = vec![
                 "--extractor-args".into(),
                 "youtube:player_client=tv,web_safari,mweb".into(),
             ];
-            job(alt)
-                .await
-                .map_err(|e2| {
-                    if bot_check(&e2.to_string()) {
-                        anyhow!("YouTube 要求验证「不是机器人」。请在设置里用已登录的浏览器导入 Cookie 后再试")
-                    } else {
-                        e2
-                    }
-                })
+            job(alt).await.map_err(|e2| {
+                if bot_check(&e2.to_string()) {
+                    anyhow!("YouTube 要求验证「不是机器人」。请在设置或页面内登录 YouTube 或借用浏览器 Cookie 后再试")
+                } else {
+                    e2
+                }
+            })
         }
         other => other,
     }
 }
 
-fn bot_check(msg: &str) -> bool {
+pub fn bot_check(msg: &str) -> bool {
     let m = msg.to_lowercase();
     (m.contains("confirm you") && m.contains("bot")) || m.contains("sign in to confirm")
 }

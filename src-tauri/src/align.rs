@@ -153,6 +153,73 @@ pub fn fingerprint_audio(path: &Path) -> Result<(f64, Vec<u32>)> {
     ))
 }
 
+/// 直接对内存单声道 PCM 切片计算 Chromaprint 声纹（供 2 秒 Range 窗瞬时预对齐）。
+pub fn fingerprint_pcm(samples: &[f32], rate: u32) -> Result<(f64, Vec<u32>)> {
+    if samples.is_empty() || rate == 0 {
+        return Err(anyhow!("音频片段为空"));
+    }
+    let cfg = Configuration::preset_test2();
+    let mut fp = Fingerprinter::new(&cfg);
+    fp.start(rate, 1).map_err(|_| anyhow!("无法初始化声纹引擎"))?;
+    let pcm16: Vec<i16> = samples
+        .iter()
+        .map(|&v| (v.clamp(-1.0, 1.0) * 32767.0) as i16)
+        .collect();
+    fp.consume(&pcm16);
+    fp.finish();
+    Ok((samples.len() as f64 / rate as f64, fp.fingerprint().to_vec()))
+}
+
+/// 在参考声纹中定位一段短窗声纹（如 45s Range 片段），返回估算全局偏移 `play - ref`（秒）。
+pub fn locate_window(reference: &[u32], window_fp: &[u32], window_play_start: f64) -> Option<f64> {
+    const MIN_LEN: usize = 32;
+    const MAX_BUCKET: usize = 128;
+    if reference.len() < MIN_LEN || window_fp.len() < MIN_LEN {
+        return None;
+    }
+    let mut index: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (i, &w) in reference.iter().enumerate() {
+        index.entry(w >> 16).or_default().push(i);
+    }
+    let bias = reference.len();
+    let mut hist = vec![0u32; reference.len() + window_fp.len()];
+    for (j, &w) in window_fp.iter().enumerate() {
+        if let Some(pos) = index.get(&(w >> 16)) {
+            if pos.len() > MAX_BUCKET {
+                continue;
+            }
+            for &i in pos {
+                hist[j + bias - i] += 1;
+            }
+        }
+    }
+    let (best_bucket, &votes) = hist.iter().enumerate().max_by_key(|&(_, v)| v)?;
+    if votes < 8 {
+        return None;
+    }
+    let delta = best_bucket as isize - bias as isize;
+    let r0 = (-delta).max(0) as usize;
+    let w0 = (r0 as isize + delta) as usize;
+    let span = reference
+        .len()
+        .saturating_sub(r0)
+        .min(window_fp.len().saturating_sub(w0));
+    if span < MIN_LEN {
+        return None;
+    }
+    let total_bits: u32 = (0..span)
+        .map(|k| (reference[r0 + k] ^ window_fp[w0 + k]).count_ones())
+        .sum();
+    let mean_bits = total_bits as f64 / span as f64;
+    if mean_bits > 10.5 {
+        return None;
+    }
+    // ref_time = r0 * FRAME_SECS 对应 play_time = window_play_start + w0 * FRAME_SECS
+    let ref_t = r0 as f64 * FRAME_SECS;
+    let play_t = window_play_start + w0 as f64 * FRAME_SECS;
+    Some(play_t - ref_t)
+}
+
 /// 探测远端音频文件的字节数与 ETag（先 HEAD，不支持则用 `Range: bytes=0-0`）。
 pub async fn fetch_remote_meta(url: &str) -> Option<(u64, String)> {
     let canonical = crate::shared::canonical_audio_url(url);
@@ -261,22 +328,22 @@ fn find_shared_runs(reference: &[u32], target: &[u32]) -> Vec<SharedRun> {
     const MIN_RUN: usize = 40; // ~5 秒
     const SMOOTH_WIN: usize = 16;
     const MAX_MEAN_BITS: f64 = 10.0;
-    const MAX_BUCKET: usize = 64;
+    const MAX_BUCKET: usize = 128;
 
     if reference.len() < MIN_RUN || target.len() < MIN_RUN {
         return Vec::new();
     }
 
-    // 用高 12 bit 做倒排投票，快速定位候选偏移 delta = j - i
+    // 用高 16 bit 做倒排投票（桶碰撞大幅降低，兼顾多小时播客速度与精度）
     let mut index: HashMap<u32, Vec<usize>> = HashMap::new();
     for (i, &word) in reference.iter().enumerate() {
-        index.entry(word >> 20).or_default().push(i);
+        index.entry(word >> 16).or_default().push(i);
     }
 
     let bias = reference.len();
     let mut hist = vec![0u32; reference.len() + target.len()];
     for (j, &word) in target.iter().enumerate() {
-        if let Some(positions) = index.get(&(word >> 20)) {
+        if let Some(positions) = index.get(&(word >> 16)) {
             if positions.len() > MAX_BUCKET {
                 continue; // 静音/高频底噪桶跳过
             }
@@ -290,7 +357,7 @@ fn find_shared_runs(reference: &[u32], target: &[u32]) -> Vec<SharedRun> {
         .iter()
         .enumerate()
         .filter(|&(d, &v)| {
-            v >= 12
+            v >= 10
                 && (d == 0 || hist[d - 1] <= v)
                 && (d + 1 == hist.len() || hist[d + 1] < v)
         })
@@ -369,13 +436,59 @@ fn is_cjk_char(c: char) -> bool {
     matches!(c, '\u{3040}'..='\u{30ff}' | '\u{4e00}'..='\u{9fff}' | '\u{ac00}'..='\u{d7af}')
 }
 
-/// 将一段字幕拆成带相对位置比例的小写词 / 单个 CJK 字。
+/// 繁简 + 常见 ASR 同音字 + 全角字符归一化，用于提升中文探针匹配召回率。
+fn normalize_char(c: char) -> char {
+    // 全角 ASCII → 半角
+    let c = if ('\u{ff01}'..='\u{ff5e}').contains(&c) {
+        char::from_u32(c as u32 - 0xfee0).unwrap_or(c)
+    } else {
+        c
+    };
+    match c {
+        // 高频繁→简
+        '這' => '这', '個' => '个', '們' => '们', '來' => '来', '時' => '时', '說' => '说',
+        '會' => '会', '對' => '对', '為' => '为', '國' => '国', '學' => '学', '實' => '实',
+        '體' => '体', '與' => '与', '從' => '从', '進' => '进', '還' => '还', '過' => '过',
+        '發' => '发', '經' => '经', '動' => '动', '現' => '现', '開' => '开', '關' => '关',
+        '點' => '点', '題' => '题', '樣' => '样', '應' => '应', '該' => '该', '讓' => '让',
+        '給' => '给', '機' => '机', '電' => '电', '腦' => '脑', '網' => '网', '絡' => '络',
+        '數' => '数', '據' => '据', '術' => '术', '業' => '业', '務' => '务', '問' => '问',
+        '長' => '长', '後' => '后', '裡' | '裏' => '里', '麼' => '么', '沒' => '没', '無' => '无',
+        '產' => '产', '種' => '种', '當' => '当', '見' => '见', '聽' => '听', '語' => '语',
+        '話' => '话', '請' => '请', '謝' => '谢', '買' => '买', '賣' => '卖', '車' => '车',
+        '書' => '书', '寫' => '写', '畫' => '画', '錢' => '钱', '門' => '门', '間' => '间',
+        '難' => '难', '雲' => '云', '風' => '风', '飛' => '飞', '馬' => '马', '魚' => '鱼',
+        '鳥' => '鸟', '龍' => '龙', '東' => '东', '樂' => '乐', '變' => '变', '覺' => '觉',
+        '認' => '认', '識' => '识', '計' => '计', '算' => '算', '師' => '师', '廣' => '广',
+        '場' => '场', '條' => '条', '區' => '区', '處' => '处', '頭' => '头', '報' => '报',
+        '導' => '导', '總' => '总', '結' => '结', '構' => '构', '係' => '系', '統' => '统',
+        '軟' => '软', '硬' => '硬', '資' => '资', '訊' => '讯', '號' => '号', '碼' => '码',
+        '譯' => '译', '讀' => '读', '談' => '谈', '論' => '论', '調' => '调', '試' => '试',
+        '驗' => '验', '證' => '证', '環' => '环', '節' => '节', '類' => '类', '別' => '别',
+        '並' => '并', '僅' => '仅', '確' => '确', '定' => '定', '決' => '决', '選' => '选',
+        '擇' => '择', '執' => '执', '運' => '运', '轉' => '转', '換' => '换', '連' => '连',
+        '接' => '接', '創' => '创', '設' => '设', '備' => '备', '萬' => '万', '億' => '亿',
+        '歲' => '岁', '幾' => '几', '義' => '义', '藝' => '艺', '歷' => '历', '史' => '史',
+        '聲' => '声', '頻' => '频', '視' => '视', '圖' => '图', '單' => '单', '雙' => '双',
+        // 常见 ASR 同音归一
+        '她' | '它' | '祂' => '他',
+        '地' | '得' => '的',
+        '再' => '在',
+        '作' => '做',
+        '哪' => '那',
+        '象' => '像',
+        other => other,
+    }
+}
+
+/// 将一段字幕拆成带相对位置比例的归一化词 / 单个 CJK 字。
 fn text_tokens(text: &str) -> Vec<(String, f64)> {
     let total = text.chars().count().max(1) as f64;
     let mut out = Vec::new();
     let mut word = String::new();
     let mut word_pos = 0usize;
-    for (idx, ch) in text.chars().enumerate() {
+    for (idx, raw_ch) in text.chars().enumerate() {
+        let ch = normalize_char(raw_ch);
         if ch.is_alphanumeric() && !is_cjk_char(ch) {
             if word.is_empty() {
                 word_pos = idx;
@@ -401,6 +514,17 @@ fn text_tokens(text: &str) -> Vec<(String, f64)> {
 fn flatten_timed_tokens(segments: &[Segment]) -> Vec<(String, f64)> {
     let mut out = Vec::new();
     for s in segments {
+        if let Some(ref ws) = s.words {
+            if !ws.is_empty() {
+                for wt in ws {
+                    let dur = (wt.e - wt.s).max(0.0);
+                    for (tok, ratio) in text_tokens(&wt.w) {
+                        out.push((tok, wt.s + ratio * dur));
+                    }
+                }
+                continue;
+            }
+        }
         let dur = (s.end - s.start).max(0.0);
         for (tok, ratio) in text_tokens(&s.text) {
             out.push((tok, s.start + ratio * dur));
@@ -441,21 +565,126 @@ pub fn refinement_probe_points(anchors: &[(f64, f64)]) -> Vec<f64> {
     extra
 }
 
-/// 将拼接探针 WAV 的识别结果 `recognized` 在 `subtitles` 里做 4-gram 定位，返回 `(字幕时间, 播放时间)` 锚点。
+fn pick_offset_cluster(candidates: Vec<(f64, f64)>, min_hits: usize) -> Option<(f64, f64)> {
+    if candidates.len() < min_hits {
+        return None;
+    }
+    let offsets: Vec<f64> = candidates.iter().map(|(r, p)| p - r).collect();
+    let best_off = offsets
+        .iter()
+        .copied()
+        .max_by_key(|o| offsets.iter().filter(|x| (*x - o).abs() <= 2.5).count())?;
+    let mut cluster: Vec<(f64, f64)> = candidates
+        .into_iter()
+        .filter(|(r, p)| ((p - r) - best_off).abs() <= 2.5)
+        .collect();
+    if cluster.len() < min_hits {
+        return None;
+    }
+    cluster.sort_by(|a, b| (a.1 - a.0).total_cmp(&(b.1 - b.0)));
+    Some(cluster[cluster.len() / 2])
+}
+
+/// 模糊 Dice 系数滑窗兜底（口音/噪声导致连续 n-gram 命中不足时挽救锚点）。
+fn fuzzy_dice_rescue(
+    ref_toks: &[(String, f64)],
+    heard: &[(String, f64)],
+    play_origin: f64,
+    slot_lo: f64,
+) -> Option<(f64, f64)> {
+    if heard.len() < 8 || ref_toks.len() < heard.len() {
+        return None;
+    }
+    let mut heard_counts: HashMap<&str, usize> = HashMap::new();
+    for (w, _) in heard {
+        *heard_counts.entry(w.as_str()).or_default() += 1;
+    }
+    let win = heard.len();
+    let step = (win / 6).max(2);
+    // 搜索播放位置前后 ±480 秒内的参考文本（覆盖绝大多数片头/中插广告偏移）
+    let lo_idx = ref_toks.partition_point(|(_, t)| *t < play_origin - 480.0);
+    let hi_idx = ref_toks.partition_point(|(_, t)| *t <= play_origin + 480.0);
+    let search_lo = if hi_idx > lo_idx + win { lo_idx } else { 0 };
+    let search_hi = if hi_idx > lo_idx + win { hi_idx } else { ref_toks.len() };
+    if search_hi < search_lo + win {
+        return None;
+    }
+
+    let mut best_score = 0.0f64;
+    let mut best_idx = 0usize;
+    let mut i = search_lo;
+    while i + win <= search_hi {
+        let mut ref_counts: HashMap<&str, usize> = HashMap::new();
+        for (w, _) in &ref_toks[i..i + win] {
+            *ref_counts.entry(w.as_str()).or_default() += 1;
+        }
+        let mut inter = 0usize;
+        for (w, &hc) in &heard_counts {
+            if let Some(&rc) = ref_counts.get(w) {
+                inter += hc.min(rc);
+            }
+        }
+        let dice = (2.0 * inter as f64) / (2.0 * win as f64);
+        if dice > best_score {
+            best_score = dice;
+            best_idx = i;
+        }
+        i += step;
+    }
+    if best_score < 0.42 {
+        return None;
+    }
+    // 在最优窗附近细步长 ±step 精修
+    let fine_lo = best_idx.saturating_sub(step);
+    let fine_hi = (best_idx + step).min(search_hi - win);
+    for k in fine_lo..=fine_hi {
+        let mut ref_counts: HashMap<&str, usize> = HashMap::new();
+        for (w, _) in &ref_toks[k..k + win] {
+            *ref_counts.entry(w.as_str()).or_default() += 1;
+        }
+        let mut inter = 0usize;
+        for (w, &hc) in &heard_counts {
+            if let Some(&rc) = ref_counts.get(w) {
+                inter += hc.min(rc);
+            }
+        }
+        let dice = (2.0 * inter as f64) / (2.0 * win as f64);
+        if dice > best_score {
+            best_score = dice;
+            best_idx = k;
+        }
+    }
+    let mid = win / 2;
+    let ref_t = ref_toks[best_idx + mid].1;
+    let play_t = play_origin + (heard[mid].1 - slot_lo);
+    Some((ref_t, play_t))
+}
+
+/// 将拼接探针 WAV 的识别结果 `recognized` 在 `subtitles` 里做多尺度 n-gram + 模糊 Dice 定位，返回 `(字幕时间, 播放时间)` 锚点。
 pub fn locate_probes(
     subtitles: &[Segment],
     recognized: &[Segment],
     starts: &[f64],
 ) -> Vec<(f64, f64)> {
-    const NGRAM: usize = 4;
     let ref_toks = flatten_timed_tokens(subtitles);
-    if ref_toks.len() < NGRAM {
+    if ref_toks.len() < 4 {
         return Vec::new();
     }
     let ref_words: Vec<&str> = ref_toks.iter().map(|(w, _)| w.as_str()).collect();
-    let mut lookup: HashMap<&[&str], Vec<usize>> = HashMap::new();
-    for i in 0..=ref_words.len() - NGRAM {
-        lookup.entry(&ref_words[i..i + NGRAM]).or_default().push(i);
+    let mut idx4: HashMap<&[&str], Vec<usize>> = HashMap::new();
+    for i in 0..=ref_words.len().saturating_sub(4) {
+        idx4.entry(&ref_words[i..i + 4]).or_default().push(i);
+    }
+    let mut idx3: HashMap<&[&str], Vec<usize>> = HashMap::new();
+    for i in 0..=ref_words.len().saturating_sub(3) {
+        idx3.entry(&ref_words[i..i + 3]).or_default().push(i);
+    }
+    let mut idx_skip: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+    for i in 0..ref_words.len().saturating_sub(2) {
+        idx_skip
+            .entry((ref_words[i], ref_words[i + 2]))
+            .or_default()
+            .push(i);
     }
 
     let mut anchors = Vec::new();
@@ -468,45 +697,174 @@ pub fn locate_probes(
             .cloned()
             .collect();
         let heard = flatten_timed_tokens(&slot_segs);
-        if heard.len() < NGRAM {
+        if heard.len() < 4 {
             continue;
         }
         let heard_words: Vec<&str> = heard.iter().map(|(w, _)| w.as_str()).collect();
-        let mut candidates: Vec<(f64, f64)> = Vec::new();
-        for j in 0..=heard_words.len() - NGRAM {
-            let Some(hits) = lookup.get(&heard_words[j..j + NGRAM]) else {
-                continue;
-            };
-            if hits.len() > 3 {
-                continue; // 常见套话跳过
+
+        // 1) 首选 4-gram 精确共识
+        let mut cands4 = Vec::new();
+        for j in 0..=heard_words.len().saturating_sub(4) {
+            if let Some(hits) = idx4.get(&heard_words[j..j + 4]) {
+                if hits.len() <= 3 {
+                    let play_t = play_origin + (heard[j].1 - slot_lo);
+                    for &h in hits {
+                        cands4.push((ref_toks[h].1, play_t));
+                    }
+                }
             }
-            let play_t = play_origin + (heard[j].1 - slot_lo);
-            for &h in hits {
-                candidates.push((ref_toks[h].1, play_t));
+        }
+        if let Some(anchor) = pick_offset_cluster(cands4, 3) {
+            anchors.push(anchor);
+            continue;
+        }
+
+        // 2) 回退 3-gram + 跳词二元组 `(w[j], w[j+2])`（抗单字错识）
+        let mut cands_multi = Vec::new();
+        for j in 0..=heard_words.len().saturating_sub(3) {
+            if let Some(hits) = idx3.get(&heard_words[j..j + 3]) {
+                if hits.len() <= 4 {
+                    let play_t = play_origin + (heard[j].1 - slot_lo);
+                    for &h in hits {
+                        cands_multi.push((ref_toks[h].1, play_t));
+                    }
+                }
             }
         }
-        if candidates.len() < 3 {
+        for j in 0..heard_words.len().saturating_sub(2) {
+            if let Some(hits) = idx_skip.get(&(heard_words[j], heard_words[j + 2])) {
+                if hits.len() <= 3 {
+                    let play_t = play_origin + (heard[j].1 - slot_lo);
+                    for &h in hits {
+                        cands_multi.push((ref_toks[h].1, play_t));
+                    }
+                }
+            }
+        }
+        if let Some(anchor) = pick_offset_cluster(cands_multi, 4) {
+            anchors.push(anchor);
             continue;
         }
-        let offsets: Vec<f64> = candidates.iter().map(|(r, p)| p - r).collect();
-        let Some(best_off) = offsets
-            .iter()
-            .copied()
-            .max_by_key(|o| offsets.iter().filter(|x| (*x - o).abs() <= 2.0).count())
-        else {
-            continue;
-        };
-        let mut cluster: Vec<(f64, f64)> = candidates
-            .into_iter()
-            .filter(|(r, p)| ((p - r) - best_off).abs() <= 2.0)
-            .collect();
-        if cluster.len() < 3 {
-            continue;
+
+        // 3) 模糊 Dice 滑窗挽救
+        if let Some(anchor) = fuzzy_dice_rescue(&ref_toks, &heard, play_origin, slot_lo) {
+            anchors.push(anchor);
         }
-        cluster.sort_by(|a, b| (a.1 - a.0).total_cmp(&(b.1 - b.0)));
-        anchors.push(cluster[cluster.len() / 2]);
     }
     anchors
+}
+
+/// P2 语音包络精修：把粗锚点 `(rough_ref, rough_play)` 在 ±2.5s 内与 20ms log-RMS 语音包络做归一化互相关（NCC）+ 抛物线亚帧插值。
+pub fn refine_anchor_vad(
+    subtitles: &[Segment],
+    pcm_16k: &[f32],
+    window_play_start: f64,
+    rough_ref: f64,
+    rough_play: f64,
+) -> f64 {
+    let rms_10ms = crate::vad::frame_rms_db(pcm_16k, 16_000);
+    if rms_10ms.len() < 40 {
+        return rough_play;
+    }
+    // 20ms 步进（每 2 帧平均），降低计算量同时保持 20ms 精度
+    let env_audio: Vec<f64> = rms_10ms
+        .chunks_exact(2)
+        .map(|c| ((c[0] + c[1]) * 0.5 + 60.0).clamp(0.0, 60.0) as f64)
+        .collect();
+    const STEP_SECS: f64 = 0.02;
+    let n = env_audio.len();
+    let rough_off = rough_play - rough_ref;
+
+    // 根据字幕（优先词级时间戳）在对应时间窗内构造预期语音活动包络（0/1 平滑）
+    let mut env_sub = vec![0.0f64; n];
+    let win_ref_lo = window_play_start - rough_off - 3.0;
+    let win_ref_hi = window_play_start + n as f64 * STEP_SECS - rough_off + 3.0;
+    let mut mark_interval = |s_ref: f64, e_ref: f64| {
+        let p0 = s_ref + rough_off - window_play_start;
+        let p1 = e_ref + rough_off - window_play_start;
+        let i0 = ((p0 / STEP_SECS).floor() as isize).clamp(0, n as isize) as usize;
+        let i1 = ((p1 / STEP_SECS).ceil() as isize).clamp(0, n as isize) as usize;
+        for slot in &mut env_sub[i0..i1] {
+            *slot = 1.0;
+        }
+    };
+    for seg in subtitles {
+        if seg.end < win_ref_lo || seg.start > win_ref_hi {
+            continue;
+        }
+        if let Some(ref ws) = seg.words {
+            if !ws.is_empty() {
+                for w in ws {
+                    mark_interval(w.s, w.e.max(w.s + 0.06));
+                }
+                continue;
+            }
+        }
+        mark_interval(seg.start, seg.end);
+    }
+
+    let max_lag = (2.5 / STEP_SECS).round() as isize;
+    if (n as isize) <= max_lag * 2 + 20 {
+        return rough_play;
+    }
+
+    let ncc_at = |lag: isize| -> f64 {
+        let (a0, s0, len) = if lag >= 0 {
+            (lag as usize, 0usize, n - lag as usize)
+        } else {
+            (0usize, (-lag) as usize, n - (-lag) as usize)
+        };
+        if len < 20 {
+            return -1.0;
+        }
+        let inv = 1.0 / len as f64;
+        let mean_a: f64 = env_audio[a0..a0 + len].iter().sum::<f64>() * inv;
+        let mean_s: f64 = env_sub[s0..s0 + len].iter().sum::<f64>() * inv;
+        let mut num = 0.0;
+        let mut da = 0.0;
+        let mut ds = 0.0;
+        for k in 0..len {
+            let va = env_audio[a0 + k] - mean_a;
+            let vs = env_sub[s0 + k] - mean_s;
+            num += va * vs;
+            da += va * va;
+            ds += vs * vs;
+        }
+        let denom = (da * ds).sqrt();
+        if denom < 1e-6 {
+            0.0
+        } else {
+            num / denom
+        }
+    };
+
+    let mut scores = Vec::with_capacity((2 * max_lag + 1) as usize);
+    let mut best_idx = 0usize;
+    let mut best_val = f64::NEG_INFINITY;
+    for (idx, lag) in (-max_lag..=max_lag).enumerate() {
+        let v = ncc_at(lag);
+        scores.push((lag, v));
+        if v > best_val {
+            best_val = v;
+            best_idx = idx;
+        }
+    }
+    if best_val < 0.30 {
+        return rough_play;
+    }
+    // 抛物线亚帧插值
+    let mut lag_f = scores[best_idx].0 as f64;
+    if best_idx > 0 && best_idx + 1 < scores.len() {
+        let y0 = scores[best_idx - 1].1;
+        let y1 = scores[best_idx].1;
+        let y2 = scores[best_idx + 1].1;
+        let denom = y0 - 2.0 * y1 + y2;
+        if denom.abs() > 1e-6 {
+            let frac = (0.5 * (y0 - y2) / denom).clamp(-0.5, 0.5);
+            lag_f += frac;
+        }
+    }
+    (rough_play + lag_f * STEP_SECS).max(0.0)
 }
 
 /// 由 `(字幕时间, 播放时间)` 锚点构造成单调分段 `Piece` 列表（自动剔除孤立误匹配）。
@@ -638,32 +996,16 @@ mod tests {
         let subs: Vec<Segment> = words
             .chunks(4)
             .enumerate()
-            .map(|(i, w)| Segment {
-                start: i as f64 * 2.5,
-                end: (i + 1) as f64 * 2.5,
-                text: w.join(" "),
-            })
+            .map(|(i, w)| Segment::plain(i as f64 * 2.5, (i + 1) as f64 * 2.5, w.join(" ")))
             .collect();
-        let heard = vec![Segment {
-            start: 0.0,
-            end: subs.last().unwrap().end,
-            text: en.into(),
-        }];
+        let heard = vec![Segment::plain(0.0, subs.last().unwrap().end, en.into())];
         let anchors = locate_probes(&subs, &heard, &[480.0]);
         assert_eq!(anchors.len(), 1);
         assert!(((anchors[0].1 - anchors[0].0) - 480.0).abs() < 1.5, "{anchors:?}");
 
         let zh = "欢迎回到我们的播客节目今天我们聊人工智能与数学研究的最新进展和未来方向";
-        let zh_subs = vec![Segment {
-            start: 10.0,
-            end: 25.0,
-            text: zh.into(),
-        }];
-        let zh_heard = vec![Segment {
-            start: 0.0,
-            end: 15.0,
-            text: zh.into(),
-        }];
+        let zh_subs = vec![Segment::plain(10.0, 25.0, zh.into())];
+        let zh_heard = vec![Segment::plain(0.0, 15.0, zh.into())];
         let zh_anchors = locate_probes(&zh_subs, &zh_heard, &[70.0]);
         assert_eq!(zh_anchors.len(), 1);
         assert!(((zh_anchors[0].1 - zh_anchors[0].0) - 60.0).abs() < 1.5, "{zh_anchors:?}");
@@ -691,5 +1033,54 @@ mod tests {
         let orig = synth_fp(16, 7);
         let decoded = decode_fp(&encode_fp(&orig)).unwrap();
         assert_eq!(orig, decoded);
+    }
+
+    #[test]
+    fn locate_window_finds_offset() {
+        let ref_fp = synth_fp(600, 99);
+        // 播放窗口起于 play=30s，内容取自 ref 索引 100..220（即 ref_t = 100 * FRAME_SECS）
+        let win_fp = ref_fp[100..220].to_vec();
+        let off = locate_window(&ref_fp, &win_fp, 30.0).expect("offset found");
+        let expected = 30.0 - 100.0 * FRAME_SECS;
+        assert!((off - expected).abs() < 0.25, "got {off}, expected {expected}");
+    }
+
+    #[test]
+    fn probes_normalize_traditional_cjk_and_homophones() {
+        let subs = vec![Segment::plain(
+            100.0,
+            110.0,
+            "我們今天來談談人工智慧模型在實際應用裡的最新變化".into(),
+        )];
+        let heard = vec![Segment::plain(
+            0.0,
+            10.0,
+            "我们今天来谈谈人工智慧模型再实际应用里的最新变化".into(),
+        )];
+        let anchors = locate_probes(&subs, &heard, &[145.0]);
+        assert_eq!(anchors.len(), 1, "{anchors:?}");
+        assert!(((anchors[0].1 - anchors[0].0) - 45.0).abs() < 2.0, "{anchors:?}");
+    }
+
+    #[test]
+    fn refine_anchor_vad_recovers_subsecond_shift() {
+        // 字幕在 10..12s 与 14..16s 有语音；实际音频相对粗偏移晚了 +0.6s（即在窗内 2.6..4.6s 与 6.6..8.6s）
+        let subs = vec![
+            Segment::plain(10.0, 12.0, "first part".into()),
+            Segment::plain(14.0, 16.0, "second part".into()),
+        ];
+        let mut pcm = vec![0.0f32; 16_000 * 12];
+        let fill = |pcm: &mut [f32], s: f64, e: f64| {
+            let i0 = (s * 16_000.0) as usize;
+            let i1 = (e * 16_000.0) as usize;
+            for (k, slot) in pcm[i0..i1].iter_mut().enumerate() {
+                *slot = (k as f32 * 0.1).sin() * 0.25;
+            }
+        };
+        fill(&mut pcm, 2.6, 4.6);
+        fill(&mut pcm, 6.6, 8.6);
+        // window_play_start = 8.0, rough_ref = 10.0, rough_play = 10.0 (真实应在 10.6)
+        let refined = refine_anchor_vad(&subs, &pcm, 8.0, 10.0, 10.0);
+        assert!((refined - 10.6).abs() < 0.12, "refined={refined}");
     }
 }

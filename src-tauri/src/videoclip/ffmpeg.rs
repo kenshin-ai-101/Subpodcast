@@ -282,14 +282,17 @@ pub struct Meta {
     pub duration: f64,
     pub width: u32,
     pub height: u32,
+    pub fps: f64,
     pub has_audio: bool,
 }
 
 static DURATION: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"Duration:\s*(\d+):(\d{2}):(\d{2}(?:\.\d+)?)").unwrap());
 static DIMS: Lazy<Regex> = Lazy::new(|| Regex::new(r"\b(\d{2,5})x(\d{2,5})\b").unwrap());
+static FPS_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(\d+(?:\.\d+)?)\s*fps\b").unwrap());
+static TBR_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(\d+(?:\.\d+)?)\s*tbr\b").unwrap());
 
-/// 解析 `ffmpeg -i` 的流信息；缺项按 0 秒 / 1920×1080 兜底。
+/// 解析 `ffmpeg -i` 的流信息；缺项按 0 秒 / 1920×1080 / 30fps 兜底。
 pub fn parse_meta(text: &str) -> Meta {
     let duration = DURATION
         .captures(text)
@@ -301,15 +304,42 @@ pub fn parse_meta(text: &str) -> Meta {
         })
         .unwrap_or(0.0);
     let streams = || text.lines().filter(|l| l.contains("Stream #"));
-    let (width, height) = streams()
-        .find(|l| l.contains("Video:"))
+    let video_line = streams().find(|l| l.contains("Video:"));
+    let (width, height) = video_line
         .and_then(|l| {
             let c = DIMS.captures(l)?;
             Some((c[1].parse().ok()?, c[2].parse().ok()?))
         })
         .unwrap_or((1920, 1080));
+    let fps = video_line
+        .and_then(|l| {
+            FPS_RE
+                .captures(l)
+                .or_else(|| TBR_RE.captures(l))
+                .and_then(|c| c[1].parse::<f64>().ok())
+        })
+        .filter(|&f| f.is_finite() && (12.0..=120.0).contains(&f))
+        .unwrap_or(30.0);
     let has_audio = streams().any(|l| l.contains("Audio:"));
-    Meta { duration, width, height, has_audio }
+    Meta { duration, width, height, fps, has_audio }
+}
+
+/// 根据源帧率与倍速选择干净的恒定帧率（CFR：24 / 25 / 30 / 50 / 60），避免 VFR/非标帧率导出卡顿。
+pub fn target_output_fps(src_fps: f64, speed: f64) -> u32 {
+    let base = if src_fps.is_finite() && src_fps >= 12.0 {
+        src_fps
+    } else {
+        30.0
+    };
+    let eff = (base * speed.clamp(0.5, 2.0)).clamp(24.0, 60.0);
+    const CANDIDATES: [u32; 5] = [24, 25, 30, 50, 60];
+    if (speed - 1.0).abs() > 1e-3 && eff >= 42.0 {
+        return 60;
+    }
+    *CANDIDATES
+        .iter()
+        .min_by(|&&a, &&b| ((a as f64) - eff).abs().total_cmp(&((b as f64) - eff).abs()))
+        .unwrap_or(&30)
 }
 
 /// `ffmpeg -i` 不给输出会以非零退出，但流信息照常打在 stderr。
@@ -329,24 +359,41 @@ pub async fn probe(bin: &Path, path: &Path) -> Option<Meta> {
 // 编码
 // ============================================================================
 
-/// H.264 参数。`spec` 是流限定符：通常 ":v"，封面缩略图作第二路视频流时用 ":v:0" 只管主画面；
-/// 中间文件还要再编一次，给足码率，成片则控住体积。
+/// H.264 参数（按标准 2s GOP、high profile、level 4.2、VBV 码率上限与 yuv420p 输出，消除跨播放器卡顿）。
 pub fn h264(hw: bool, spec: &str, intermediate: bool) -> Vec<String> {
+    h264_with_fps(hw, spec, intermediate, 30)
+}
+
+pub fn h264_with_fps(hw: bool, spec: &str, intermediate: bool, fps: u32) -> Vec<String> {
     let k = |name: &str| format!("{name}{spec}");
+    let gop = (fps.max(12) * 2).clamp(24, 120).to_string();
     if hw {
         let (rate, max) = if intermediate { ("12M", "16M") } else { ("10M", "14M") };
         vec![
             k("-c"), "h264_videotoolbox".into(),
             k("-b"), rate.into(),
             k("-maxrate"), max.into(),
-            k("-bufsize"), "20M".into(),
+            k("-bufsize"), "28M".into(),
+            k("-profile"), "high".into(),
+            k("-g"), gop,
+            k("-pix_fmt"), "yuv420p".into(),
         ]
     } else {
-        let crf = if intermediate { "18" } else { "19" };
+        let (crf, max, buf) = if intermediate {
+            ("18", "16M", "32M")
+        } else {
+            ("20", "14M", "28M")
+        };
         vec![
             k("-c"), "libx264".into(),
             k("-preset"), "veryfast".into(),
             k("-crf"), crf.into(),
+            k("-profile"), "high".into(),
+            k("-level"), "4.2".into(),
+            k("-maxrate"), max.into(),
+            k("-bufsize"), buf.into(),
+            k("-g"), gop,
+            k("-pix_fmt"), "yuv420p".into(),
         ]
     }
 }
@@ -382,8 +429,7 @@ fn s(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
-/// 快速取段的拼装：画面从关键帧 `v0` 原样拷贝（不重编），音频对齐到 `v0` 后转 AAC。
-/// 片段正文从文件的 `start - v0` 秒处开始，由调用方记成 lead，导出时再精确裁掉。
+/// 快速取段的拼装：画面从关键帧 `v0` 原样拷贝（不重编），音频对齐到 `v0` 后转 AAC，避免负时间戳导致卡顿。
 #[allow(clippy::too_many_arguments)]
 pub async fn mux_copy(
     bin: &Path,
@@ -409,6 +455,7 @@ pub async fn mux_copy(
         "-c:v".into(), "copy".into(),
         "-c:a".into(), "aac".into(),
         "-b:a".into(), "192k".into(),
+        "-avoid_negative_ts".into(), "make_zero".into(),
         "-movflags".into(), "+faststart".into(),
         s(out),
     ]);
@@ -468,6 +515,12 @@ Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'clip.mp4':
         let m = parse_meta(text);
         assert!((m.duration - 83.45).abs() < 1e-6);
         assert_eq!((m.width, m.height, m.has_audio), (1280, 720, true));
+        assert!((m.fps - 30.0).abs() < 1e-6);
+        let tbr = parse_meta("Duration: 00:00:10.00\n  Stream #0:0: Video: h264, 1920x1080, 29.97 tbr");
+        assert!((tbr.fps - 29.97).abs() < 0.01);
+        assert_eq!(target_output_fps(30.0, 1.0), 30);
+        assert_eq!(target_output_fps(30.0, 1.5), 60);
+        assert_eq!(target_output_fps(24.0, 1.0), 24);
         assert!(!parse_meta("Duration: 00:00:02.00\n  Stream #0:0: Video: h264, 640x360").has_audio);
         assert_eq!(progress_secs("out_time_us=4250000"), Some(4.25));
         assert_eq!(progress_secs("out_time_ms=1000000"), Some(1.0));
@@ -479,8 +532,10 @@ Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'clip.mp4':
     fn encoder_args_respect_stream_spec() {
         let hw = h264(true, ":v:0", false);
         assert!(hw.windows(2).any(|w| w[0] == "-c:v:0" && w[1] == "h264_videotoolbox"));
+        assert!(hw.windows(2).any(|w| w[0] == "-profile:v:0" && w[1] == "high"));
         let sw = h264(false, ":v", true);
         assert!(sw.windows(2).any(|w| w[0] == "-c:v" && w[1] == "libx264"));
         assert!(sw.windows(2).any(|w| w[0] == "-crf:v" && w[1] == "18"));
+        assert!(sw.windows(2).any(|w| w[0] == "-level:v" && w[1] == "4.2"));
     }
 }

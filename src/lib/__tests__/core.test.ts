@@ -7,7 +7,10 @@ import { resolveChatModel } from "../modelResolve";
 import { DEFAULTS } from "../settings";
 import { buildCues, renderTranscript } from "../exportTranscript";
 import { shortLines } from "../clipLines";
-import { buildPlatformPost } from "../highlights";
+import { buildPlatformPost, createTimelineClip } from "../highlights";
+import { cleanFillers, batchReplaceLines } from "../clipSubtitleEdit";
+import { montageTransitionDuration } from "../videoClipCanvas";
+import { chapterAt, parseShowNotesChapters } from "../chapters";
 import { resolveLocale, translate } from "../i18n";
 import { createMediaClock } from "../mediaClock";
 import { initialAudioOnly } from "../media";
@@ -15,6 +18,8 @@ import { anchorAt, toContent, toPlay, type TimeMap } from "../timemap";
 import { filterFuzzy, fuzzyScore } from "../fuzzy";
 import { clampLift, clampScale, resolveOrigScale, resolveSubScale } from "../reading";
 import { extractSelectionQuote } from "../quotePoster";
+import { lemmaOf, lookup } from "../dict";
+import { remapPolishedWindow } from "../subtitlePolish";
 
 describe("playback.activeIndex", () => {
   it("finds active segment via binary search with read-ahead lead", () => {
@@ -150,8 +155,8 @@ describe("safeUrl.isSafeHttpUrl", () => {
 });
 
 describe("shortcuts registry", () => {
-  it("exposes all 21 actions and detects conflicts and reserved combos", () => {
-    expect(ACTIONS.length).toBe(21);
+  it("exposes all 24 actions and detects conflicts and reserved combos", () => {
+    expect(ACTIONS.length).toBe(24);
     const m = keymap({ playPause: ["P"] });
     expect(m.playPause).toEqual(["P"]);
     expect(checkCombo("Mod+Q", "playPause").reserved).toBe(true);
@@ -367,5 +372,117 @@ describe("quotePoster.extractSelectionQuote", () => {
     expect(res.primary).toBe("长期主义不是口号，而是每天的选择。");
     expect(res.original).toBe("");
     expect(res.needsTranslation).toBe(false);
+  });
+});
+
+describe("dict Object.prototype safety", () => {
+  it("does not collide with prototype keys like constructor or toString", () => {
+    const mockData = {
+      v: 1,
+      tags: [],
+      words: { apple: ["ˈæpl", "n. 苹果", 1, 500] as [string, string, number, number] },
+      forms: { apples: "apple" },
+    };
+    expect(lemmaOf(mockData, "constructor")).toBeNull();
+    expect(lookup(mockData, "toString")).toBeNull();
+    expect(lookup(mockData, "__proto__")).toBeNull();
+    expect(lookup(mockData, "valueOf")).toBeNull();
+    expect(lookup(mockData, "apples")?.lemma).toBe("apple");
+  });
+});
+
+describe("subtitlePolish.remapPolishedWindow", () => {
+  it("remaps monotonic timestamps and slices word timings when drift is within 0.8-1.2x", () => {
+    const orig = [
+      {
+        start: 0,
+        end: 3,
+        text: "hello world welcome back",
+        words: [
+          { s: 0, e: 0.7, w: "hello" },
+          { s: 0.7, e: 1.5, w: "world" },
+          { s: 1.5, e: 2.2, w: "welcome" },
+          { s: 2.2, e: 3.0, w: "back" },
+        ],
+      },
+      {
+        start: 3,
+        end: 6,
+        text: "today we talk about audio",
+      },
+    ];
+    const polished = "Hello world, welcome back!\nToday we talk about audio.";
+    const out = remapPolishedWindow(orig, polished);
+    expect(out).not.toBeNull();
+    expect(out!.length).toBe(2);
+    expect(out![0]!.text).toBe("Hello world, welcome back!");
+    expect(out![0]!.start).toBeCloseTo(0, 2);
+    expect(out![0]!.end).toBeLessThanOrEqual(out![1]!.start + 0.01);
+    expect(out![0]!.words?.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("rejects heavily altered or truncated LLM output", () => {
+    const orig = [{ start: 0, end: 5, text: "this is a full spoken sentence with many words" }];
+    expect(remapPolishedWindow(orig, "Too short.")).toBeNull();
+  });
+});
+
+describe("clipSubtitleEdit & timeline clip helpers", () => {
+  it("strips English and Chinese filler words cleanly while preserving casing", () => {
+    expect(cleanFillers("Um, you know, we built a fast engine.")).toBe("We built a fast engine.");
+    expect(cleanFillers("嗯，就是说，今天我们来聊播客切片。")).toBe("今天我们来聊播客切片。");
+    expect(cleanFillers("Keep real words like aluminum.")).toBe("Keep real words like aluminum.");
+  });
+
+  it("batch replaces across original and translation lines", () => {
+    const res = batchReplaceLines({
+      indices: [0, 1],
+      origAt: (i) => ["OpenAI builds models", "openai ships fast"][i] ?? "",
+      zhAt: (i) => ["OpenAI 做模型", "产品很快"][i] ?? "",
+      find: "openai",
+      replace: "Subpodcast",
+    });
+    expect(res.count).toBe(3);
+    expect(res.origPatch[0]).toBe("Subpodcast builds models");
+    expect(res.origPatch[1]).toBe("Subpodcast ships fast");
+    expect(res.zhPatch[0]).toBe("Subpodcast 做模型");
+  });
+
+  it("computes montage transition duration and builds exact timeline clips", () => {
+    expect(montageTransitionDuration("none", [5, 5])).toBe(0);
+    expect(montageTransitionDuration("fade", [10, 8])).toBe(0.5);
+    expect(montageTransitionDuration("fade", [1, 10])).toBeCloseTo(0.3, 5);
+    expect(montageTransitionDuration("fade", [0.2, 10])).toBe(0);
+
+    const segs = [
+      { start: 0, end: 5, text: "First part" },
+      { start: 5, end: 12, text: "Second part" },
+      { start: 20, end: 28, text: "Third part" },
+    ];
+    const clip = createTimelineClip(
+      segs,
+      ["第一段", "第二段", "第三段"],
+      [
+        { start: 1.2, end: 4.8 },
+        { start: 21.0, end: 26.5 },
+      ],
+      { title: "Demo", showTitle: "Show", videoId: "vid1" },
+    );
+    expect(clip.exact).toBe(true);
+    expect(clip.parts?.length).toBe(2);
+    expect(clip.parts?.[0]?.start).toBe(1.2);
+    expect(clip.parts?.[1]?.end).toBe(26.5);
+  });
+
+  it("parses shownotes chapters and resolves active chapter", () => {
+    const notes = "00:00 Intro & Setup\n05:30 - Architecture Deep Dive\n1:02:15 Q&A Wrap-up";
+    const chs = parseShowNotesChapters(notes, 4500);
+    expect(chs).toEqual([
+      { time: 0, title: "Intro & Setup" },
+      { time: 330, title: "Architecture Deep Dive" },
+      { time: 3735, title: "Q&A Wrap-up" },
+    ]);
+    expect(chapterAt(chs, 400)?.title).toBe("Architecture Deep Dive");
+    expect(chapterAt(chs, 3800)?.title).toBe("Q&A Wrap-up");
   });
 });

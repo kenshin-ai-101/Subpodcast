@@ -22,6 +22,9 @@ pub struct Show {
     /// 该节目已入库的单集总数（侧栏与详情「全部」同源）。
     #[serde(default)]
     pub episode_count: i64,
+    /// 自上次查看该节目后新发布的未播单集数。
+    #[serde(default)]
+    pub new_count: i64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -51,11 +54,34 @@ pub struct Episode {
     pub show_title: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct WordTiming {
+    pub s: f64,
+    pub e: f64,
+    pub w: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Segment {
     pub start: f64,
     pub end: f64,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<Vec<WordTiming>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
+}
+
+impl Segment {
+    pub fn plain(start: f64, end: f64, text: String) -> Self {
+        Self {
+            start,
+            end,
+            text,
+            words: None,
+            speaker: None,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

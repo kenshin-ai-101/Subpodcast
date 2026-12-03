@@ -18,6 +18,7 @@ import {
   Loader2,
   FolderOpen,
   GraduationCap,
+  Mic,
   SlidersHorizontal,
   Sparkles,
   Terminal,
@@ -51,16 +52,20 @@ import { ModelSettings } from "./ModelSettings";
 import { NetworkCheck } from "./NetworkCheck";
 import { ReadingSettings } from "./ReadingSettings";
 import { ShortcutSettings } from "./ShortcutSettings";
+import { SyncSettings } from "./SyncSettings";
 import { TtsSettings } from "./TtsSettings";
+import { YouTubeAccount } from "./YouTubeAccount";
 
 const NO_AUTO = { autoCapitalize: "off" as const, autoCorrect: "off" as const, spellCheck: false };
 
 const NAV: [SettingsSection, string, LucideIcon][] = [
   ["subtitles", "字幕", Captions],
+  ["asr", "语音识别", Mic],
   ["ai", "AI", Sparkles],
   ["tts", "朗读", Volume2],
-  ["general", "通用", SlidersHorizontal],
   ["learn", "学英语", GraduationCap],
+  ["sync", "同步", Cloud],
+  ["general", "通用", SlidersHorizontal],
 ];
 
 const LANGS: { id: LangSetting; name: string }[] = [
@@ -94,6 +99,10 @@ export function DefaultButton({ id, isDefault }: { id: string; isDefault: boolea
         void saveSettings({
           translateProvider: id,
           chatProvider: id,
+          chatModel: "",
+          guideProvider: "",
+          guideModel: "",
+          translateModel: "",
           ...(mode === "google" ? { translateMode: "auto" as const } : {}),
         })
       }
@@ -483,7 +492,15 @@ function Storage({ info, reload, onAsr, onTts }: {
 }) {
   const t = useT();
   const saved = useOffline((s) => s.saved);
-  const notify = useStore((s) => s.notify);
+  const { notify, saveSettings, autoVideoCache, videoCacheQuality, videoCacheLimitGb } = useStore(
+    useShallow((s) => ({
+      notify: s.notify,
+      saveSettings: s.saveSettings,
+      autoVideoCache: s.settings.autoVideoCache !== false,
+      videoCacheQuality: s.settings.videoCacheQuality ?? 1080,
+      videoCacheLimitGb: s.settings.videoCacheLimitGb ?? 8,
+    })),
+  );
   const n = Object.keys(saved).length;
   const size = (b?: number) => (info ? (b ? bytes(b) : "0 MB") : "…");
   const clearAll = async () => {
@@ -602,6 +619,74 @@ function Storage({ info, reload, onAsr, onTts }: {
           </button>
         </div>
       )}
+      <div className="storage-row">
+        <div className="storage-row-text">
+          <p className="storage-row-name">{t("视频缓存")}</p>
+          <p className="muted small">
+            {t("本地缓存的高清视频与切片素材，与配额联合自动淘汰久不用的文件")}
+          </p>
+          <div className="row-actions tight" style={{ marginTop: 6, flexWrap: "wrap" }}>
+            <label className="small" style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+              <input
+                type="checkbox"
+                checked={autoVideoCache}
+                onChange={(e) => void saveSettings({ autoVideoCache: e.target.checked })}
+              />
+              {t("观看满 10 分钟自动缓存")}
+            </label>
+            <select
+              className="sm"
+              aria-label={t("视频缓存清晰度")}
+              value={videoCacheQuality}
+              onChange={(e) =>
+                void saveSettings({ videoCacheQuality: Number(e.target.value) })
+              }
+            >
+              <option value={720}>720p</option>
+              <option value={1080}>1080p</option>
+            </select>
+            <select
+              className="sm"
+              aria-label={t("视频缓存上限")}
+              value={videoCacheLimitGb}
+              onChange={(e) => {
+                const gb = Number(e.target.value);
+                void saveSettings({ videoCacheLimitGb: gb });
+                void api.trimVideoCache(gb).then(reload).catch(() => {});
+              }}
+            >
+              {[4, 8, 16, 32].map((g) => (
+                <option key={g} value={g}>
+                  {t("上限 {n} GB", { n: g })}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+        <span className="storage-size">
+          {size((info?.videoCache ?? 0) + (info?.clipsCache ?? 0))}
+        </span>
+        <button type="button" className="btn ghost sm" onClick={() => void api.openDataFolder("video-cache")}>
+          <FolderOpen size={13} /> {t("打开文件夹")}
+        </button>
+        <button
+          type="button"
+          className="btn sm"
+          disabled={!((info?.videoCache ?? 0) > 0)}
+          onClick={() =>
+            void api
+              .clearVideoCache()
+              .then(() => {
+                useOffline.setState({ videoCached: {} });
+                reload();
+                notify(t("已清理视频缓存"));
+              })
+              .catch((e) => notify(errText(e)))
+          }
+        >
+          {t("清理")}
+        </button>
+      </div>
       {!!info?.temp && (
         <div className="storage-row">
           <div className="storage-row-text">
@@ -754,78 +839,80 @@ export function SettingsDialog() {
               ))}
             </nav>
             <div className="settings-body">
-              {section === "subtitles" && (
-                <>
-                  <ReadingSettings />
-                  <section className="setup-block">
-                    <p className="setup-title">{t("如果没有字幕时")}</p>
-                    <p className="muted small">{t("先查节目自带的字幕；没有时才听写。")}</p>
-                    <div className="engine-switch">
-                      <button
-                        type="button"
-                        className={`engine ${isLocal ? "on" : ""}`}
-                        onClick={() =>
-                          void saveSettings({
-                            asrEngine: "local",
-                            asrModel: settings.asrModel?.startsWith("gpt") || settings.asrModel?.includes("/") ? "qwen3-asr" : settings.asrModel || "qwen3-asr",
-                          })
-                        }
-                      >
-                        <Cpu size={18} />
-                        <div>
-                          <p>{t("本机模型")}</p>
-                          <p className="muted small">{t("免费，音频不出本机")}</p>
-                        </div>
-                      </button>
-                      <button
-                        type="button"
-                        className={`engine ${!isLocal ? "on" : ""}`}
-                        onClick={() => void saveSettings({ asrEngine: !isLocal ? settings.asrEngine : "openai" })}
-                      >
-                        <Cloud size={18} />
-                        <div>
-                          <p>{t("云端服务")}</p>
-                          <p className="muted small">{t("更快，需要 Key，按量付费")}</p>
-                        </div>
-                      </button>
-                    </div>
-                    {isLocal ? (
-                      <LocalAsrPicker />
-                    ) : (
-                      <>
-                        <div className="provider-tabs">
-                          {ASR_SERVICES.filter((a) => moreCloud || CLOUD_ASR_MAIN.includes(a.id) || settings.asrEngine === a.id).map((a) => (
-                            <button
-                              key={a.id}
-                              type="button"
-                              className={`chip ${settings.asrEngine === a.id ? "on" : ""}`}
-                              onClick={() => void saveSettings({ asrEngine: a.id, asrModel: settings.cloudAsr[a.id]?.model ?? a.model })}
-                            >
-                              {t(a.name)}
-                            </button>
-                          ))}
-                          {!moreCloud && (
-                            <button type="button" className="chip" onClick={() => setMoreCloud(true)}>
-                              {t("更多")}
-                            </button>
-                          )}
-                        </div>
-                        {cloud && (
-                          <CloudAsrEditor
-                            key={cloud.id}
-                            a={cloud}
-                            onChange={(na) =>
-                              void saveSettings({
-                                cloudAsr: { ...settings.cloudAsr, [na.id]: na },
-                                asrModel: na.model,
-                              })
-                            }
-                          />
+              {section === "subtitles" && <ReadingSettings />}
+
+              {section === "asr" && (
+                <section className="setup-block">
+                  <p className="setup-title">{t("如果没有字幕时")}</p>
+                  <p className="muted small">{t("先查节目自带的字幕；没有时才听写。")}</p>
+                  <div className="engine-switch">
+                    <button
+                      type="button"
+                      className={`engine ${isLocal ? "on" : ""}`}
+                      onClick={() =>
+                        void saveSettings({
+                          asrEngine: "local",
+                          asrModel:
+                            settings.asrModel?.startsWith("gpt") || settings.asrModel?.includes("/")
+                              ? "qwen3-asr"
+                              : settings.asrModel || "qwen3-asr",
+                        })
+                      }
+                    >
+                      <Cpu size={18} />
+                      <div>
+                        <p>{t("本机模型")}</p>
+                        <p className="muted small">{t("免费，音频不出本机")}</p>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      className={`engine ${!isLocal ? "on" : ""}`}
+                      onClick={() => void saveSettings({ asrEngine: !isLocal ? settings.asrEngine : "openai" })}
+                    >
+                      <Cloud size={18} />
+                      <div>
+                        <p>{t("云端服务")}</p>
+                        <p className="muted small">{t("更快，需要 Key，按量付费")}</p>
+                      </div>
+                    </button>
+                  </div>
+                  {isLocal ? (
+                    <LocalAsrPicker />
+                  ) : (
+                    <>
+                      <div className="provider-tabs">
+                        {ASR_SERVICES.filter((a) => moreCloud || CLOUD_ASR_MAIN.includes(a.id) || settings.asrEngine === a.id).map((a) => (
+                          <button
+                            key={a.id}
+                            type="button"
+                            className={`chip ${settings.asrEngine === a.id ? "on" : ""}`}
+                            onClick={() => void saveSettings({ asrEngine: a.id, asrModel: settings.cloudAsr[a.id]?.model ?? a.model })}
+                          >
+                            {t(a.name)}
+                          </button>
+                        ))}
+                        {!moreCloud && (
+                          <button type="button" className="chip" onClick={() => setMoreCloud(true)}>
+                            {t("更多")}
+                          </button>
                         )}
-                      </>
-                    )}
-                  </section>
-                </>
+                      </div>
+                      {cloud && (
+                        <CloudAsrEditor
+                          key={cloud.id}
+                          a={cloud}
+                          onChange={(na) =>
+                            void saveSettings({
+                              cloudAsr: { ...settings.cloudAsr, [na.id]: na },
+                              asrModel: na.model,
+                            })
+                          }
+                        />
+                      )}
+                    </>
+                  )}
+                </section>
               )}
 
               {section === "ai" && <ModelSettings ProviderEditor={ProviderEditor} />}
@@ -833,6 +920,8 @@ export function SettingsDialog() {
               {section === "tts" && <TtsSettings />}
 
               {section === "learn" && <LearnSettings />}
+
+              {section === "sync" && <SyncSettings />}
 
               {section === "general" && (
                 <>
@@ -925,6 +1014,7 @@ export function SettingsDialog() {
                       </div>
                     </label>
                     <NetworkCheck />
+                    <YouTubeAccount />
                     <label>
                       <span>{t("YouTube 要求验证时")}</span>
                       <select

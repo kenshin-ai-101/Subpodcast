@@ -2,35 +2,33 @@
 
 Tauri 2 + React/TypeScript + Rust + SQLite
 
-> 让中文用户对照字幕听海外播客与 YouTube，并能和每一集对话。  
+> 让中文用户对照字幕听海外播客与 YouTube，并能和每一集乃至整个资料库对话。  
 > 设计可对照 [`../Subcast`](../Subcast)，**代码全部原创，禁止照抄**。
 
 <directory>
-src/ — WebView 前端（首页/发现/统计/生词本；view⊥current；playSoon 按集起播；MiniPlayer；字幕可放播放器下；精读跟读；ASR/导读/朗读/学英语/高光；网络诊断）
-src-tauri/ — Rust 宿主（订阅、官方字幕、本机 ASR、精选视频配对 curated_video、朗读合成与缓存、收听统计、频道预览、翻译、LLM、SQLite、learn_clip/export_anki、video_clip_*、MCP/CLI、network_check；发行版 localhost UI）
+src/ — WebView 前端（首页/发现/研究工作台/个人笔记/最近与离线/统计/生词本；view⊥current；悬浮 MiniPlayer 球体；CapCut 风格时间线剪辑；精读/AI 长文/官方精校稿；5 Tab 右栏含 AI 金句；语音跟读打分；跨设备同步设置）
+src-tauri/ — Rust 宿主（订阅/内置 YouTube WebView 登录 `ytlogin`/官方字幕/本地 VAD + Qwen3·Whisper 流式 ASR/loopback 媒体代理与 HLS 剥离配音 `media_proxy`/高清视频缓存/原生麦克风跟读录音 `shadow`/跨设备同步 `sync`（iCloud·WebDAV·E2EE 云同步）/跨节目检索 `search_library`/高光切片 `videoclip`/MCP·CLI/网络诊断；发行版 localhost UI）
 docs/ — PRD / 架构 / 发布说明（RELEASING：macOS 签名公证）
 scripts/ — macos-sign-setup / macos-release（Developer ID + notarytool；凭据在 release/）
 </directory>
 
 <config>
-package.json — 前端依赖与脚本（v1.1.0；含 dompurify、@tanstack/react-virtual、vitest、biome、i18n 校验、ts-fsrs、canvas-confetti、plugin-dialog）
-src-tauri/Cargo.toml — Rust 依赖（v1.1.0；tiny_http、symphonia、whisper-rs）
-src-tauri/tauri.conf.json — 应用标识 app.subpodcast.desktop；v1.1.0；显式 CSP 白名单；窗口在 setup 创建（macOS TitleBarStyle::Overlay）；assetProtocol=$DATA/Subpodcast/downloads·clips·work/clips·tts-cache + $APPDATA；macOS 11.0 + hardenedRuntime + Entitlements.plist
+package.json — 前端依赖与脚本（v1.1.0；含 hls.js、qrcode-generator、dompurify、@tanstack/react-virtual、vitest、biome、i18n 校验、ts-fsrs、canvas-confetti、plugin-dialog）
+src-tauri/Cargo.toml — Rust 依赖（v1.1.0；tiny_http、symphonia、whisper-rs、cpal、ring、sha2、flate2、rustls）
+src-tauri/tauri.conf.json — 应用标识 app.subpodcast.desktop；v1.1.0；显式 CSP 白名单；窗口在 setup 创建（macOS TitleBarStyle::Overlay）；assetProtocol=$DATA/Subpodcast/downloads·clips·work/clips·tts-cache·audio-cache·video-cache + $APPDATA；macOS 11.0 + hardenedRuntime + Entitlements.plist
 src-tauri/Entitlements.plist — 公证用 Hardened Runtime（JIT / unsigned-exec-mem / disable-library-validation）
-src-tauri/capabilities/default.json — 命令 ACL（含 video_clip_* / reveal_file / file_exists / clipboard_write / network_check）+ dialog:allow-save|open + remote http://localhost:14427–14446
+src-tauri/capabilities/default.json — 命令 ACL（121 项命令，含 `youtube_sign_*` / `media_proxy` / `video_cache` / `video_clip_analyze` / `retranscribe_clip` / `search_library` / `official_transcript_doc` / `shadow_*` / `sync_*`）+ dialog:allow-save|open + remote http://localhost:14427–14446
 </config>
 
-## MVP 范围
-订阅 → 首页/发现/收听统计 → 播放（视频/仅音频 + 叠字幕；加载可取消/慢加载改听音频）→ 官方字幕 / 本机识别（Qwen3·Whisper）或云端 → 双语翻译 → 右栏字幕（含高光，可改放播放器下）/精读跟读/导读/问答 → 高光剪视频 → 收藏/离线下载/YouTube 外开 → 设置（字幕 / AI / 朗读 / 通用 / 学英语）→ 生词本复习。
+## 核心范围
+订阅（含内置 YouTube WebView 登录与批量失败恢复）→ 首页 / 发现 / 跨节目研究工作台 / 个人笔记（`S` 键闪记）/ 最近与离线 / 统计 / 生词本 → 播放（视频/纯音频 + `hls.js` 剥离 AI 配音 + 1080p 视频缓存 + 人声增强/跳静音 + 章节目录 + 睡眠定时 + 持久待播队列 `Q` + 贴边悬浮球）→ 字幕瀑布（官方/共享/本地 Silero+Qwen3·Whisper 词级时间戳/云端 + AI 补标点 + 三路模型分工 + `thinkingMode`）→ 右栏五 Tab（字幕含高光 / 精读含 AI 长文与官方精校稿 / 导读 / 金句 / 问答）→ 时间线与高光短视频工作室（异步体检/转场/片段重识别/字幕编辑）→ 英语跟读（智能停顿 + 本地麦克风 ASR 逐词打分）→ 跨设备同步（iCloud 含空库保护 / WebDAV / 零注册 E2EE 二维码配对）→ 设置（字幕 / 语音识别 / AI / 朗读 / 学英语 / 同步 / 通用）。
 
 发现页不含「乔木精读」专题（精读入口仍可在节目页与单集右栏出现）。  
-不含：设置「关于」、海报、OTA、Windows CLI 打包。
-
-设置「通用 › 网络」：代理（WebView 启动时套用）+ 网络诊断；「通用 › 存储」：离线下载（打开文件夹 / 全部删除）、高光导出目录、字幕模型、节目库、临时文件、本地语音模型与朗读缓存。
+明确不含：设置「关于」页、OTA 界面热更新、竖向侧条装饰。
 
 ## 法则
-- 网络请求只在 Rust；Key 只存本机（正式签名→钥匙串；开发/ad-hoc→Application Support 文件，不进仓库）
+- 网络请求只在 Rust；密钥/密码/恢复码只存本机 `secrets.rs`（正式签名→钥匙串；开发/ad-hoc→`0o600` 本地文件，永不进仓库/SQLite/日志）
 - 界面文案说结果（「生成字幕」），云端上传须明示
-- 禁止 window.confirm/alert；用 `src/lib/confirm.ts`
+- 禁止 `window.confirm/alert/prompt`；统一用 `src/lib/confirm.ts`（`ask()`）
 - store 用 `useShallow` 切片；不在组件内定义组件
 - [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md

@@ -116,11 +116,33 @@ window.addEventListener("beforeunload", () => {
   void api.setBlob(BLOB[0], BLOB[1], snapshot());
 });
 
+const ownWord = (map: Record<string, Word>, id: string): Word | undefined =>
+  Object.prototype.hasOwnProperty.call(map, id) ? map[id] : undefined;
+
+const validWord = (v: unknown): v is Word =>
+  Boolean(
+    v &&
+      typeof v === "object" &&
+      typeof (v as Word).id === "string" &&
+      typeof (v as Word).word === "string" &&
+      (v as Word).card &&
+      typeof (v as Word).card === "object",
+  );
+
+function sanitizeWords(raw: Record<string, Word> | undefined): Record<string, Word> {
+  const out: Record<string, Word> = {};
+  if (!raw || typeof raw !== "object") return out;
+  for (const [k, v] of Object.entries(raw)) {
+    if (validWord(v)) out[k] = v;
+  }
+  return out;
+}
+
 /** 无 log 的旧本：用各词 last_review 回填日学习记录。 */
 function backfill(words: Record<string, Word>): Record<string, DayLog> {
   const log: Record<string, DayLog> = {};
   for (const w of Object.values(words)) {
-    if (!w.card.last_review) continue;
+    if (!w.card?.last_review) continue;
     const d = (log[dayOf(w.card.last_review)] ??= { r: 0, a: 0, ids: [] });
     d.r++;
     d.ids.push(w.id);
@@ -143,21 +165,21 @@ export const useWords = create<WordsState>((set, get) => ({
       const raw = await api.getBlob(BLOB[0], BLOB[1]);
       if (get() !== before) return;
       const b = raw ? (JSON.parse(raw) as Book) : null;
-      const words = b?.words ?? {};
+      const words = sanitizeWords(b?.words);
       set({
         loaded: true,
         words,
         day: b?.day ?? today(),
         newToday: b?.newToday ?? 0,
         log: b?.log ?? backfill(words),
-        known: b?.known ?? {},
+        known: b?.known && typeof b.known === "object" ? b.known : {},
       });
     } catch {
       set({ loaded: true });
     }
   },
   add(w) {
-    if (get().words[w.id]) return;
+    if (ownWord(get().words, w.id)) return;
     set((s) => ({
       words: {
         ...s.words,
@@ -182,7 +204,7 @@ export const useWords = create<WordsState>((set, get) => ({
     persist();
   },
   update(id, patch) {
-    const w = get().words[id];
+    const w = ownWord(get().words, id);
     if (!w) return;
     set((s) => ({ words: { ...s.words, [id]: { ...w, ...patch } } }));
     persist();
@@ -193,9 +215,9 @@ export const useWords = create<WordsState>((set, get) => ({
     persist();
   },
   rate(id, grade) {
-    const w = get().words[id];
+    const w = ownWord(get().words, id);
     if (!w) return;
-    const wasNew = w.card.state === State.New;
+    const wasNew = (w.card?.state ?? State.New) === State.New;
     let next: Card;
     try {
       next = scheduler.next(toCard(w.card), new Date(), grade).card;
@@ -204,7 +226,7 @@ export const useWords = create<WordsState>((set, get) => ({
     }
     const d = today();
     set((s) => {
-      const was = s.log[d] ?? { r: 0, a: 0, ids: [] };
+      const was = Object.prototype.hasOwnProperty.call(s.log, d) ? s.log[d] : { r: 0, a: 0, ids: [] };
       const entry = {
         r: was.r + 1,
         a: was.a + (grade === Rating.Again ? 1 : 0),
@@ -222,8 +244,9 @@ export const useWords = create<WordsState>((set, get) => ({
 }));
 
 export const isMastered = (w: Word) =>
-  w.card.state === State.Review && w.card.scheduled_days >= MASTERED_DAYS;
-export const isDue = (w: Word, now = Date.now()) => w.card.state !== State.New && w.card.due <= now;
+  w.card?.state === State.Review && w.card.scheduled_days >= MASTERED_DAYS;
+export const isDue = (w: Word, now = Date.now()) =>
+  Boolean(w.card) && w.card.state !== State.New && w.card.due <= now;
 
 /** 今日复习：到期词 + 未达每日上限的新词（先入先学）。 */
 export function reviewQueue(
@@ -231,7 +254,7 @@ export function reviewQueue(
   dailyNew: number,
   now = Date.now(),
 ): Word[] {
-  const all = Object.values(book.words);
+  const all = Object.values(book.words).filter(validWord);
   const due = all.filter((w) => isDue(w, now)).sort((a, b) => a.card.due - b.card.due);
   const left = Math.max(0, dailyNew - (book.day === today() ? book.newToday : 0));
   const fresh = all

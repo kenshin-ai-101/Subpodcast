@@ -20,21 +20,26 @@ mod llm;
 mod local_tts;
 pub mod mcp;
 mod mcp_connect;
+mod media_proxy;
 mod model;
 mod net;
 mod netcheck;
 mod offline;
 mod qiaomu;
 mod secrets;
+mod shadow;
 mod shared;
 mod speech;
+mod sync;
 mod translate;
 mod tts;
 mod ui;
+mod vad;
 mod video_duration;
 mod videoclip;
 mod yt_stream;
 mod ytdlp;
+mod ytlogin;
 
 use model::{now_ms, short_hash, Episode, Show, Transcript};
 use serde::{Deserialize, Serialize};
@@ -319,8 +324,15 @@ fn clear_audio_only_on_startup(conn: &rusqlite::Connection) {
 }
 
 #[tauri::command]
-async fn add_subscription(state: State<'_, AppState>, input: String) -> Res<Show> {
-    let resolved = feeds::resolve(&input).await.map_err(e)?;
+async fn add_subscription(
+    state: State<'_, AppState>,
+    input: String,
+    html_url: Option<String>,
+    title: Option<String>,
+) -> Res<Show> {
+    let resolved = feeds::resolve_with_fallback(&input, html_url.as_deref(), title.as_deref())
+        .await
+        .map_err(e)?;
     let mut conn = state.db.lock().map_err(e)?;
     db::upsert_show(&conn, &resolved.show).map_err(e)?;
     maybe_clear_stale_videos(
@@ -336,6 +348,63 @@ async fn add_subscription(state: State<'_, AppState>, input: String) -> Res<Show
         db::sync_episodes(&mut conn, &resolved.show.id, &resolved.episodes).map_err(e)?;
     }
     Ok(resolved.show)
+}
+
+#[tauri::command(async)]
+fn mark_show_seen(state: State<'_, AppState>, show_id: String) -> Res<()> {
+    let conn = state.db.lock().map_err(e)?;
+    db::mark_show_seen(&conn, &show_id).map_err(e)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LoadMoreResult {
+    added: usize,
+    total: i64,
+    has_more: bool,
+}
+
+#[tauri::command]
+async fn load_more_episodes(
+    state: State<'_, AppState>,
+    show_id: String,
+    count: Option<usize>,
+) -> Res<LoadMoreResult> {
+    let (show, existing_vids) = {
+        let conn = state.db.lock().map_err(e)?;
+        let show = db::get_show(&conn, &show_id)
+            .map_err(e)?
+            .ok_or_else(|| "节目不存在".to_string())?;
+        let eps = db::list_episodes(&conn, Some(&show_id), feeds::LIST_EPISODES_CAP).map_err(e)?;
+        let vids: std::collections::HashSet<String> = eps
+            .into_iter()
+            .filter_map(|ep| ep.video_id)
+            .filter(|v| !v.is_empty())
+            .collect();
+        (show, vids)
+    };
+    let data = state.data.clone();
+    let (new_eps, has_more) = feeds::load_more_youtube_episodes(
+        &data,
+        &show,
+        &existing_vids,
+        count.unwrap_or(30),
+    )
+    .await
+    .map_err(e)?;
+    let added = new_eps.len();
+    let total = {
+        let mut conn = state.db.lock().map_err(e)?;
+        if !new_eps.is_empty() {
+            db::upsert_episodes(&mut conn, &new_eps).map_err(e)?;
+        }
+        db::count_episodes(&conn, &show_id).map_err(e)?
+    };
+    Ok(LoadMoreResult {
+        added,
+        total,
+        has_more,
+    })
 }
 
 #[tauri::command]
@@ -415,19 +484,19 @@ async fn refresh_all(state: State<'_, AppState>) -> Res<u32> {
     Ok(total)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_shows(state: State<'_, AppState>) -> Res<Vec<Show>> {
     let conn = state.db.lock().map_err(e)?;
     db::list_shows(&conn).map_err(e)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_episodes(state: State<'_, AppState>, show_id: Option<String>, limit: Option<i64>) -> Res<Vec<Episode>> {
     let conn = state.db.lock().map_err(e)?;
     db::list_episodes(&conn, show_id.as_deref(), limit.unwrap_or(100)).map_err(e)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn recent_episodes(state: State<'_, AppState>, limit: Option<i64>) -> Res<Vec<Episode>> {
     let conn = state.db.lock().map_err(e)?;
     db::recent_episodes(&conn, limit.unwrap_or(60)).map_err(e)
@@ -522,7 +591,7 @@ async fn preview_show(state: State<'_, AppState>, input: String) -> Res<Preview>
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn log_listen(
     state: State<'_, AppState>,
     episode_id: String,
@@ -534,25 +603,25 @@ fn log_listen(
     db::log_listen(&conn, &episode_id, &show_id, seconds, translated).map_err(e)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn listening_stats(state: State<'_, AppState>, since: String) -> Res<Vec<serde_json::Value>> {
     let conn = state.db.lock().map_err(e)?;
     db::listens_since(&conn, &since).map_err(e)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_episode(state: State<'_, AppState>, episode_id: String) -> Res<Option<Episode>> {
     let conn = state.db.lock().map_err(e)?;
     db::get_episode(&conn, &episode_id).map_err(e)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn remove_show(state: State<'_, AppState>, show_id: String) -> Res<()> {
     let conn = state.db.lock().map_err(e)?;
     db::delete_show(&conn, &show_id).map_err(e)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_progress(state: State<'_, AppState>, episode_id: String, progress: f64) -> Res<()> {
     let conn = state.db.lock().map_err(e)?;
     db::set_progress(&conn, &episode_id, progress).map_err(e)
@@ -565,9 +634,57 @@ async fn search_podcasts(term: String, country: Option<String>) -> Res<Vec<Show>
 }
 
 #[tauri::command]
-async fn youtube_subscriptions(state: State<'_, AppState>, browser: String) -> Res<Vec<import::Channel>> {
+async fn youtube_subscriptions(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    browser: String,
+) -> Res<Vec<import::Channel>> {
+    let b = browser.trim().to_ascii_lowercase();
+    if b == "subpodcast" || b == "builtin" {
+        let work = state.data.join("work");
+        let jar = ytlogin::export_cookie_jar(&app, &work).map_err(e)?;
+        let text = tokio::fs::read_to_string(&jar).await.unwrap_or_default();
+        let _ = tokio::fs::remove_file(&jar).await;
+        return import::youtube_subscriptions_from_cookies(&text)
+            .await
+            .map_err(e);
+    }
     let bin = ytdlp::ensure_ytdlp(&state.data).await.map_err(e)?;
-    import::youtube_subscriptions(&bin, &browser).await.map_err(e)
+    import::youtube_subscriptions(&bin, &b).await.map_err(e)
+}
+
+#[tauri::command]
+async fn youtube_subscriptions_from_cookies(cookies_text: String) -> Res<Vec<import::Channel>> {
+    import::youtube_subscriptions_from_cookies(&cookies_text)
+        .await
+        .map_err(e)
+}
+
+#[tauri::command(async)]
+fn extract_takeout_zip(base64_zip: String) -> Res<String> {
+    import::extract_takeout_zip(&base64_zip).map_err(e)
+}
+
+#[tauri::command]
+async fn youtube_sign_in(app: AppHandle) -> Res<()> {
+    let proxy = webview_proxy();
+    tokio::task::spawn_blocking(move || ytlogin::open_sign_in(&app, proxy))
+        .await
+        .map_err(e)?
+        .map_err(e)
+}
+
+#[tauri::command(async)]
+fn youtube_signed_in(app: AppHandle) -> bool {
+    ytlogin::is_signed_in(&app)
+}
+
+#[tauri::command]
+async fn youtube_sign_out(app: AppHandle) -> Res<()> {
+    tokio::task::spawn_blocking(move || ytlogin::sign_out(&app))
+        .await
+        .map_err(e)?
+        .map_err(e)
 }
 
 #[tauri::command]
@@ -575,10 +692,75 @@ fn open_privacy_settings() -> Res<()> {
     import::open_privacy_settings().map_err(e)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn load_transcript(state: State<'_, AppState>, episode_id: String) -> Res<Option<Transcript>> {
     let conn = state.db.lock().map_err(e)?;
     db::load_transcript(&conn, &episode_id).map_err(e)
+}
+
+/// 持久化前端润色或恢复后的字幕（如 `youtube-auto-polished`），返回入库后的 Transcript。
+#[tauri::command(async)]
+fn save_transcript(
+    state: State<'_, AppState>,
+    episode_id: String,
+    source: String,
+    language: String,
+    segments: Vec<model::Segment>,
+) -> Res<Transcript> {
+    if segments.is_empty() {
+        return Err("字幕内容为空".into());
+    }
+    let t = Transcript {
+        episode_id,
+        source,
+        language,
+        segments,
+    };
+    let conn = state.db.lock().map_err(e)?;
+    db::save_transcript(&conn, &t).map_err(e)?;
+    Ok(t)
+}
+
+/// 匿名上传 AI 补标点与断句后的字幕（`youtube-auto-polished`）。
+#[tauri::command]
+async fn share_polished(
+    state: State<'_, AppState>,
+    episode_id: String,
+    model: String,
+) -> Res<String> {
+    let (ep, t, on, install) = {
+        let conn = state.db.lock().map_err(e)?;
+        let ep = db::get_episode(&conn, &episode_id)
+            .map_err(e)?
+            .ok_or_else(|| "单集不存在".to_string())?;
+        let t = db::load_transcript(&conn, &episode_id)
+            .map_err(e)?
+            .ok_or_else(|| "没有字幕".to_string())?;
+        let on = share_on(&conn) && !is_private_episode(&conn, &ep);
+        (ep, t, on, install_id(&conn))
+    };
+    if !on || t.source != "youtube-auto-polished" || t.segments.is_empty() {
+        return Ok("skipped".into());
+    }
+    let keys = shared::keys(&ep);
+    if keys.is_empty() {
+        return Ok("skipped".into());
+    }
+    let last_end = t.segments.last().map(|s| s.end).unwrap_or(0.0);
+    let meta = shared::UploadMeta {
+        title: ep.title.clone(),
+        show: ep.show_title.clone().unwrap_or_default(),
+        duration: ep.duration.unwrap_or(0.0).max(last_end).max(1.0),
+        source: "youtube-auto-polished".into(),
+        model,
+        language: t.language.clone(),
+        install,
+        translation: None,
+        audio: load_audio_ref(&state, &episode_id),
+    };
+    shared::upload_with(&keys, meta, &t.segments, "google", "")
+        .await
+        .map_err(e)
 }
 
 /// 拉一条 YouTube 轨为 transcript；非中文口语时把节目方中文轨对齐进 blob zh。
@@ -638,7 +820,9 @@ async fn youtube_tracks(state: State<'_, AppState>, episode_id: String) -> Res<V
     let Some(vid) = &ep.video_id else {
         return Ok(vec![]);
     };
-    let info = captions::video_info(vid).await.map_err(e)?;
+    let info = captions::video_info_with_data(vid, Some(&state.data))
+        .await
+        .map_err(e)?;
     let mut out: Vec<TrackChoice> = Vec::new();
     for t in info
         .tracks
@@ -673,7 +857,9 @@ async fn use_youtube_track(
         .video_id
         .clone()
         .ok_or_else(|| "不是视频节目".to_string())?;
-    let info = captions::video_info(&vid).await.map_err(e)?;
+    let info = captions::video_info_with_data(&vid, Some(&state.data))
+        .await
+        .map_err(e)?;
     let track = info
         .tracks
         .iter()
@@ -740,7 +926,9 @@ async fn fetch_official_transcript(
     }
 
     let t = if let Some(vid) = &ep.video_id {
-        let info = captions::video_info(vid).await.map_err(e)?;
+        let info = captions::video_info_with_data(vid, Some(&state.data))
+            .await
+            .map_err(e)?;
         let hint =
             captions::script_hint(&info.title).or_else(|| captions::script_hint(&ep.title));
         match captions::choose(&info.tracks, info.original_language.as_deref(), hint) {
@@ -750,7 +938,12 @@ async fn fetch_official_transcript(
                     .map_err(e)?;
                 return Ok((!t.segments.is_empty()).then_some(t));
             }
-            None => None,
+            None => {
+                if let Some(err) = info.playability_error {
+                    return Err(err);
+                }
+                None
+            }
         }
     } else if let Some(url) = ep
         .transcript_url
@@ -762,7 +955,7 @@ async fn fetch_official_transcript(
         (!segs.is_empty()).then(|| Transcript {
             episode_id: ep.id.clone(),
             source: "rss".into(),
-            language: "auto".into(),
+            language: asr::detect_transcript_language(&segs),
             segments: segs,
         })
     } else {
@@ -784,21 +977,44 @@ async fn fetch_official_transcript(
                 None
             }
         }
-        None if ep.transcript_type.as_deref() == Some("qiaomu") => match &ep.link {
-            Some(link) => {
-                let d = qiaomu::detail(link).await.map_err(e)?;
-                d.transcript.map(|text| Transcript {
+        None if ep.transcript_type.as_deref() == Some("qiaomu")
+            || ep.transcript_type.as_deref() == Some("qiaomu-rss") =>
+        {
+            // 先查带时间轴的精读识别稿（subcast.qiaomu.ai/tools/timed），再退回精读页原文
+            let timed = match ep.audio_url.as_deref() {
+                Some(a) if !a.is_empty() => qiaomu::timed_transcript(a).await,
+                _ => None,
+            };
+            if let Some(segs) = timed {
+                Some(Transcript {
                     episode_id: ep.id.clone(),
                     source: "qiaomu".into(),
-                    language: "auto".into(),
-                    segments: qiaomu::transcript_segments(
-                        &text,
-                        ep.duration.unwrap_or(3600.0),
-                    ),
+                    language: asr::detect_transcript_language(&segs),
+                    segments: captions::resegment(captions::clean(segs)),
                 })
+            } else if ep.transcript_type.as_deref() == Some("qiaomu") {
+                match &ep.link {
+                    Some(link) => {
+                        let d = qiaomu::detail(link).await.map_err(e)?;
+                        d.transcript.map(|text| {
+                            let segs = qiaomu::transcript_segments(
+                                &text,
+                                ep.duration.unwrap_or(3600.0),
+                            );
+                            Transcript {
+                                episode_id: ep.id.clone(),
+                                source: "qiaomu".into(),
+                                language: asr::detect_transcript_language(&segs),
+                                segments: segs,
+                            }
+                        })
+                    }
+                    None => None,
+                }
+            } else {
+                None
             }
-            None => None,
-        },
+        }
         None => None,
     };
 
@@ -1041,13 +1257,13 @@ async fn share_translation(
         .map_err(e)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_blob(state: State<'_, AppState>, episode_id: String, kind: String) -> Res<Option<String>> {
     let conn = state.db.lock().map_err(e)?;
     db::get_blob(&conn, &episode_id, &kind).map_err(e)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_blob(state: State<'_, AppState>, episode_id: String, kind: String, data: String) -> Res<()> {
     let conn = state.db.lock().map_err(e)?;
     db::set_blob(&conn, &episode_id, &kind, &data).map_err(e)
@@ -1092,13 +1308,13 @@ async fn qiaomu_detail(state: State<'_, AppState>, episode_id: String) -> Res<qi
     Ok(d)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_settings(state: State<'_, AppState>) -> Res<Option<String>> {
     let conn = state.db.lock().map_err(e)?;
     db::get_setting(&conn, "app").map_err(e)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_settings(state: State<'_, AppState>, value: String) -> Res<()> {
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&value) {
         let proxy = v.get("proxy").and_then(|x| x.as_str()).map(str::to_string);
@@ -1119,18 +1335,23 @@ fn webview_proxy() -> Option<tauri::Url> {
         .clone()
 }
 
-/// 解析为 WebView 可用的代理 URL；失败原因：none / unsupported-proxy / unsupported-os。
+/// 解析为 WebView 可用的代理 URL；将 socks5h:// 归一为 socks5://；失败原因：none / unsupported-proxy / unsupported-os。
 fn parse_webview_proxy(raw: &str) -> Result<tauri::Url, &'static str> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Err("none");
     }
-    let s = if raw.contains("://") {
+    let normalized = if let Some(rest) = raw
+        .strip_prefix("socks5h://")
+        .or_else(|| raw.strip_prefix("SOCKS5H://"))
+    {
+        format!("socks5://{rest}")
+    } else if raw.contains("://") {
         raw.to_string()
     } else {
         format!("http://{raw}")
     };
-    let url: tauri::Url = s.parse().map_err(|_| "unsupported-proxy")?;
+    let url: tauri::Url = normalized.parse().map_err(|_| "unsupported-proxy")?;
     if !matches!(url.scheme(), "http" | "socks5") || url.host().is_none() || url.port().is_none() {
         return Err("unsupported-proxy");
     }
@@ -1184,14 +1405,15 @@ async fn network_check(state: State<'_, AppState>) -> Res<NetworkReport> {
     })
 }
 
-/// 直连流：macOS 默认 native-hls；其它平台暂无 loopback HLS 代理，默认/proxy-hls 回落 mp4。
+/// 直连流：支持 native-hls（macOS）、proxy-hls（经本地 loopback 剥离 AI 配音 + CORS 旁路，hls.js 跨平台通用）与 mp4。
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct VideoStream {
     url: String,
-    /// hls | mp4
+    /// hls | mp4 | audio
     kind: &'static str,
     duration: Option<f64>,
+    expires_at: Option<u64>,
 }
 
 #[tauri::command]
@@ -1206,16 +1428,12 @@ async fn youtube_stream(
     let default_mode = if cfg!(target_os = "macos") {
         "native-hls"
     } else {
-        "mp4"
+        "proxy-hls"
     };
     let mode = mode.unwrap_or_else(|| default_mode.to_string());
-    // 非 macOS 尚未实现 CORS 旁路的 loopback HLS 代理：proxy-hls → progressive mp4。
-    let mode = if mode == "proxy-hls" && !cfg!(target_os = "macos") {
-        "mp4".to_string()
-    } else {
-        mode
-    };
     let hls = mode != "mp4";
+    let guard = begin_job(&state, &format!("yt-stream:{video_id}"));
+    let cancel = guard.cancel_flag();
     let emit = |stage: &str, progress: f64| {
         let _ = app.emit(
             "yt-stream",
@@ -1227,35 +1445,129 @@ async fn youtube_stream(
         );
     };
     emit("resolve", 0.0);
-    let url = yt_stream::resolve(&state.data, &video_id, hls, fresh)
+    let resolved = yt_stream::resolve_with_cancel(&state.data, &video_id, hls, fresh, cancel)
         .await
         .map_err(e)?;
-    let duration = yt_stream::video_duration(&video_id);
-    if let Some(d) = duration {
+    if let Some(d) = resolved.duration {
         if let Ok(conn) = state.db.lock() {
             let _ = db::fill_video_duration(&conn, &video_id, d);
         }
     }
-    if yt_stream::looks_hls(&url) {
-        // macOS WebKit 可直接播 YouTube HLS；暂不经 master_only 代理改写。
+    let needs_proxy = !net::proxy().is_empty() || mode == "proxy-hls";
+    if yt_stream::looks_hls(&resolved.url) {
+        let out_url = if needs_proxy {
+            media_proxy::hls_url(&resolved.url).map_err(e)?
+        } else {
+            resolved.url
+        };
         emit("resolve", 1.0);
         return Ok(VideoStream {
-            url,
+            url: out_url,
             kind: "hls",
-            duration,
+            duration: resolved.duration,
+            expires_at: resolved.expires_at,
         });
     }
+    let out_url = if needs_proxy && resolved.url.contains("googlevideo.com") {
+        media_proxy::media_url(&resolved.url).map_err(e)?
+    } else {
+        resolved.url
+    };
     emit("resolve", 1.0);
     Ok(VideoStream {
-        url,
+        url: out_url,
         kind: "mp4",
-        duration,
+        duration: resolved.duration,
+        expires_at: resolved.expires_at,
+    })
+}
+
+/// 纯音频模式：为任意 YouTube 视频返回经 loopback 代理的轻量化音轨 URL。
+#[tauri::command]
+async fn youtube_audio_stream(
+    state: State<'_, AppState>,
+    video_id: String,
+    fresh: Option<bool>,
+) -> Res<VideoStream> {
+    let guard = begin_job(&state, &format!("yt-audio:{video_id}"));
+    let cancel = guard.cancel_flag();
+    let resolved =
+        yt_stream::resolve_audio_only(&state.data, &video_id, fresh.unwrap_or(false), cancel)
+            .await
+            .map_err(e)?;
+    if let Some(d) = resolved.duration {
+        if let Ok(conn) = state.db.lock() {
+            let _ = db::fill_video_duration(&conn, &video_id, d);
+        }
+    }
+    let url = media_proxy::media_url(&resolved.url).map_err(e)?;
+    Ok(VideoStream {
+        url,
+        kind: "audio",
+        duration: resolved.duration,
+        expires_at: resolved.expires_at,
     })
 }
 
 #[tauri::command]
 async fn prepare_youtube(state: State<'_, AppState>) -> Res<()> {
     yt_stream::prepare(&state.data).await.map_err(e)
+}
+
+/// 本地媒体文件 → 本机 loopback Range 流 URL（解决 macOS WKWebView `asset://` 视频无声与 CORS DSP）。
+#[tauri::command(async)]
+fn local_media_url(state: State<'_, AppState>, path: String) -> Res<String> {
+    media_proxy::register_local_file(&state.data, std::path::Path::new(&path)).map_err(e)
+}
+
+/// 远程播客音频 URL → 本机 loopback 代理 URL（带路由记忆、重定向钉住与 CORS 头）。
+#[tauri::command(async)]
+fn audio_stream(url: String) -> Res<String> {
+    media_proxy::audio_url(&url).map_err(e)
+}
+
+#[tauri::command(async)]
+fn list_video_cache(state: State<'_, AppState>) -> Vec<offline::VideoCached> {
+    offline::list_video_cache(&state.data)
+}
+
+#[tauri::command]
+async fn cache_video(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    video_id: String,
+    quality: Option<u32>,
+    limit_gb: Option<f64>,
+) -> Res<offline::VideoCached> {
+    let job = format!("vcache:{video_id}");
+    let _guard = begin_job(&state, &job);
+    let cancel = _guard.cancel_flag();
+    let data = state.data.clone();
+    let vid = video_id.clone();
+    let h = quality.unwrap_or(1080);
+    let cap = limit_gb.unwrap_or(8.0);
+    offline::cache_video(&data, &video_id, h, cap, cancel, move |p| {
+        let _ = app.emit(
+            "video-cache",
+            serde_json::json!({ "videoId": vid, "progress": p }),
+        );
+    })
+    .await
+    .map_err(e)
+}
+
+#[tauri::command(async)]
+fn clear_video_cache(state: State<'_, AppState>, video_id: Option<String>) -> Res<()> {
+    if let Some(vid) = video_id.filter(|s| !s.is_empty()) {
+        offline::remove_video_cache(&state.data, &vid).map_err(e)
+    } else {
+        offline::clear_video_cache(&state.data).map_err(e)
+    }
+}
+
+#[tauri::command(async)]
+fn trim_video_cache(state: State<'_, AppState>, limit_gb: f64) -> Res<u64> {
+    offline::trim_video_cache(&state.data, limit_gb, None).map_err(e)
 }
 
 #[tauri::command(async)]
@@ -1280,6 +1592,7 @@ struct ChatReq {
     max_tokens: Option<u32>,
     json_mode: Option<bool>,
     quick: Option<bool>,
+    thinking_mode: Option<String>,
     job_id: Option<String>,
 }
 
@@ -1300,6 +1613,7 @@ async fn llm_chat(app: AppHandle, state: State<'_, AppState>, req: ChatReq) -> R
         max_tokens: req.max_tokens,
         json_mode: req.json_mode.unwrap_or(false),
         quick: req.quick.unwrap_or(false),
+        thinking_mode: req.thinking_mode,
     };
     let guard = req
         .job_id
@@ -1422,6 +1736,8 @@ struct CloudAsrReq {
     base_url: String,
     model: String,
     language: Option<String>,
+    #[serde(default)]
+    skip_shared: bool,
 }
 
 /// 统一 ASR 音频选源（本机与云端共用）：
@@ -1532,7 +1848,7 @@ async fn prepare_asr_audio(
     }
 }
 
-/// 识别单个 16kHz 音频分片（云端 OpenAI 兼容接口）；自动适配 Whisper verbose_json 与纯文本模型。
+/// 识别单个 16kHz 音频分片（云端 OpenAI 兼容接口）；自动请求 word/segment 粒度，400/422 自动回退普通 JSON。
 async fn transcribe_cloud_chunk(
     url: &str,
     key: Option<&str>,
@@ -1544,42 +1860,71 @@ async fn transcribe_cloud_chunk(
     use_verbose_json: bool,
     omit_language: bool,
 ) -> anyhow::Result<(Option<String>, Vec<model::Segment>)> {
-    let part = reqwest::multipart::Part::bytes(wav_bytes)
-        .file_name("chunk.wav")
-        .mime_str("audio/wav")?;
-    let mut form = reqwest::multipart::Form::new()
-        .text("model", model.to_string())
-        .part("file", part);
-    if use_verbose_json {
-        form = form.text("response_format", "verbose_json");
-    }
-    if !omit_language {
-        if let Some(lang) = language.filter(|s| !s.is_empty() && *s != "auto") {
-            form = form.text("language", lang.to_string());
+    let mut try_verbose = use_verbose_json;
+    let resp_val: serde_json::Value = loop {
+        let part = reqwest::multipart::Part::bytes(wav_bytes.clone())
+            .file_name("chunk.wav")
+            .mime_str("audio/wav")?;
+        let mut form = reqwest::multipart::Form::new()
+            .text("model", model.to_string())
+            .part("file", part);
+        if try_verbose {
+            form = form
+                .text("response_format", "verbose_json")
+                .text("timestamp_granularities[]", "word")
+                .text("timestamp_granularities[]", "segment");
         }
-    }
-    let mut rb = net::client()
-        .post(url)
-        .timeout(std::time::Duration::from_secs(120))
-        .multipart(form);
-    if let Some(k) = key.filter(|s| !s.is_empty()) {
-        rb = rb.bearer_auth(k);
-    }
-    let resp = rb.send().await?;
-    if !resp.status().is_success() {
+        if !omit_language {
+            if let Some(lang) = language.filter(|s| !s.is_empty() && *s != "auto") {
+                form = form.text("language", lang.to_string());
+            }
+        }
+        let mut rb = net::client()
+            .post(url)
+            .timeout(std::time::Duration::from_secs(120))
+            .multipart(form);
+        if let Some(k) = key.filter(|s| !s.is_empty()) {
+            rb = rb.bearer_auth(k);
+        }
+        let resp = rb.send().await?;
+        if resp.status().is_success() {
+            break resp.json().await?;
+        }
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
+        if try_verbose && matches!(status.as_u16(), 400 | 422) {
+            try_verbose = false;
+            continue;
+        }
         anyhow::bail!("识别失败 HTTP {status}: {body}");
-    }
-    let v: serde_json::Value = resp.json().await?;
-    let lang_out = v["language"]
+    };
+
+    let lang_out = resp_val["language"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let mut segs = Vec::new();
     let chunk_end = offset_sec + chunk_dur_sec;
-    for s in v["segments"].as_array().into_iter().flatten() {
+
+    // 提取词级时间戳（如 OpenAI/Groq Whisper verbose_json 的顶层 `words` 数组）
+    let all_words: Vec<model::WordTiming> = resp_val["words"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|w| {
+            let text = w["word"].as_str()?.trim().to_string();
+            let s = (offset_sec + w["start"].as_f64()?).max(offset_sec);
+            let e = (offset_sec + w["end"].as_f64()?).max(s).min(chunk_end + 0.5);
+            (!text.is_empty()).then_some(model::WordTiming {
+                s: (s * 1000.0).round() / 1000.0,
+                e: (e * 1000.0).round() / 1000.0,
+                w: text,
+            })
+        })
+        .collect();
+
+    let mut segs = Vec::new();
+    for s in resp_val["segments"].as_array().into_iter().flatten() {
         let text = s["text"].as_str().unwrap_or("").trim().to_string();
         if text.is_empty() {
             continue;
@@ -1588,21 +1933,32 @@ async fn transcribe_cloud_chunk(
         let en = (offset_sec + s["end"].as_f64().unwrap_or(chunk_dur_sec))
             .max(st)
             .min(chunk_end + 0.5);
+        let seg_words: Vec<model::WordTiming> = all_words
+            .iter()
+            .filter(|w| w.s >= st - 0.15 && w.s <= en + 0.15)
+            .cloned()
+            .collect();
         segs.push(model::Segment {
             start: st,
             end: en,
             text,
+            words: (!seg_words.is_empty()).then_some(seg_words),
+            speaker: None,
         });
     }
     if segs.is_empty() {
-        if let Some(text) = v["text"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
+        if let Some(text) = resp_val["text"]
+            .as_str()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
             segs = captions::split_timed(text, offset_sec, chunk_end);
         }
     }
     Ok((lang_out, segs))
 }
 
-/// 云端 Whisper 兼容接口（16kHz 单声道分片并发上传，支持播客与 YouTube、取消、进度、声纹对齐）。
+/// 云端 Whisper 兼容接口（VAD 切块 + 16kHz 并发上传 + 实时逐段发射字幕，支持播客与 YouTube）。
 #[tauri::command]
 async fn cloud_transcribe(
     app: AppHandle,
@@ -1616,16 +1972,18 @@ async fn cloud_transcribe(
             .ok_or_else(|| "单集不存在".to_string())?
     };
     let share_keys = shared::keys(&ep);
-    if let Some(t) = take_shared(&state, &ep).await {
-        let _ = app.emit(
-            "asr",
-            serde_json::json!({
-                "episodeId": req.episode_id,
-                "stage": "done",
-                "progress": 1.0,
-            }),
-        );
-        return Ok(t);
+    if !req.skip_shared {
+        if let Some(t) = take_shared(&state, &ep).await {
+            let _ = app.emit(
+                "asr",
+                serde_json::json!({
+                    "episodeId": req.episode_id,
+                    "stage": "done",
+                    "progress": 1.0,
+                }),
+            );
+            return Ok(t);
+        }
     }
     let base_url = resolve_saved_base_url(&state, "cloudAsr", &req.provider, &req.base_url)?;
     let key = secrets::get_key(&req.provider).map_err(e)?;
@@ -1666,7 +2024,10 @@ async fn cloud_transcribe(
         .await?;
 
         emit_asr("transcribe", 0.02, Some("正在解码音频…"));
-        let (src, cancel_dec) = (audio.clone(), cancel.clone());
+        let decodable = asr::decodable_audio(&state.data, &audio, &work, &cancel)
+            .await
+            .map_err(e)?;
+        let (src, cancel_dec) = (decodable.clone(), cancel.clone());
         let (tx, rx) = std::sync::mpsc::channel::<f64>();
         let decode_job = tokio::task::spawn_blocking(move || {
             asr::decode_16k_mono_progressive(src.as_path(), cancel_dec, Some(tx))
@@ -1697,14 +2058,27 @@ async fn cloud_transcribe(
         let lower_model = req.model.to_lowercase();
         let is_siliconflow = lower_url.contains("siliconflow");
         let is_bigmodel = lower_url.contains("bigmodel.cn");
+        let is_gpt4o = lower_model.contains("gpt-4o");
         let is_local = req.provider.starts_with("asr.local") || req.provider == "local-server";
-        // 仅 Whisper 类模型支持 verbose_json；gpt-4o-transcribe / 硅基流动 / GLM 走默认 JSON + 20s 分片摊分时间
-        let use_verbose_json = !is_siliconflow && !is_bigmodel && lower_model.contains("whisper");
+        // gpt-4o* / 硅基流动 / GLM 不走 verbose_json；其余 Whisper 类模型尝试 verbose_json + word 粒度
+        let use_verbose_json = !is_siliconflow && !is_bigmodel && !is_gpt4o && lower_model.contains("whisper");
         let omit_language = is_siliconflow;
-        // Whisper verbose_json 用 120s 分片兼顾上下文与速度（约 3.8MB WAV）；纯文本接口用 25s 分片保证时间粒度细腻
-        let chunk_secs: usize = if use_verbose_json { 120 } else { 25 };
-        let chunk_samples = chunk_secs * 16_000;
-        let total_chunks = samples.len().div_ceil(chunk_samples);
+        let target_secs = if use_verbose_json { 110.0 } else { 25.0 };
+        let max_secs = if use_verbose_json { 145.0 } else { 35.0 };
+        let chunks = {
+            let c = vad::split_audio_chunks(&samples, 16_000, target_secs, max_secs);
+            if c.is_empty() {
+                vec![vad::AudioChunk {
+                    start_sample: 0,
+                    end_sample: samples.len(),
+                    start_sec: 0.0,
+                    end_sec: samples.len() as f64 / 16_000.0,
+                }]
+            } else {
+                c
+            }
+        };
+        let total_chunks = chunks.len();
         let concurrency = if is_local { 1 } else { 4 };
         let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
         let done_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1712,7 +2086,7 @@ async fn cloud_transcribe(
 
         emit_asr("transcribe", 0.16, Some("上传并识别…"));
         let mut handles = Vec::with_capacity(total_chunks);
-        for idx in 0..total_chunks {
+        for (idx, chunk) in chunks.into_iter().enumerate() {
             let sem = sem.clone();
             let cancel_c = cancel.clone();
             let samples_c = samples.clone();
@@ -1732,12 +2106,9 @@ async fn cloud_transcribe(
                 if cancel_c.load(Ordering::Relaxed) {
                     anyhow::bail!("已取消");
                 }
-                let start_sample = idx * chunk_samples;
-                let end_sample = (start_sample + chunk_samples).min(samples_c.len());
-                let slice = &samples_c[start_sample..end_sample];
-                let offset_sec = start_sample as f64 / 16_000.0;
-                let dur_sec = slice.len() as f64 / 16_000.0;
-                // 纯静音分片直接跳过，省费用也避免 Whisper 静音幻觉
+                let slice = &samples_c[chunk.start_sample..chunk.end_sample];
+                let offset_sec = chunk.start_sec;
+                let dur_sec = (chunk.end_sec - chunk.start_sec).max(0.05);
                 let energy = slice
                     .iter()
                     .step_by(16)
@@ -1762,6 +2133,19 @@ async fn cloud_transcribe(
                 };
                 let finished = done_c.fetch_add(1, Ordering::Relaxed) + 1;
                 let pct = 0.16 + 0.82 * (finished as f64 / total_chunks.max(1) as f64);
+                if let Ok((_, ref segs)) = res {
+                    for s in segs {
+                        let _ = app_c.emit(
+                            "asr",
+                            serde_json::json!({
+                                "episodeId": ep_id_c,
+                                "stage": "segment",
+                                "progress": pct.min(0.98),
+                                "segment": s,
+                            }),
+                        );
+                    }
+                }
                 let _ = app_c.emit(
                     "asr",
                     serde_json::json!({
@@ -1795,19 +2179,9 @@ async fn cloud_transcribe(
         if segments.is_empty() {
             return Err("没有识别出文字（可能是静音或纯音乐）".into());
         }
-        let sample_text: String = segments.iter().take(5).map(|s| s.text.as_str()).collect();
         let language = detected_lang
             .or_else(|| req.language.clone().filter(|s| s != "auto"))
-            .unwrap_or_else(|| {
-                if sample_text
-                    .chars()
-                    .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
-                {
-                    "zh".into()
-                } else {
-                    "auto".into()
-                }
-            });
+            .unwrap_or_else(|| asr::detect_transcript_language(&segments));
         let t = Transcript {
             episode_id: ep.id.clone(),
             source: "cloud".into(),
@@ -2063,6 +2437,57 @@ async fn learn_clip(
     .map_err(e)
 }
 
+/// 英语跟读：探测麦克风与本机 ASR 就绪状态。
+#[tauri::command(async)]
+fn shadow_ready(state: State<'_, AppState>) -> shadow::ShadowReady {
+    shadow::ready(&state.data)
+}
+
+/// 英语跟读：开始麦克风录音并通过 `shadow-level` 实时推送音量电平。
+#[tauri::command(async)]
+fn shadow_start(app: AppHandle) -> Res<()> {
+    let app2 = app.clone();
+    shadow::start_recording(move |level| {
+        let _ = app2.emit("shadow-level", serde_json::json!({ "level": level }));
+    })
+    .map_err(e)
+}
+
+/// 英语跟读：停止录音并用本机 ASR 转写返回用户口语内容。
+#[tauri::command]
+async fn shadow_stop(
+    state: State<'_, AppState>,
+    language: Option<String>,
+) -> Res<shadow::ShadowStopResult> {
+    shadow::stop_and_transcribe(&state.data, language.as_deref())
+        .await
+        .map_err(e)
+}
+
+/// 英语跟读：停止并清理临时录音文件。
+#[tauri::command(async)]
+fn shadow_clear(state: State<'_, AppState>) {
+    shadow::clear_recording(&state.data);
+}
+
+/// 英语跟读：获取最近一次用户跟读录音的 loopback 播放 URL。
+#[tauri::command(async)]
+fn shadow_hear(state: State<'_, AppState>) -> Res<Option<String>> {
+    let p = shadow::last_recording_path(&state.data);
+    if !p.is_file() {
+        return Ok(None);
+    }
+    media_proxy::register_local_file(&state.data, &p)
+        .map(Some)
+        .map_err(e)
+}
+
+/// 打开系统麦克风隐私权限设置页。
+#[tauri::command]
+fn open_mic_settings() -> Res<()> {
+    shadow::open_mic_settings().map_err(e)
+}
+
 /// 英语学习：生词本导出为 Anki .apkg（路径由保存对话框选定）。
 #[tauri::command]
 async fn export_anki(
@@ -2132,7 +2557,7 @@ fn clip_progress(app: &AppHandle, job_id: &str) -> impl FnMut(&str, f64, &str) +
     }
 }
 
-/// 高光切片：取一段（多段 ranges 时拼成蒙太奇），可 cancel_job(jobId)。
+/// 高光切片：取一段（多段 ranges 时拼成蒙太奇，支持 transition 转场），可 cancel_job(jobId)。
 #[tauri::command]
 async fn video_clip_prepare(
     app: AppHandle,
@@ -2142,16 +2567,248 @@ async fn video_clip_prepare(
     start: f64,
     end: f64,
     ranges: Option<Vec<(f64, f64)>>,
+    transition: Option<String>,
 ) -> Res<videoclip::PreparedClip> {
     let guard = begin_job(&state, &job_id);
     let cancel = guard.cancel_flag();
     let data = state.data.clone();
     let report = clip_progress(&app, &job_id);
     let result = match ranges.filter(|r| r.len() > 1) {
-        Some(r) => videoclip::prepare_montage(&data, &video_id, &r, &cancel, report).await,
+        Some(r) => {
+            videoclip::prepare_montage(&data, &video_id, &r, transition.as_deref(), &cancel, report)
+                .await
+        }
         None => videoclip::prepare_segment(&data, &video_id, start, end, &cancel, report).await,
     };
     result.map_err(e)
+}
+
+/// 高光切片：对已准备好的片段执行异步画面/封面/主体/静音体检，写旁路缓存。
+#[tauri::command]
+async fn video_clip_analyze(
+    state: State<'_, AppState>,
+    path: String,
+    lead: f64,
+    duration: f64,
+) -> Res<videoclip::ClipAnalysis> {
+    let data = state.data.clone();
+    videoclip::analyze_prepared(&data, std::path::Path::new(&path), lead, duration)
+        .await
+        .map_err(e)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CloudClipAsr {
+    provider: String,
+    base_url: String,
+    model: String,
+}
+
+/// 高光切片：仅对当前剪辑片段做高精度重识别（自动选本机最佳模型或指定云端 ASR），返回按 `base_time` 偏移后的词级字幕。
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn retranscribe_clip(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    job_id: String,
+    media_path: String,
+    start_offset: f64,
+    duration: f64,
+    base_time: f64,
+    model: String,
+    language: Option<String>,
+    episode_id: Option<String>,
+    cloud: Option<CloudClipAsr>,
+) -> Res<Vec<model::Segment>> {
+    let _ = &episode_id;
+    let canon = std::fs::canonicalize(&media_path).map_err(|_| "片段媒体文件不存在".to_string())?;
+    if !canon.is_file() {
+        return Err("片段媒体文件不存在".into());
+    }
+    let allowed_roots = offline::playable_roots(&state.data);
+    if !allowed_roots.iter().any(|r| {
+        std::fs::canonicalize(r)
+            .map(|cr| canon.starts_with(&cr))
+            .unwrap_or(false)
+    }) {
+        return Err("仅支持重识别应用缓存目录内的媒体片段".into());
+    }
+    if !(0.2..=900.0).contains(&duration) {
+        return Err("片段时长无效".into());
+    }
+
+    let guard = begin_job(&state, &job_id);
+    let cancel = guard.cancel_flag();
+    let mut report = clip_progress(&app, &job_id);
+    report("retranscribe", 0.05, "正在提取片段音轨…");
+
+    let work = state
+        .data
+        .join("work")
+        .join(format!("clip-asr-{}", Uuid::new_v4().simple()));
+    tokio::fs::create_dir_all(&work).await.map_err(e)?;
+    let wav_path = work.join("clip.wav");
+
+    let res: Res<Vec<model::Segment>> = async {
+        let bin = videoclip::ffmpeg::ensure(&state.data, &cancel, |_, _| {})
+            .await
+            .map_err(e)?;
+        let args = vec![
+            "-y".into(),
+            "-ss".into(),
+            format!("{:.3}", start_offset.max(0.0)),
+            "-t".into(),
+            format!("{duration:.3}"),
+            "-i".into(),
+            canon.to_string_lossy().into_owned(),
+            "-vn".into(),
+            "-ac".into(),
+            "1".into(),
+            "-ar".into(),
+            "16000".into(),
+            "-f".into(),
+            "wav".into(),
+            wav_path.to_string_lossy().into_owned(),
+        ];
+        videoclip::ffmpeg::run(&bin, None, &args, duration, &cancel, |_| {})
+            .await
+            .map_err(e)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err("已取消".into());
+        }
+
+        let lang = language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("auto");
+
+        let mut segs = if let Some(c) = cloud {
+            report("retranscribe", 0.25, "正在通过云端语音模型识别…");
+            let base = resolve_saved_base_url(&state, "cloudAsr", &c.provider, &c.base_url)?;
+            let key = secrets::get_key(&format!("asr:{}", c.provider))
+                .map_err(e)?
+                .unwrap_or_default();
+            let url = format!("{}/audio/transcriptions", base.trim_end_matches('/'));
+            let wav_bytes = tokio::fs::read(&wav_path).await.map_err(e)?;
+            let (_, got) = transcribe_cloud_chunk(
+                &url,
+                (!key.is_empty()).then_some(key.as_str()),
+                &c.model,
+                Some(lang),
+                wav_bytes,
+                0.0,
+                duration,
+                true,
+                lang == "auto",
+            )
+            .await
+            .map_err(e)?;
+            got
+        } else {
+            let pick_auto = || -> Option<asr::Resolved> {
+                for id in ["qwen3-asr", "large-v3-turbo", "small", "base"] {
+                    if let Some(r) = asr::resolve(&state.data, id).filter(|r| r.path.is_file()) {
+                        return Some(r);
+                    }
+                }
+                asr::MODELS
+                    .iter()
+                    .find_map(|m| asr::resolve(&state.data, m.id).filter(|r| r.path.is_file()))
+            };
+            let resolved = if model.trim().is_empty() || model == "auto" {
+                pick_auto()
+            } else {
+                asr::resolve(&state.data, &model)
+                    .filter(|r| r.path.is_file())
+                    .or_else(pick_auto)
+            }
+            .ok_or_else(|| "请先在「设置 → 语音识别」下载本机模型或配置云端识别".to_string())?;
+
+            report("retranscribe", 0.18, "正在高精度重识别片段字幕…");
+            if resolved.engine == "qwen3" {
+                let cbin = asr::ensure_crispasr(&state.data, &cancel, |_, _| {})
+                    .await
+                    .map_err(e)?;
+                let silero = asr::ensure_silero(&state.data, &cancel).await;
+                let wp = wav_path.clone();
+                let samples = tokio::task::spawn_blocking(move || asr::read_wav_16k_mono(&wp))
+                    .await
+                    .map_err(e)?
+                    .map_err(e)?;
+                let app_ev = app.clone();
+                let jid = job_id.clone();
+                asr::run_crispasr_stream(
+                    &cbin,
+                    &resolved.path,
+                    &samples,
+                    lang,
+                    &work,
+                    silero.as_deref(),
+                    cancel.clone(),
+                    move |ev| {
+                        if let asr::WorkerEvent::Progress(p) = ev {
+                            let _ = app_ev.emit(
+                                "video-clip-progress",
+                                serde_json::json!({
+                                    "jobId": jid,
+                                    "stage": "retranscribe",
+                                    "progress": 0.18 + p.clamp(0.0, 1.0) * 0.78,
+                                    "message": "正在高精度重识别片段字幕…",
+                                }),
+                            );
+                        }
+                    },
+                )
+                .await
+                .map_err(e)?
+            } else {
+                let app_ev = app.clone();
+                let jid = job_id.clone();
+                let wr = asr::run_whisper_worker(
+                    &wav_path,
+                    &resolved.path,
+                    lang,
+                    cancel.clone(),
+                    move |ev| {
+                        if let asr::WorkerEvent::Progress(p) = ev {
+                            let _ = app_ev.emit(
+                                "video-clip-progress",
+                                serde_json::json!({
+                                    "jobId": jid,
+                                    "stage": "retranscribe",
+                                    "progress": 0.18 + p.clamp(0.0, 1.0) * 0.78,
+                                    "message": "正在高精度重识别片段字幕…",
+                                }),
+                            );
+                        }
+                    },
+                )
+                .await
+                .map_err(e)?;
+                wr.segments
+            }
+        };
+
+        for seg in &mut segs {
+            seg.start = ((seg.start + base_time) * 1000.0).round() / 1000.0;
+            seg.end = ((seg.end + base_time) * 1000.0).round() / 1000.0;
+            if let Some(words) = seg.words.as_mut() {
+                for w in words {
+                    w.s = ((w.s + base_time) * 1000.0).round() / 1000.0;
+                    w.e = ((w.e + base_time) * 1000.0).round() / 1000.0;
+                }
+            }
+        }
+        segs.retain(|s| !s.text.trim().is_empty());
+        report("done", 1.0, "片段重识别完成");
+        Ok(segs)
+    }
+    .await;
+
+    let _ = tokio::fs::remove_dir_all(&work).await;
+    res
 }
 
 /// 高光/选区切片：纯音频播客取段（封面/深色底 + 截取音频 → MP4），可 cancel_job(jobId)。
@@ -2164,6 +2821,7 @@ async fn video_clip_prepare_audio(
     start: f64,
     end: f64,
     ranges: Option<Vec<(f64, f64)>>,
+    transition: Option<String>,
 ) -> Res<videoclip::PreparedClip> {
     let (audio_url, cover_url) = {
         let conn = state.db.lock().map_err(e)?;
@@ -2200,6 +2858,7 @@ async fn video_clip_prepare_audio(
         &audio_url,
         cover_url.as_deref(),
         &list,
+        transition.as_deref(),
         cancel,
         report,
     )
@@ -2213,8 +2872,190 @@ async fn fetch_cover_data_url(url: String) -> Res<Option<String>> {
     Ok(videoclip::fetch_image_data_url(&url).await)
 }
 
-/// SQLite 跨连接写版本号：CLI / MCP 改库后桌面端窗口聚焦时据此自动刷新。
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncConfigPatch {
+    backend: Option<String>,
+    webdav_url: Option<String>,
+    webdav_user: Option<String>,
+    webdav_password: Option<String>,
+    cloud_relay_url: Option<String>,
+}
+
+/// 读取跨设备同步状态（绝不返回密码或恢复码明文）。
+#[tauri::command(async)]
+fn sync_status(state: State<'_, AppState>) -> Res<sync::SyncStatus> {
+    let conn = state.db.lock().map_err(e)?;
+    Ok(sync::status(&conn))
+}
+
+/// 保存同步配置（WebDAV 密码仅存钥匙串）并立即执行一次双向同步；或仅执行当前后端同步。
 #[tauri::command]
+async fn sync_now(
+    state: State<'_, AppState>,
+    patch: Option<SyncConfigPatch>,
+) -> Res<sync::SyncReport> {
+    if let Some(p) = patch {
+        if let Some(pw) = p.webdav_password {
+            secrets::set_key("sync.webdav", &pw).map_err(e)?;
+        }
+        let conn = state.db.lock().map_err(e)?;
+        let mut cfg = sync::load_config(&conn);
+        if let Some(b) = p.backend {
+            cfg.backend = b;
+        }
+        if let Some(u) = p.webdav_url {
+            cfg.webdav_url = u;
+        }
+        if let Some(u) = p.webdav_user {
+            cfg.webdav_user = u;
+        }
+        if let Some(r) = p.cloud_relay_url {
+            cfg.cloud_relay_url = r;
+        }
+        sync::save_config(&conn, &cfg).map_err(e)?;
+        if cfg.backend == "off" {
+            return Ok(sync::SyncReport {
+                backend: "off".into(),
+                pulled_shows: 0,
+                merged_progress: 0,
+                merged_notes: 0,
+                merged_words: 0,
+                uploaded: false,
+                synced_at: 0,
+                note: Some("已关闭自动同步".into()),
+            });
+        }
+    }
+    sync::sync_now(&state.db).await.map_err(e)
+}
+
+/// 检测本机 iCloud 云盘可用性与云端快照/占位符状态。
+#[tauri::command(async)]
+fn sync_icloud_check() -> sync::IcloudCheck {
+    sync::icloud_check()
+}
+
+/// 测试 WebDAV 连通性与目录写权限。
+#[tauri::command]
+async fn sync_webdav_test(
+    url: String,
+    user: String,
+    password: Option<String>,
+) -> Res<String> {
+    sync::webdav_test(&url, &user, password.as_deref())
+        .await
+        .map_err(e)
+}
+
+/// 零注册端到端加密云同步：新建随机 20 字节加密空间，返回恢复码与配对二维码 URI。
+#[tauri::command(async)]
+fn sync_cloud_create(
+    state: State<'_, AppState>,
+    relay_url: Option<String>,
+) -> Res<sync::CloudSyncInfo> {
+    let conn = state.db.lock().map_err(e)?;
+    sync::cloud_create(&conn, relay_url.as_deref()).map_err(e)
+}
+
+/// 零注册端到端加密云同步：通过恢复码或二维码 URI 加入已有加密空间。
+#[tauri::command(async)]
+fn sync_cloud_join(
+    state: State<'_, AppState>,
+    input: String,
+    relay_url: Option<String>,
+) -> Res<sync::CloudSyncInfo> {
+    let conn = state.db.lock().map_err(e)?;
+    sync::cloud_join(&conn, &input, relay_url.as_deref()).map_err(e)
+}
+
+/// 读取当前已配对加密云同步空间的恢复码与二维码 URI（仅限用户主动查看配对码）。
+#[tauri::command(async)]
+fn sync_cloud_info(state: State<'_, AppState>) -> Res<Option<sync::CloudSyncInfo>> {
+    let conn = state.db.lock().map_err(e)?;
+    sync::cloud_info(&conn).map_err(e)
+}
+
+/// 退出当前加密云同步空间并清除钥匙串中的主密钥（保留全部本地数据）。
+#[tauri::command(async)]
+fn sync_cloud_leave(state: State<'_, AppState>) -> Res<()> {
+    let conn = state.db.lock().map_err(e)?;
+    sync::cloud_leave(&conn).map_err(e)
+}
+
+/// SQLite 跨连接写版本号：CLI / MCP 改库后桌面端窗口聚焦时据此自动刷新。
+/// 跨节目资料库检索（笔记 / AI 金句 / 导读 / 精读 / 官方精校稿 / 双语字幕 / 单集）。
+#[tauri::command(async)]
+fn search_library(
+    state: State<'_, AppState>,
+    query: String,
+    limit: Option<usize>,
+    show_ids: Option<Vec<String>>,
+    since_ms: Option<i64>,
+    mode: Option<String>,
+    extra_terms: Option<Vec<String>>,
+) -> Res<Vec<db::LibraryHit>> {
+    let conn = state.db.lock().map_err(e)?;
+    db::search_library(
+        &conn,
+        &query,
+        limit,
+        show_ids.as_deref(),
+        since_ms,
+        mode.as_deref(),
+        extra_terms.as_deref(),
+    )
+    .map_err(e)
+}
+
+/// 资料库聚合计数（节目、单集、转写、笔记、生词、金句、离线下载、累计收听秒数）。
+#[tauri::command(async)]
+fn library_stats(state: State<'_, AppState>) -> Res<db::LibraryStats> {
+    let downloads = offline::list(&state.data).len() as i64;
+    let conn = state.db.lock().map_err(e)?;
+    db::library_stats(&conn, downloads).map_err(e)
+}
+
+/// 拉取并缓存官方精校文稿（如 Next Token 词元之外 Markdown 稿件），落盘 blob `official-doc`。
+#[tauri::command]
+async fn official_transcript_doc(
+    state: State<'_, AppState>,
+    episode_id: String,
+) -> Res<Option<String>> {
+    let (cached, url) = {
+        let conn = state.db.lock().map_err(e)?;
+        if let Some(hit) = db::get_blob(&conn, &episode_id, "official-doc").map_err(e)? {
+            (Some(hit), None)
+        } else {
+            let ep = db::get_episode(&conn, &episode_id).map_err(e)?;
+            let url = ep.and_then(|ep| {
+                let show = db::get_show(&conn, &ep.show_id).ok().flatten();
+                qiaomu::nexttoken_transcript_url(
+                    show.as_ref().map(|s| s.title.as_str()).unwrap_or(""),
+                    show.as_ref().map(|s| s.feed_url.as_str()).unwrap_or(""),
+                    &ep.title,
+                    ep.link.as_deref(),
+                )
+            });
+            (None, url)
+        }
+    };
+    if let Some(doc) = cached {
+        return Ok(Some(doc));
+    }
+    let Some(url) = url else {
+        return Ok(None);
+    };
+    let doc = qiaomu::fetch_nexttoken_markdown(&url).await.map_err(e)?;
+    if let Some(ref md) = doc {
+        if let Ok(conn) = state.db.lock() {
+            let _ = db::set_blob(&conn, &episode_id, "official-doc", md);
+        }
+    }
+    Ok(doc)
+}
+
+#[tauri::command(async)]
 fn db_data_version(state: State<'_, AppState>) -> Res<i64> {
     let conn = state.db.lock().map_err(e)?;
     db::data_version(&conn).map_err(e)
@@ -2403,14 +3244,18 @@ fn storage_info(state: State<'_, AppState>) -> serde_json::Value {
         .iter()
         .map(|f| std::fs::metadata(d.join(f)).map(|m| m.len()).unwrap_or(0))
         .sum();
+    let clips_cache = dir_bytes(&d.join("work").join("clips"));
+    let work_total = dir_bytes(&d.join("work"));
     serde_json::json!({
         "downloads": dir_bytes(&offline::dir(d)),
         "models": dir_bytes(&asr::models_dir(d)),
         "library": library,
-        "temp": dir_bytes(&d.join("work")),
+        "temp": work_total.saturating_sub(clips_cache),
         "ttsCache": dir_bytes(&speech::cache_dir(d)),
         "ttsModels": dir_bytes(&local_tts::models_dir(d)),
         "audioCache": dir_bytes(&offline::cache_dir(d)),
+        "videoCache": dir_bytes(&offline::video_cache_dir(d)),
+        "clipsCache": clips_cache,
     })
 }
 
@@ -2444,17 +3289,17 @@ async fn download_episode(
     result.map_err(e)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_downloads(state: State<'_, AppState>) -> Vec<offline::Saved> {
     offline::list(&state.data)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn delete_download(state: State<'_, AppState>, episode_id: String) -> Res<()> {
     offline::remove(&state.data, &episode_id).map_err(e)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn clear_downloads(state: State<'_, AppState>) -> Res<()> {
     offline::clear(&state.data).map_err(e)
 }
@@ -2469,256 +3314,79 @@ struct AlignedResp {
     local_bytes: u64,
 }
 
-/// 将单集字幕与当前播放音频对齐：
-/// 1) 字节数一致直接返回 same；
-/// 2) 有参考声纹（本机或共享库）则自动下载到 audio-cache 并做声纹分段对齐；
-/// 3) 无参考声纹（YouTube 字幕播 RSS 音频 / 旧共享字幕 / Podscribe）且 `force=true` 时，用本机 ASR 做语音探针对齐。
-#[tauri::command]
-async fn align_audio(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    episode_id: String,
-    force: bool,
-    model: Option<String>,
-) -> Res<AlignedResp> {
-    let (ep, aref, saved_map) = {
-        let conn = state.db.lock().map_err(e)?;
-        let ep = db::get_episode(&conn, &episode_id)
-            .map_err(e)?
-            .ok_or_else(|| "单集不存在".to_string())?;
-        let aref = db::get_blob(&conn, &episode_id, "audio-ref")
-            .ok()
-            .flatten()
-            .and_then(|s| serde_json::from_str::<align::AudioRef>(&s).ok());
-        let saved = db::get_blob(&conn, &episode_id, "tmap")
-            .ok()
-            .flatten()
-            .and_then(|s| serde_json::from_str::<align::TimeMap>(&s).ok());
-        (ep, aref, saved)
-    };
-    let local = offline::find(&state.data, &episode_id)
-        .or_else(|| offline::find_cached(&state.data, &episode_id));
-    let local_bytes = local.as_ref().map(|l| l.bytes).unwrap_or(0);
-    let reply_none = |status: &'static str| {
-        Ok(AlignedResp {
-            status,
-            map: None,
-            path: None,
-            local_bytes,
+fn resolve_probe_model(data: &std::path::Path, preferred: Option<&str>) -> Option<asr::Resolved> {
+    preferred
+        .filter(|m| !m.is_empty())
+        .and_then(|m| asr::resolve(data, m).filter(|r| r.path.is_file()))
+        .or_else(|| {
+            asr::MODELS
+                .iter()
+                .find_map(|m| asr::resolve(data, m.id).filter(|r| r.path.is_file()))
         })
-    };
-
-    let Some(audio_url) = ep.audio_url.clone().filter(|u| !u.is_empty()) else {
-        return reply_none("same");
-    };
-
-    if !force {
-        if let Some(m) = saved_map {
-            let fits = m.play_bytes == local_bytes || (m.method == "same" && local.is_none());
-            if fits && m.method == "same" {
-                return reply_none("same");
-            }
-            if fits && m.method == "manual" && m.pieces.is_empty() {
-                return reply_none("unknown");
-            }
-            if fits && m.method != "same" {
-                return Ok(AlignedResp {
-                    status: "aligned",
-                    map: Some(m),
-                    path: local.map(|l| l.path),
-                    local_bytes,
-                });
-            }
-        }
-    }
-
-    let has_fp = aref.as_ref().is_some_and(|a| a.fp.is_some() || a.has_fp);
-    if !has_fp && !force {
-        return reply_none("unknown");
-    }
-
-    let job_key = format!("al:{episode_id}");
-    {
-        let jobs = state.jobs.lock().map_err(e)?;
-        if jobs.contains_key(&job_key) {
-            return reply_none("unknown");
-        }
-    }
-    let _guard = begin_job(&state, &job_key);
-    let cancel = _guard.cancel_flag();
-
-    let save_map = |m: &align::TimeMap| {
-        if let Ok(conn) = state.db.lock() {
-            let _ = db::set_blob(
-                &conn,
-                &episode_id,
-                "tmap",
-                &serde_json::to_string(m).unwrap_or_default(),
-            );
-        }
-    };
-
-    if let Some(ref a) = aref {
-        let current_bytes = match &local {
-            Some(l) => Some(l.bytes),
-            None => align::fetch_remote_meta(&audio_url).await.map(|x| x.0),
-        };
-        if current_bytes == Some(a.bytes) && !force {
-            save_map(&align::TimeMap::same(a.bytes));
-            return reply_none("same");
-        }
-    }
-
-    let path = match &local {
-        Some(l) => PathBuf::from(&l.path),
-        None => {
-            let dest = offline::cache_path(&state.data, &episode_id, &audio_url);
-            let ext = dest
-                .extension()
-                .and_then(|x| x.to_str())
-                .unwrap_or("mp3")
-                .to_string();
-            let part = dest.with_extension("part");
-            let _ = tokio::fs::create_dir_all(offline::cache_dir(&state.data)).await;
-            let (app_dl, id_dl) = (app.clone(), episode_id.clone());
-            asr::download_audio_url(&audio_url, &part, &cancel, move |pct| {
-                let _ = app_dl.emit(
-                    "align",
-                    serde_json::json!({ "episodeId": id_dl, "progress": pct }),
-                );
-            })
-            .await
-            .map_err(e)?;
-            let kept = offline::commit_cached(&state.data, &episode_id, &part, &ext).map_err(e)?;
-            PathBuf::from(kept.path)
-        }
-    };
-    let _ = app.emit(
-        "align",
-        serde_json::json!({ "episodeId": episode_id, "progress": null }),
-    );
-    let file_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    let path_for_fp = path.clone();
-    let (secs, play_fp) = tokio::task::spawn_blocking(move || align::fingerprint_audio(&path_for_fp))
-        .await
-        .map_err(e)?
-        .map_err(e)?;
-
-    let (pieces, method) = if let Some(mut a) = aref.clone().filter(|_| has_fp) {
-        let ref_fp = match a.fp.as_deref().and_then(align::decode_fp) {
-            Some(fp) => fp,
-            None => {
-                let sid = a.shared_id.as_deref().unwrap_or("");
-                let fp = shared::fetch_fingerprint(sid)
-                    .await
-                    .ok_or_else(|| "没有拿到字幕对应音频的声纹".to_string())?;
-                a.fp = Some(align::encode_fp(&fp));
-                if let Ok(conn) = state.db.lock() {
-                    let _ = db::set_blob(
-                        &conn,
-                        &episode_id,
-                        "audio-ref",
-                        &serde_json::to_string(&a).unwrap_or_default(),
-                    );
-                }
-                fp
-            }
-        };
-        (align::match_fingerprints(&ref_fp, &play_fp), "fingerprint")
-    } else {
-        let transcript = {
-            let conn = state.db.lock().map_err(e)?;
-            db::load_transcript(&conn, &episode_id)
-                .map_err(e)?
-                .ok_or_else(|| "这集还没有字幕".to_string())?
-        };
-        let picked_model = model
-            .as_deref()
-            .filter(|m| !m.is_empty())
-            .and_then(|m| asr::resolve(&state.data, m).filter(|r| r.path.is_file()))
-            .or_else(|| {
-                asr::MODELS
-                    .iter()
-                    .find_map(|m| asr::resolve(&state.data, m.id).filter(|r| r.path.is_file()))
-            })
-            .ok_or_else(|| "请先在「设置 › 字幕」里下载任意一个本机识别模型，才能自动比对对齐".to_string())?;
-
-        let mut anchors: Vec<(f64, f64)> = Vec::new();
-        let stride = if secs > 3600.0 { 180.0 } else { 120.0 };
-        let mut starts = align::initial_probe_points(secs, stride);
-        for _round in 0..2 {
-            if starts.is_empty() {
-                break;
-            }
-            let heard = transcribe_probe_slices(
-                &state,
-                &path,
-                &starts,
-                &picked_model,
-                &transcript.language,
-                cancel.clone(),
-            )
-            .await?;
-            anchors.extend(align::locate_probes(&transcript.segments, &heard, &starts));
-            starts = align::refinement_probe_points(&anchors);
-        }
-        (align::build_pieces_from_anchors(&anchors), "probe")
-    };
-
-    let shared_secs: f64 = pieces.iter().map(|p| p.ref_end - p.ref_start).sum();
-    if pieces.is_empty() || (method == "fingerprint" && shared_secs < secs / 3.0) {
-        return Ok(AlignedResp {
-            status: "failed",
-            map: None,
-            path: Some(path.to_string_lossy().into_owned()),
-            local_bytes: file_bytes,
-        });
-    }
-    let map = align::TimeMap {
-        play_bytes: file_bytes,
-        method: method.into(),
-        pieces,
-    };
-    save_map(&map);
-    Ok(AlignedResp {
-        status: "aligned",
-        map: Some(map),
-        path: Some(path.to_string_lossy().into_owned()),
-        local_bytes: file_bytes,
-    })
 }
 
-async fn transcribe_probe_slices(
+fn single_offset_piece(offset: f64, span_secs: f64) -> align::Piece {
+    let end = span_secs.max(3600.0);
+    if offset >= 0.0 {
+        align::Piece {
+            ref_start: 0.0,
+            ref_end: end,
+            play_start: offset,
+        }
+    } else {
+        align::Piece {
+            ref_start: -offset,
+            ref_end: end,
+            play_start: 0.0,
+        }
+    }
+}
+
+enum ProbeSource<'a> {
+    File(&'a std::path::Path),
+    Url(&'a str),
+}
+
+async fn probe_and_refine(
     state: &AppState,
-    audio_path: &std::path::Path,
+    source: ProbeSource<'_>,
     starts: &[f64],
     model: &asr::Resolved,
     language: &str,
+    subtitles: &[model::Segment],
     cancel: Arc<AtomicBool>,
-) -> Res<Vec<model::Segment>> {
+) -> Res<Vec<(f64, f64)>> {
+    if starts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let windows: Vec<(f64, f64)> = starts
+        .iter()
+        .map(|&s| (s, s + align::PROBE_LEN_SECS))
+        .collect();
+    let pcm_windows = match source {
+        ProbeSource::File(path) => {
+            let p = path.to_path_buf();
+            let w = windows.clone();
+            tokio::task::spawn_blocking(move || clip::cut_file_windows(&p, &w))
+                .await
+                .map_err(e)?
+                .map_err(e)?
+        }
+        ProbeSource::Url(url) => clip::cut_url_windows(url, &windows).await.map_err(e)?,
+    };
+
     let work = state
         .data
         .join("work")
         .join(format!("align-{}", Uuid::new_v4().simple()));
     tokio::fs::create_dir_all(&work).await.map_err(e)?;
     let wav = work.join("probes.wav");
-    let (src_path, starts_vec, wav_out) = (audio_path.to_path_buf(), starts.to_vec(), wav.clone());
+    let wav_out = wav.clone();
+    let slot_samples = (align::SLOT_LEN_SECS * 16000.0) as usize;
+    let pcm_for_wav = pcm_windows.clone();
     let build_res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        let ext = src_path
-            .extension()
-            .and_then(|x| x.to_str())
-            .map(str::to_string);
-        let slot_samples = (align::SLOT_LEN_SECS * 16000.0) as usize;
-        let mut combined: Vec<f32> = Vec::with_capacity(slot_samples * starts_vec.len());
-        for s in starts_vec {
-            let file = std::fs::File::open(&src_path)?;
-            let mut slice = clip::extract_raw(
-                Box::new(file),
-                ext.as_deref(),
-                s,
-                s + align::PROBE_LEN_SECS,
-            )
-            .unwrap_or_default();
+        let mut combined: Vec<f32> = Vec::with_capacity(slot_samples * pcm_for_wav.len());
+        for mut slice in pcm_for_wav {
             slice.resize(slot_samples, 0.0);
             combined.extend(slice);
         }
@@ -2755,32 +3423,561 @@ async fn transcribe_probe_slices(
             .map_err(e),
     };
     let _ = tokio::fs::remove_dir_all(&work).await;
-    heard
+    let heard = heard?;
+    let rough = align::locate_probes(subtitles, &heard, starts);
+    // P2：用实际音频窗的 20ms log-RMS 包络对每个锚点做 ±2.5s 互相关精修
+    let refined: Vec<(f64, f64)> = rough
+        .into_iter()
+        .map(|(ref_t, play_t)| {
+            let slot_idx = starts
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    ((**a + align::PROBE_LEN_SECS * 0.5) - play_t)
+                        .abs()
+                        .total_cmp(&((**b + align::PROBE_LEN_SECS * 0.5) - play_t).abs())
+                })
+                .map(|(i, _)| i);
+            let p = match slot_idx.and_then(|i| pcm_windows.get(i).map(|pcm| (starts[i], pcm))) {
+                Some((win_start, pcm)) if !pcm.is_empty() => {
+                    align::refine_anchor_vad(subtitles, pcm, win_start, ref_t, play_t)
+                }
+                _ => play_t,
+            };
+            (ref_t, p)
+        })
+        .collect();
+    Ok(refined)
 }
 
+/// 将单集字幕与当前播放音频对齐（P0–P2：支持 2s Range 窗瞬时预对齐、播放头优先探针、VAD 包络精修与增量事件）。
 #[tauri::command]
+async fn align_audio(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    episode_id: String,
+    force: bool,
+    model: Option<String>,
+    playhead: Option<f64>,
+) -> Res<AlignedResp> {
+    let (ep, aref, saved_map, transcript_opt) = {
+        let conn = state.db.lock().map_err(e)?;
+        let ep = db::get_episode(&conn, &episode_id)
+            .map_err(e)?
+            .ok_or_else(|| "单集不存在".to_string())?;
+        let aref = db::get_blob(&conn, &episode_id, "audio-ref")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<align::AudioRef>(&s).ok());
+        let saved = db::get_blob(&conn, &episode_id, "tmap")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<align::TimeMap>(&s).ok());
+        let tr = db::load_transcript(&conn, &episode_id).ok().flatten();
+        (ep, aref, saved, tr)
+    };
+    let local = offline::find(&state.data, &episode_id)
+        .or_else(|| offline::find_cached(&state.data, &episode_id));
+    let local_bytes = local.as_ref().map(|l| l.bytes).unwrap_or(0);
+    let reply_none = |status: &'static str| {
+        Ok(AlignedResp {
+            status,
+            map: None,
+            path: None,
+            local_bytes,
+        })
+    };
+
+    let Some(audio_url) = ep.audio_url.clone().filter(|u| !u.is_empty()) else {
+        return reply_none("same");
+    };
+
+    let remote_bytes = if local.is_none() {
+        align::fetch_remote_meta(&audio_url).await.map(|x| x.0)
+    } else {
+        None
+    };
+
+    if !force {
+        if let Some(m) = saved_map {
+            let expected_bytes = if local.is_some() {
+                local_bytes
+            } else {
+                remote_bytes.unwrap_or(m.play_bytes)
+            };
+            let fits = (m.play_bytes == expected_bytes && expected_bytes > 0)
+                || (m.method == "same" && local.is_none() && remote_bytes.is_none())
+                || (m.method == "manual" && m.play_bytes == local_bytes);
+            if fits && m.method == "same" {
+                return reply_none("same");
+            }
+            if fits && m.method == "manual" && m.pieces.is_empty() {
+                return reply_none("unknown");
+            }
+            if fits && m.method != "same" && m.method != "window" {
+                return Ok(AlignedResp {
+                    status: "aligned",
+                    map: Some(m),
+                    path: local.map(|l| l.path),
+                    local_bytes,
+                });
+            }
+        }
+    }
+
+    let has_fp = aref.as_ref().is_some_and(|a| a.fp.is_some() || a.has_fp);
+    let probe_model = resolve_probe_model(&state.data, model.as_deref());
+    // 无声纹时：只要本机已有任一 ASR 模型且存在字幕，自动开启探针对齐（不再强制点手动按钮）
+    let can_auto_probe = !has_fp && probe_model.is_some() && transcript_opt.is_some();
+    if !has_fp && !force && !can_auto_probe {
+        return reply_none("unknown");
+    }
+
+    let job_key = format!("al:{episode_id}");
+    {
+        let jobs = state.jobs.lock().map_err(e)?;
+        if jobs.contains_key(&job_key) {
+            return reply_none("unknown");
+        }
+    }
+    let _guard = begin_job(&state, &job_key);
+    let cancel = _guard.cancel_flag();
+
+    let save_map = |m: &align::TimeMap| {
+        if let Ok(conn) = state.db.lock() {
+            let _ = db::set_blob(
+                &conn,
+                &episode_id,
+                "tmap",
+                &serde_json::to_string(m).unwrap_or_default(),
+            );
+        }
+    };
+
+    if let Some(ref a) = aref {
+        let current_bytes = match &local {
+            Some(l) => Some(l.bytes),
+            None => remote_bytes,
+        };
+        if current_bytes == Some(a.bytes) && !force {
+            save_map(&align::TimeMap::same(a.bytes));
+            return reply_none("same");
+        }
+    }
+
+    let last_seg_end = transcript_opt
+        .as_ref()
+        .and_then(|t| t.segments.last())
+        .map(|s| s.end)
+        .unwrap_or(0.0);
+    let est_secs = ep.duration.unwrap_or(0.0).max(last_seg_end).max(180.0);
+
+    // 路径 A：有参考声纹 → 先用 45s Range 窗瞬时预对齐，再下整集做多段精确声纹对齐；若声纹失败自动回落探针
+    if let Some(mut a) = aref.clone().filter(|_| has_fp) {
+        let ref_fp = match a.fp.as_deref().and_then(align::decode_fp) {
+            Some(fp) => Some(fp),
+            None => {
+                let sid = a.shared_id.as_deref().unwrap_or("");
+                let fetched = shared::fetch_fingerprint(sid).await;
+                if let Some(ref fp) = fetched {
+                    a.fp = Some(align::encode_fp(fp));
+                    if let Ok(conn) = state.db.lock() {
+                        let _ = db::set_blob(
+                            &conn,
+                            &episode_id,
+                            "audio-ref",
+                            &serde_json::to_string(&a).unwrap_or_default(),
+                        );
+                    }
+                }
+                fetched
+            }
+        };
+
+        if let Some(ref_fp) = ref_fp {
+            // 远端尚未缓存时：先抓播放头附近 45s Range 窗，~2s 内给出临时 window TimeMap
+            if local.is_none() {
+                let win_start = playhead
+                    .unwrap_or(60.0)
+                    .clamp(10.0, (est_secs - 55.0).max(10.0));
+                if let Ok(wins) = clip::cut_url_windows(&audio_url, &[(win_start, win_start + 45.0)]).await {
+                    if let Some(pcm) = wins.first().filter(|p| p.len() >= 16_000 * 15) {
+                        if let Ok((_, win_fp)) = align::fingerprint_pcm(pcm, 16_000) {
+                            if let Some(off) = align::locate_window(&ref_fp, &win_fp, win_start) {
+                                let quick_map = align::TimeMap {
+                                    play_bytes: remote_bytes.unwrap_or(0),
+                                    method: "window".into(),
+                                    pieces: vec![single_offset_piece(off, est_secs)],
+                                };
+                                let _ = app.emit(
+                                    "align",
+                                    serde_json::json!({
+                                        "episodeId": episode_id,
+                                        "stage": "quick",
+                                        "map": quick_map,
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            let path = match &local {
+                Some(l) => PathBuf::from(&l.path),
+                None => {
+                    let dest = offline::cache_path(&state.data, &episode_id, &audio_url);
+                    let ext = dest
+                        .extension()
+                        .and_then(|x| x.to_str())
+                        .unwrap_or("mp3")
+                        .to_string();
+                    let part = dest.with_extension("part");
+                    let _ = tokio::fs::create_dir_all(offline::cache_dir(&state.data)).await;
+                    let (app_dl, id_dl) = (app.clone(), episode_id.clone());
+                    asr::download_audio_url(&audio_url, &part, &cancel, move |pct| {
+                        let _ = app_dl.emit(
+                            "align",
+                            serde_json::json!({ "episodeId": id_dl, "progress": pct }),
+                        );
+                    })
+                    .await
+                    .map_err(e)?;
+                    let kept =
+                        offline::commit_cached(&state.data, &episode_id, &part, &ext).map_err(e)?;
+                    PathBuf::from(kept.path)
+                }
+            };
+            let _ = app.emit(
+                "align",
+                serde_json::json!({ "episodeId": episode_id, "progress": null }),
+            );
+            let file_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let path_for_fp = path.clone();
+            let (secs, play_fp) =
+                tokio::task::spawn_blocking(move || align::fingerprint_audio(&path_for_fp))
+                    .await
+                    .map_err(e)?
+                    .map_err(e)?;
+            let pieces = align::match_fingerprints(&ref_fp, &play_fp);
+            let shared_secs: f64 = pieces.iter().map(|p| p.ref_end - p.ref_start).sum();
+            if !pieces.is_empty() && shared_secs >= secs / 3.0 {
+                let map = align::TimeMap {
+                    play_bytes: file_bytes,
+                    method: "fingerprint".into(),
+                    pieces,
+                };
+                save_map(&map);
+                let _ = app.emit(
+                    "align",
+                    serde_json::json!({ "episodeId": episode_id, "stage": "refine", "map": map }),
+                );
+                return Ok(AlignedResp {
+                    status: "aligned",
+                    map: Some(map),
+                    path: Some(path.to_string_lossy().into_owned()),
+                    local_bytes: file_bytes,
+                });
+            }
+            // 声纹覆盖不足且无探针模型 → 直接返回 failed
+            if probe_model.is_none() || transcript_opt.is_none() {
+                return Ok(AlignedResp {
+                    status: "failed",
+                    map: None,
+                    path: Some(path.to_string_lossy().into_owned()),
+                    local_bytes: file_bytes,
+                });
+            }
+        }
+    }
+
+    // 路径 B：语音探针对齐（支持直接 HTTP Range 切片，无需先下整集；播放头优先快速锚定 + 全集精修）
+    let transcript = transcript_opt.ok_or_else(|| "这集还没有字幕".to_string())?;
+    let picked_model = probe_model.ok_or_else(|| {
+        "请先在「设置 › 语音识别」里下载任意一个本机识别模型，才能自动比对对齐".to_string()
+    })?;
+    let local_path = local.as_ref().map(|l| PathBuf::from(&l.path));
+    let eff_bytes = if local_bytes > 0 {
+        local_bytes
+    } else {
+        remote_bytes.unwrap_or(0)
+    };
+    let make_source = || match local_path.as_deref() {
+        Some(p) => ProbeSource::File(p),
+        None => ProbeSource::Url(&audio_url),
+    };
+
+    let mut anchors: Vec<(f64, f64)> = Vec::new();
+    let mut probed: Vec<f64> = Vec::new();
+
+    // Round 0：播放头附近快速探针，尽快校准当前正在听的位置
+    if let Some(ph) = playhead.filter(|&p| p >= 0.0 && est_secs > 40.0) {
+        let p0 = ph.clamp(10.0, (est_secs - align::PROBE_LEN_SECS - 2.0).max(10.0));
+        let quick_starts = vec![p0];
+        if let Ok(got) = probe_and_refine(
+            &state,
+            make_source(),
+            &quick_starts,
+            &picked_model,
+            &transcript.language,
+            &transcript.segments,
+            cancel.clone(),
+        )
+        .await
+        {
+            probed.extend(quick_starts);
+            if let Some(&(r, p)) = got.first() {
+                anchors.extend(got);
+                let quick_map = align::TimeMap {
+                    play_bytes: eff_bytes,
+                    method: "probe".into(),
+                    pieces: vec![single_offset_piece(p - r, est_secs)],
+                };
+                let _ = app.emit(
+                    "align",
+                    serde_json::json!({
+                        "episodeId": episode_id,
+                        "stage": "quick",
+                        "map": quick_map,
+                    }),
+                );
+            }
+        }
+    }
+
+    // Round 1 & 2：全集跨度采样 + 偏移跳变边界加密
+    let stride = if est_secs > 3600.0 { 180.0 } else { 120.0 };
+    let mut starts: Vec<f64> = align::initial_probe_points(est_secs, stride)
+        .into_iter()
+        .filter(|s| probed.iter().all(|p| (*p - *s).abs() >= 35.0))
+        .collect();
+    for _round in 0..2 {
+        if starts.is_empty() || cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let got = probe_and_refine(
+            &state,
+            make_source(),
+            &starts,
+            &picked_model,
+            &transcript.language,
+            &transcript.segments,
+            cancel.clone(),
+        )
+        .await?;
+        probed.extend(&starts);
+        anchors.extend(got);
+        starts = align::refinement_probe_points(&anchors)
+            .into_iter()
+            .filter(|s| probed.iter().all(|p| (*p - *s).abs() >= 18.0))
+            .collect();
+    }
+
+    let pieces = align::build_pieces_from_anchors(&anchors);
+    if pieces.is_empty() {
+        return Ok(AlignedResp {
+            status: "failed",
+            map: None,
+            path: local_path.map(|p| p.to_string_lossy().into_owned()),
+            local_bytes,
+        });
+    }
+    let map = align::TimeMap {
+        play_bytes: eff_bytes,
+        method: "probe".into(),
+        pieces,
+    };
+    save_map(&map);
+    let _ = app.emit(
+        "align",
+        serde_json::json!({ "episodeId": episode_id, "stage": "refine", "map": map }),
+    );
+    Ok(AlignedResp {
+        status: "aligned",
+        map: Some(map),
+        path: local_path.map(|p| p.to_string_lossy().into_owned()),
+        local_bytes,
+    })
+}
+
+/// 双形态单集：把来自 RSS/播客音频/Podscribe 的字幕对齐到 YouTube 视频时钟，落盘 blob `tmap-video`。
+#[tauri::command]
+async fn align_video(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    episode_id: String,
+    force: Option<bool>,
+) -> Res<AlignedResp> {
+    let force = force.unwrap_or(false);
+    let (ep, aref, saved_map, transcript_opt) = {
+        let conn = state.db.lock().map_err(e)?;
+        let ep = db::get_episode(&conn, &episode_id)
+            .map_err(e)?
+            .ok_or_else(|| "单集不存在".to_string())?;
+        let aref = db::get_blob(&conn, &episode_id, "audio-ref")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<align::AudioRef>(&s).ok());
+        let saved = db::get_blob(&conn, &episode_id, "tmap-video")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<align::TimeMap>(&s).ok());
+        let tr = db::load_transcript(&conn, &episode_id).ok().flatten();
+        (ep, aref, saved, tr)
+    };
+    let reply = |status: &'static str, map: Option<align::TimeMap>| {
+        Ok(AlignedResp {
+            status,
+            map,
+            path: None,
+            local_bytes: 0,
+        })
+    };
+    let Some(vid) = ep.video_id.clone().filter(|v| !v.is_empty()) else {
+        return reply("same", None);
+    };
+    let Some(transcript) = transcript_opt else {
+        return reply("unknown", None);
+    };
+    if transcript.source.starts_with("youtube") || transcript.source.starts_with("shared:youtube") {
+        return reply("same", None);
+    }
+    if !force {
+        if let Some(m) = saved_map {
+            if m.method == "same" {
+                return reply("same", None);
+            }
+            if !m.pieces.is_empty() {
+                return reply("aligned", Some(m));
+            }
+        }
+    }
+
+    let job_key = format!("alv:{episode_id}");
+    {
+        let jobs = state.jobs.lock().map_err(e)?;
+        if jobs.contains_key(&job_key) {
+            return reply("unknown", None);
+        }
+    }
+    let _guard = begin_job(&state, &job_key);
+    let cancel = _guard.cancel_flag();
+    let work = state
+        .data
+        .join("work")
+        .join(format!("alignv-{}", Uuid::new_v4().simple()));
+    tokio::fs::create_dir_all(&work).await.map_err(e)?;
+
+    let res: Res<AlignedResp> = async {
+        let yt_audio = asr::youtube_audio(&state.data, &vid, &work, cancel.clone())
+            .await
+            .map_err(e)?;
+        let decodable = asr::decodable_audio(&state.data, &yt_audio, &work, &cancel)
+            .await
+            .map_err(e)?;
+        let dec_clone = decodable.clone();
+        let (secs, yt_fp) = tokio::task::spawn_blocking(move || align::fingerprint_audio(&dec_clone))
+            .await
+            .map_err(e)?
+            .map_err(e)?;
+
+        let mut pieces = Vec::new();
+        let mut method = "fingerprint";
+        if let Some(a) = aref.as_ref().filter(|a| a.fp.is_some() || a.has_fp) {
+            let ref_fp = match a.fp.as_deref().and_then(align::decode_fp) {
+                Some(fp) => Some(fp),
+                None => shared::fetch_fingerprint(a.shared_id.as_deref().unwrap_or("")).await,
+            };
+            if let Some(rfp) = ref_fp {
+                let matched = align::match_fingerprints(&rfp, &yt_fp);
+                let covered: f64 = matched.iter().map(|p| p.ref_end - p.ref_start).sum();
+                if !matched.is_empty() && covered >= secs / 3.0 {
+                    pieces = matched;
+                }
+            }
+        }
+        if pieces.is_empty() {
+            if let Some(picked_model) = resolve_probe_model(&state.data, None) {
+                method = "probe";
+                let stride = if secs > 3600.0 { 180.0 } else { 120.0 };
+                let mut starts = align::initial_probe_points(secs, stride);
+                let mut anchors = Vec::new();
+                for _ in 0..2 {
+                    if starts.is_empty() {
+                        break;
+                    }
+                    let got = probe_and_refine(
+                        &state,
+                        ProbeSource::File(&decodable),
+                        &starts,
+                        &picked_model,
+                        &transcript.language,
+                        &transcript.segments,
+                        cancel.clone(),
+                    )
+                    .await?;
+                    anchors.extend(got);
+                    starts = align::refinement_probe_points(&anchors);
+                }
+                pieces = align::build_pieces_from_anchors(&anchors);
+            }
+        }
+        if pieces.is_empty() {
+            return reply("failed", None);
+        }
+        let map = align::TimeMap {
+            play_bytes: 0,
+            method: method.into(),
+            pieces,
+        };
+        if let Ok(conn) = state.db.lock() {
+            let _ = db::set_blob(
+                &conn,
+                &episode_id,
+                "tmap-video",
+                &serde_json::to_string(&map).unwrap_or_default(),
+            );
+        }
+        let _ = app.emit(
+            "align",
+            serde_json::json!({ "episodeId": episode_id, "stage": "video", "map": map }),
+        );
+        reply("aligned", Some(map))
+    }
+    .await;
+
+    let _ = tokio::fs::remove_dir_all(&work).await;
+    res
+}
+
+#[tauri::command(async)]
 fn save_time_map(state: State<'_, AppState>, episode_id: String, map: align::TimeMap) -> Res<()> {
     let conn = state.db.lock().map_err(e)?;
     let raw = serde_json::to_string(&map).map_err(e)?;
     db::set_blob(&conn, &episode_id, "tmap", &raw).map_err(e)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_audio_cache(state: State<'_, AppState>) -> Vec<offline::Saved> {
     offline::list_cached(&state.data)
 }
 
-#[tauri::command]
-fn clear_audio_cache(state: State<'_, AppState>) -> Res<()> {
-    offline::clear_cached(&state.data).map_err(e)
+#[tauri::command(async)]
+fn clear_audio_cache(state: State<'_, AppState>, episode_id: Option<String>) -> Res<()> {
+    if let Some(ep_id) = episode_id.filter(|s| !s.is_empty()) {
+        offline::remove_cached(&state.data, &ep_id).map_err(e)
+    } else {
+        offline::clear_cached(&state.data).map_err(e)
+    }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn open_data_folder(app: AppHandle, state: State<'_, AppState>, kind: String) -> Res<()> {
     use tauri_plugin_opener::OpenerExt;
     let dir = match kind.as_str() {
         "downloads" => offline::dir(&state.data),
         "audio-cache" => offline::cache_dir(&state.data),
+        "video-cache" => offline::video_cache_dir(&state.data),
         "models" => asr::models_dir(&state.data),
         "tts-cache" => speech::cache_dir(&state.data),
         "tts-models" => local_tts::models_dir(&state.data),
@@ -2800,8 +3997,20 @@ fn clear_temp(state: State<'_, AppState>) -> Res<()> {
         }
     }
     let dir = state.data.join("work");
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).map_err(e)?;
+    if dir.is_dir() {
+        // 保留 work/clips/（与 video-cache 共用视频缓存配额），其余临时目录全部清理
+        for ent in std::fs::read_dir(&dir).map_err(e)?.flatten() {
+            let name = ent.file_name();
+            if name == "clips" {
+                continue;
+            }
+            let p = ent.path();
+            if p.is_dir() {
+                let _ = std::fs::remove_dir_all(&p);
+            } else {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
     }
     Ok(())
 }
@@ -2853,7 +4062,7 @@ async fn download_asr_model(
     result.map_err(e)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn delete_asr_model(state: State<'_, AppState>, id: String) -> Res<()> {
     asr::delete_model(&state.data, &id).map_err(e)
 }
@@ -2874,9 +4083,11 @@ struct LocalAsrReq {
     episode_id: String,
     model: String,
     language: Option<String>,
+    #[serde(default)]
+    skip_shared: bool,
 }
 
-/// 本机识别：拉音频 → 16k → Qwen3/CrispASR 或 Whisper 子进程 → 存库。
+/// 本机识别：拉音频 → 兼容解码 → Qwen3(Silero+流式分块VAD对齐) 或 Whisper(VAD分块+DTW词时间戳) → 存库。
 #[tauri::command]
 async fn local_transcribe(app: AppHandle, state: State<'_, AppState>, req: LocalAsrReq) -> Res<Transcript> {
     let ep = {
@@ -2886,16 +4097,18 @@ async fn local_transcribe(app: AppHandle, state: State<'_, AppState>, req: Local
             .ok_or_else(|| "单集不存在".to_string())?
     };
     let share_keys = shared::keys(&ep);
-    if let Some(t) = take_shared(&state, &ep).await {
-        let _ = app.emit(
-            "asr",
-            serde_json::json!({
-                "episodeId": req.episode_id,
-                "stage": "done",
-                "progress": 1.0,
-            }),
-        );
-        return Ok(t);
+    if !req.skip_shared {
+        if let Some(t) = take_shared(&state, &ep).await {
+            let _ = app.emit(
+                "asr",
+                serde_json::json!({
+                    "episodeId": req.episode_id,
+                    "stage": "done",
+                    "progress": 1.0,
+                }),
+            );
+            return Ok(t);
+        }
     }
     let resolved = asr::resolve(&state.data, &req.model).ok_or_else(|| "未知模型".to_string())?;
     if !resolved.path.is_file() {
@@ -2922,6 +4135,9 @@ async fn local_transcribe(app: AppHandle, state: State<'_, AppState>, req: Local
         let _ = tokio::fs::create_dir_all(&work).await;
         let (audio, is_podcast_audio) =
             prepare_asr_audio(&app, &state, &ep, None, &work, cancel.clone()).await?;
+        let decodable = asr::decodable_audio(&state.data, &audio, &work, &cancel)
+            .await
+            .map_err(e)?;
 
         let (language_out, segments) = if resolved.engine == "qwen3" {
             let bin = match asr::find_crispasr(&state.data) {
@@ -2936,69 +4152,36 @@ async fn local_transcribe(app: AppHandle, state: State<'_, AppState>, req: Local
                     .map_err(e)?
                 }
             };
+            let silero = asr::ensure_silero(&state.data, &cancel).await;
             emit_asr("transcribe", 0.02, Some("正在解码音频…"));
-            let wav = work.join("audio16k.wav");
-            let (src, wav2, cancel_dec) = (audio.clone(), wav.clone(), cancel.clone());
-            let (tx, rx) = std::sync::mpsc::channel::<f64>();
-            let decode_job = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-                let samples =
-                    asr::decode_16k_mono_progressive(src.as_path(), cancel_dec, Some(tx))?;
-                asr::write_wav(&wav2, &samples)
-            });
-            // 阻塞频道用 spawn_blocking 轮询，避免卡住 async runtime
-            let app_prog = app.clone();
-            let ep_prog = ep.id.clone();
-            let pump = tokio::task::spawn_blocking(move || {
-                while let Ok(p) = rx.recv() {
-                    let _ = app_prog.emit(
-                        "asr",
-                        serde_json::json!({
-                            "episodeId": ep_prog,
-                            "stage": "transcribe",
-                            "progress": 0.02 + p * 0.16,
-                            "message": "正在解码音频…",
-                        }),
-                    );
-                }
-            });
-            decode_job.await.map_err(e)?.map_err(e)?;
-            let _ = pump.await;
-            emit_asr("transcribe", 0.18, Some("识别中…"));
-            let segs = asr::run_crispasr(
+            let samples = asr::decode_16k_isolated(&decodable, &work, cancel.clone())
+                .await
+                .map_err(e)?;
+            if samples.is_empty() {
+                return Err("音频解码为空".into());
+            }
+            emit_asr("transcribe", 0.14, Some("识别中…"));
+            let mut last_pct = 0.14f64;
+            let segs = asr::run_crispasr_stream(
                 &bin,
                 &resolved.path,
-                &wav,
+                &samples,
                 &language,
-                cancel.clone(),
-                |p| emit_asr("transcribe", 0.18 + p * 0.82, Some("识别中…")),
-            )
-            .await
-            .map_err(e)?;
-            let sample: String = segs.iter().take(5).map(|s| s.text.as_str()).collect();
-            let lang = if language != "auto" {
-                language.clone()
-            } else if sample.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) {
-                "zh".into()
-            } else {
-                "auto".into()
-            };
-            (lang, segs)
-        } else {
-            emit_asr("transcribe", 0.01, Some("识别中…"));
-            let result = asr::run_whisper_worker(
-                &audio,
-                &resolved.path,
-                &language,
+                &work,
+                silero.as_deref(),
                 cancel.clone(),
                 |ev| match ev {
-                    asr::WorkerEvent::Progress(p) => emit_asr("transcribe", p, Some("识别中…")),
+                    asr::WorkerEvent::Progress(p) => {
+                        last_pct = 0.14 + p * 0.85;
+                        emit_asr("transcribe", last_pct, Some("识别中…"));
+                    }
                     asr::WorkerEvent::Segment(s) => {
                         let _ = app.emit(
                             "asr",
                             serde_json::json!({
                                 "episodeId": ep.id,
                                 "stage": "segment",
-                                "progress": 0.7,
+                                "progress": last_pct,
                                 "segment": s,
                             }),
                         );
@@ -3007,7 +4190,46 @@ async fn local_transcribe(app: AppHandle, state: State<'_, AppState>, req: Local
             )
             .await
             .map_err(e)?;
-            (result.language, result.segments)
+            let lang = if language != "auto" {
+                language.clone()
+            } else {
+                asr::detect_transcript_language(&segs)
+            };
+            (lang, segs)
+        } else {
+            emit_asr("transcribe", 0.01, Some("识别中…"));
+            let mut last_pct = 0.05f64;
+            let result = asr::run_whisper_worker(
+                &decodable,
+                &resolved.path,
+                &language,
+                cancel.clone(),
+                |ev| match ev {
+                    asr::WorkerEvent::Progress(p) => {
+                        last_pct = p;
+                        emit_asr("transcribe", p, Some("识别中…"));
+                    }
+                    asr::WorkerEvent::Segment(s) => {
+                        let _ = app.emit(
+                            "asr",
+                            serde_json::json!({
+                                "episodeId": ep.id,
+                                "stage": "segment",
+                                "progress": last_pct,
+                                "segment": s,
+                            }),
+                        );
+                    }
+                },
+            )
+            .await
+            .map_err(e)?;
+            let lang = if result.language.is_empty() || result.language == "auto" {
+                asr::detect_transcript_language(&result.segments)
+            } else {
+                result.language
+            };
+            (lang, result.segments)
         };
 
         let segments = captions::resegment(captions::clean(segments));
@@ -3148,6 +4370,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             add_subscription,
+            mark_show_seen,
+            load_more_episodes,
             refresh_show,
             refresh_all,
             list_shows,
@@ -3158,8 +4382,14 @@ pub fn run() {
             set_progress,
             search_podcasts,
             youtube_subscriptions,
+            youtube_subscriptions_from_cookies,
+            extract_takeout_zip,
+            youtube_sign_in,
+            youtube_signed_in,
+            youtube_sign_out,
             open_privacy_settings,
             load_transcript,
+            save_transcript,
             fetch_official_transcript,
             youtube_tracks,
             use_youtube_track,
@@ -3168,6 +4398,7 @@ pub fn run() {
             shared_guide,
             share_guide,
             share_translation,
+            share_polished,
             tts_speak,
             tts_synthesize,
             tts_system_voices,
@@ -3183,6 +4414,7 @@ pub fn run() {
             delete_download,
             clear_downloads,
             align_audio,
+            align_video,
             save_time_map,
             list_audio_cache,
             clear_audio_cache,
@@ -3211,14 +4443,25 @@ pub fn run() {
             preview_show,
             cached_show,
             learn_clip,
+            shadow_ready,
+            shadow_start,
+            shadow_stop,
+            shadow_clear,
+            shadow_hear,
+            open_mic_settings,
             export_anki,
             save_text,
             video_clip_env,
             video_clip_warm,
             video_clip_prepare,
             video_clip_prepare_audio,
+            video_clip_analyze,
+            retranscribe_clip,
             video_clip_render,
             fetch_cover_data_url,
+            search_library,
+            library_stats,
+            official_transcript_doc,
             db_data_version,
             cli_status,
             cli_install,
@@ -3231,7 +4474,22 @@ pub fn run() {
             clipboard_write,
             network_check,
             youtube_stream,
+            youtube_audio_stream,
             prepare_youtube,
+            local_media_url,
+            audio_stream,
+            list_video_cache,
+            cache_video,
+            clear_video_cache,
+            trim_video_cache,
+            sync_status,
+            sync_now,
+            sync_icloud_check,
+            sync_webdav_test,
+            sync_cloud_create,
+            sync_cloud_join,
+            sync_cloud_info,
+            sync_cloud_leave,
         ])
         .setup(|app| {
             // 开发：Vite；发行：http://localhost（YouTube 拒绝 tauri://）

@@ -94,19 +94,23 @@ export function loadDict(): Promise<Data | null> {
   return pending;
 }
 
-/** 归一化后的词头：小写、撇号、屈折折叠。 */
+const hasOwn = (obj: object, key: string): boolean => Object.prototype.hasOwnProperty.call(obj, key);
+
+/** 归一化后的词头：小写、撇号、屈折折叠（hasOwn 防止 constructor/toString 等原型链属性碰撞）。 */
 export function lemmaOf(data: Data, token: string): string | null {
   let w = token.toLowerCase().replace(/[’‘]/g, "'").replace(/^'+|'+$/g, "");
   if (w.endsWith("'s")) w = w.slice(0, -2);
-  if (data.words[w]) return w;
-  const f = data.forms[w];
-  if (f && data.words[f]) return f;
+  if (hasOwn(data.words, w)) return w;
+  if (hasOwn(data.forms, w)) {
+    const f = data.forms[w];
+    if (f && hasOwn(data.words, f)) return f;
+  }
   return null;
 }
 
 export function lookup(data: Data, token: string): Entry | null {
   const lemma = lemmaOf(data, token);
-  if (!lemma) return null;
+  if (!lemma || !hasOwn(data.words, lemma)) return null;
   const [ipa, meaning, tags, rank] = data.words[lemma];
   return { lemma, ipa, meaning, tags, rank };
 }

@@ -12,6 +12,7 @@ import { clearQueue, playAll, useQueue } from "../lib/queue";
 import { useLibrary } from "../lib/library";
 import { useStore } from "../store";
 import { EpFeed, EpisodeRow } from "./HomeView";
+import { LibraryShell } from "./LibraryShell";
 
 function EpisodeList({ episodes }: { episodes: Episode[] | null }) {
   const t = useT();
@@ -53,6 +54,7 @@ export function RecentView() {
 
   return (
     <div className="page">
+      <LibraryShell active="recent" />
       <div className="page-head row-actions">
         <h1 className="page-title">{t("接下来听")}</h1>
         <div className="seg-control" role="tablist">

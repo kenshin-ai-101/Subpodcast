@@ -6,12 +6,21 @@
  */
 use anyhow::{anyhow, Context, Result};
 use once_cell::sync::Lazy;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex as AsyncMutex;
+
+/// 解析后的直连流信息（含链接过期时间戳与片长）。
+#[derive(Clone, Debug)]
+pub struct ResolvedStream {
+    pub url: String,
+    pub expires_at: Option<u64>,
+    pub duration: Option<f64>,
+}
 
 /// 进程内记录的片长（秒），供命令层回填 episodes.duration。
 static DURATIONS: Lazy<Mutex<HashMap<String, f64>>> = Lazy::new(Default::default);
@@ -78,6 +87,14 @@ pub mod cache {
         }
         if let (Some(f), Ok(b)) = (FILE.get(), serde_json::to_vec(&*map)) {
             let _ = std::fs::write(f, b);
+        }
+    }
+
+    pub fn clear() {
+        let mut map = MAP.lock().unwrap();
+        map.clear();
+        if let Some(f) = FILE.get() {
+            let _ = std::fs::remove_file(f);
         }
     }
 
@@ -166,74 +183,319 @@ fn pick_url(info: &Value, hls: bool) -> Result<String> {
         .ok_or_else(|| anyhow!("这个视频没有可直接播放的格式"))
 }
 
-async fn stream_once(ytdlp: &Path, video_id: &str, hls: bool, extra: &[String]) -> Result<String> {
+/// 快速 InnerTube iOS 探测（约 0.5s）：直取 `streamingData.hlsManifestUrl` 或纯音轨 m4a，绕开冷启动 yt-dlp。
+async fn innertube_ios_fast(video_id: &str) -> Option<(Option<String>, Option<String>, Option<f64>)> {
+    let body = json!({
+        "context": {
+            "client": {
+                "clientName": "IOS",
+                "clientVersion": "20.10.3",
+                "deviceMake": "Apple",
+                "deviceModel": "iPhone16,2",
+                "hl": "en"
+            }
+        },
+        "videoId": video_id,
+        "contentCheckOk": true,
+        "racyCheckOk": true
+    });
+    let resp = crate::net::client()
+        .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+        .timeout(Duration::from_secs(6))
+        .json(&body)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let v: Value = resp.json().await.ok()?;
+    let status = v["playabilityStatus"]["status"].as_str().unwrap_or("");
+    if status != "OK" {
+        return None;
+    }
+    let dur = v["videoDetails"]["lengthSeconds"]
+        .as_str()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|d| *d > 0.0);
+    if let Some(d) = dur {
+        DURATIONS.lock().unwrap().insert(video_id.to_string(), d);
+    }
+    let hls = v["streamingData"]["hlsManifestUrl"]
+        .as_str()
+        .filter(|u| !u.is_empty())
+        .map(str::to_string);
+    // 原生 m4a 音轨（优先 original，按码率从高到低）
+    let audio = v["streamingData"]["adaptiveFormats"]
+        .as_array()
+        .and_then(|arr| {
+            arr.iter()
+                .filter(|f| {
+                    f["mimeType"]
+                        .as_str()
+                        .is_some_and(|m| m.starts_with("audio/mp4"))
+                        && f["url"].as_str().is_some_and(|u| !u.is_empty())
+                })
+                .max_by_key(|f| {
+                    let dn = f["audioTrack"]["displayName"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let orig_score = if dn.contains("original") {
+                        1000
+                    } else if dn.contains("dubbed") {
+                        -1000
+                    } else {
+                        0
+                    };
+                    (orig_score, f["bitrate"].as_i64().unwrap_or(0))
+                })
+                .and_then(|f| f["url"].as_str().map(str::to_string))
+        });
+    Some((hls, audio, dur))
+}
+
+fn pick_audio_only(info: &Value) -> Result<String> {
+    let formats = info["formats"].as_array().cloned().unwrap_or_default();
+    // 优先 m4a/aac 纯音轨，其次 progressive mp4
+    formats
+        .iter()
+        .filter(|f| {
+            f["vcodec"].as_str() == Some("none")
+                && f["acodec"].as_str().is_some_and(|a| a != "none")
+                && f["protocol"].as_str() == Some("https")
+                && f["url"].as_str().is_some_and(|u| !u.is_empty())
+        })
+        .max_by_key(|f| {
+            (
+                audio_rank(f),
+                f["ext"].as_str() == Some("m4a"),
+                (f["abr"].as_f64().unwrap_or(0.0) * 10.0) as i64,
+            )
+        })
+        .and_then(|f| f["url"].as_str().map(str::to_string))
+        .or_else(|| pick_url(info, false).ok())
+        .ok_or_else(|| anyhow!("这个视频没有可直接播放的音轨"))
+}
+
+async fn stream_once(
+    ytdlp: &Path,
+    video_id: &str,
+    hls: bool,
+    extra: &[String],
+    cancel: &AtomicBool,
+) -> Result<(String, Option<String>, Option<String>)> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(anyhow!("已取消"));
+    }
     crate::ytdlp::warm_ytdlp(ytdlp).await;
     let mut cmd = crate::ytdlp::ytdlp_command(ytdlp);
     cmd.args(["-j", "--no-playlist", "--no-warnings"])
         .args(extra)
-        .arg(format!("https://www.youtube.com/watch?v={video_id}"));
-    let out = tokio::time::timeout(std::time::Duration::from_secs(45), cmd.output())
-        .await
-        .map_err(|_| anyhow!("获取视频地址超时"))?
-        .context("无法启动 yt-dlp")?;
-    let info: Value = serde_json::from_slice(&out.stdout).map_err(|_| {
-        let err = String::from_utf8_lossy(&out.stderr);
-        anyhow!(
-            "无法获取视频地址：{}",
-            err.lines()
-                .last()
-                .unwrap_or("")
-                .chars()
-                .take(200)
-                .collect::<String>()
-        )
+        .arg(format!("https://www.youtube.com/watch?v={video_id}"))
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().context("无法启动 yt-dlp")?;
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let out_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = tokio::io::AsyncReadExt::read_to_end(&mut stdout, &mut buf).await;
+        buf
+    });
+    let err_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = tokio::io::AsyncReadExt::read_to_end(&mut stderr, &mut buf).await;
+        buf
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill().await;
+            return Err(anyhow!("已取消"));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let _ = child.kill().await;
+            return Err(anyhow!("获取视频地址超时"));
+        }
+        if child.try_wait()?.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    let out_bytes = out_task.await.unwrap_or_default();
+    let err_bytes = err_task.await.unwrap_or_default();
+    let info: Value = serde_json::from_slice(&out_bytes).map_err(|_| {
+        let mut picker = crate::ytdlp::StderrPicker::default();
+        for line in err_bytes.split(|&b| b == b'\n') {
+            picker.push_bytes(line);
+        }
+        anyhow!("无法获取视频地址：{}", picker.summary())
     })?;
     if let Some(d) = info["duration"].as_f64().filter(|d| *d > 0.0) {
         DURATIONS.lock().unwrap().insert(video_id.to_string(), d);
     }
-    pick_url(&info, hls)
+    let primary = pick_url(&info, hls)?;
+    let sibling = pick_url(&info, !hls).ok().filter(|u| u != &primary);
+    let audio = pick_audio_only(&info).ok();
+    Ok((primary, sibling, audio))
 }
 
-/// 解析可播地址。`hls=true` 时优先 m3u8 manifest；否则取最高 progressive mp4。
-/// `fresh` 跳过缓存。调用方应已持有 per-video 锁或经 [`resolve`] 包装。
-pub async fn youtube_stream_url(
-    ytdlp: &Path,
+/// 解析可播地址（先 0.5s InnerTube iOS HLS，再回落 yt-dlp），支持取消并同时缓存 HLS/MP4/纯音轨。
+pub async fn resolve_with_cancel(
+    data: &Path,
     video_id: &str,
     hls: bool,
     fresh: bool,
-) -> Result<String> {
+    cancel: Arc<AtomicBool>,
+) -> Result<ResolvedStream> {
+    cache::init(data);
     let key = format!("{video_id}|{hls}");
     if !fresh {
         if let Some(url) = cache::get(&key) {
-            return Ok(url);
+            return Ok(ResolvedStream {
+                expires_at: cache::expiry(&url),
+                url,
+                duration: video_duration(video_id),
+            });
         }
     }
-    let url = crate::ytdlp::with_bot_fallback(|extra| {
-        let ytdlp = ytdlp.to_path_buf();
-        let video_id = video_id.to_string();
-        async move { stream_once(&ytdlp, &video_id, hls, &extra).await }
+    let lock = video_lock(video_id);
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let _one = lock.lock().await;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(anyhow!("已取消"));
+        }
+        if !fresh {
+            if let Some(url) = cache::get(&key) {
+                return Ok(ResolvedStream {
+                    expires_at: cache::expiry(&url),
+                    url,
+                    duration: video_duration(video_id),
+                });
+            }
+        }
+        // HLS 快路：InnerTube iOS 0.5s 拿到 hlsManifestUrl + m4a 音轨
+        if hls && !crate::ytdlp::needs_cookies() {
+            if let Some((Some(hls_url), audio_opt, dur)) = innertube_ios_fast(video_id).await {
+                cache::put(&key, &hls_url);
+                if let Some(a) = audio_opt {
+                    cache::put(&format!("{video_id}|audio"), &a);
+                }
+                return Ok(ResolvedStream {
+                    expires_at: cache::expiry(&hls_url),
+                    url: hls_url,
+                    duration: dur.or_else(|| video_duration(video_id)),
+                });
+            }
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(anyhow!("已取消"));
+        }
+        let bin = crate::ytdlp::ensure_ytdlp(data).await?;
+        let (url, sibling, audio) = crate::ytdlp::with_bot_fallback(|extra| {
+            let ytdlp = bin.clone();
+            let vid = video_id.to_string();
+            let c = cancel.clone();
+            async move { stream_once(&ytdlp, &vid, hls, &extra, &c).await }
+        })
+        .await?;
+        cache::put(&key, &url);
+        if let Some(alt) = sibling {
+            cache::put(&format!("{video_id}|{}", !hls), &alt);
+        }
+        if let Some(a) = audio {
+            cache::put(&format!("{video_id}|audio"), &a);
+        }
+        Ok(ResolvedStream {
+            expires_at: cache::expiry(&url),
+            url,
+            duration: video_duration(video_id),
+        })
     })
-    .await?;
-    cache::put(&key, &url);
-    Ok(url)
+    .await
+    .map_err(|_| anyhow!("获取视频地址超时，请检查网络或代理"))?
 }
 
-/// 带 per-video 锁与 60s 总超时的解析入口（命令层用）。
+/// 纯音频模式：为任何 YouTube 单集提供轻量音轨流（InnerTube m4a → yt-dlp m4a/mp4）。
+pub async fn resolve_audio_only(
+    data: &Path,
+    video_id: &str,
+    fresh: bool,
+    cancel: Arc<AtomicBool>,
+) -> Result<ResolvedStream> {
+    cache::init(data);
+    let key = format!("{video_id}|audio");
+    if !fresh {
+        if let Some(url) = cache::get(&key) {
+            return Ok(ResolvedStream {
+                expires_at: cache::expiry(&url),
+                url,
+                duration: video_duration(video_id),
+            });
+        }
+    }
+    let lock = video_lock(video_id);
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let _one = lock.lock().await;
+        if !fresh {
+            if let Some(url) = cache::get(&key) {
+                return Ok(ResolvedStream {
+                    expires_at: cache::expiry(&url),
+                    url,
+                    duration: video_duration(video_id),
+                });
+            }
+        }
+        if !crate::ytdlp::needs_cookies() {
+            if let Some((hls_opt, Some(a_url), dur)) = innertube_ios_fast(video_id).await {
+                cache::put(&key, &a_url);
+                if let Some(h) = hls_opt {
+                    cache::put(&format!("{video_id}|true"), &h);
+                }
+                return Ok(ResolvedStream {
+                    expires_at: cache::expiry(&a_url),
+                    url: a_url,
+                    duration: dur.or_else(|| video_duration(video_id)),
+                });
+            }
+        }
+        let bin = crate::ytdlp::ensure_ytdlp(data).await?;
+        let (primary, sibling, audio) = crate::ytdlp::with_bot_fallback(|extra| {
+            let ytdlp = bin.clone();
+            let vid = video_id.to_string();
+            let c = cancel.clone();
+            async move { stream_once(&ytdlp, &vid, false, &extra, &c).await }
+        })
+        .await?;
+        cache::put(&format!("{video_id}|false"), &primary);
+        if let Some(h) = sibling {
+            cache::put(&format!("{video_id}|true"), &h);
+        }
+        let chosen = audio.unwrap_or(primary);
+        cache::put(&key, &chosen);
+        Ok(ResolvedStream {
+            expires_at: cache::expiry(&chosen),
+            url: chosen,
+            duration: video_duration(video_id),
+        })
+    })
+    .await
+    .map_err(|_| anyhow!("获取音频地址超时，请检查网络或代理"))?
+}
+
+/// 带 per-video 锁与 60s 总超时的解析入口（兼容旧签名）。
+#[allow(dead_code)]
 pub async fn resolve(
     data: &Path,
     video_id: &str,
     hls: bool,
     fresh: bool,
 ) -> Result<String> {
-    cache::init(data);
-    let lock = video_lock(video_id);
-    tokio::time::timeout(std::time::Duration::from_secs(60), async {
-        let _one = lock.lock().await;
-        let bin = crate::ytdlp::ensure_ytdlp(data).await?;
-        youtube_stream_url(&bin, video_id, hls, fresh).await
-    })
-    .await
-    .map_err(|_| anyhow!("获取视频地址超时，请检查网络或代理"))?
+    resolve_with_cancel(data, video_id, hls, fresh, Arc::new(AtomicBool::new(false)))
+        .await
+        .map(|r| r.url)
 }
 
 /// 预热 yt-dlp（首次回退前避免临时下载二进制）。

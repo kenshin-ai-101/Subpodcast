@@ -7,10 +7,11 @@
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 mod fastclip;
-mod ffmpeg;
-mod inspect;
+pub(crate) mod ffmpeg;
+pub(crate) mod inspect;
 mod render;
 
+pub use inspect::ClipAnalysis;
 pub use render::render;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -47,9 +48,13 @@ pub struct PreparedClip {
     pub height: u32,
     pub has_burned_subtitles: bool,
     pub cached: bool,
-    /// 候选封面帧（JPEG data URL）。
+    /// 候选封面帧（JPEG data URL）；首次异步分析前可为空，由 `video_clip_analyze` 补齐。
     pub frames: Vec<String>,
     pub best_frame: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_x: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub silences: Vec<(f64, f64)>,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -57,6 +62,8 @@ pub struct PreparedClip {
 pub struct CueOverlay {
     pub start: f64,
     pub end: f64,
+    #[serde(default)]
+    pub x: i32,
     pub y: i32,
     pub png_base64: String,
 }
@@ -213,6 +220,12 @@ struct MetaCache {
     width: u32,
     height: u32,
     has_burned_subtitles: bool,
+    #[serde(default)]
+    subject_x: Option<f64>,
+    #[serde(default)]
+    silences: Vec<(f64, f64)>,
+    #[serde(default)]
+    analyzed: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -237,8 +250,8 @@ async fn write_json<T: Serialize>(p: &Path, v: &T) {
     }
 }
 
-/// 片段文件 → PreparedClip：探测尺寸与时长、判硬字幕、抽候选封面，结果写旁路缓存。
-/// `on_progress` 在锁外跑，占 [0.92, 0.99]，避免下载停在 55% 后直接「消失」。
+/// 片段文件 → PreparedClip：快速探测尺寸与时长并立刻返回（不阻塞对话框打开）；
+/// 若已有 `.meta.json` / `.frames.json` 旁路缓存则直接复用，否则由前端异步调用 `analyze_prepared`。
 async fn finish(
     bin: &Path,
     clip: &Path,
@@ -246,7 +259,7 @@ async fn finish(
     cached: bool,
     mut on_progress: impl FnMut(&str, f64, &str),
 ) -> PreparedClip {
-    on_progress("inspect", 0.92, "正在分析画面…");
+    on_progress("inspect", 0.94, "正在读取片段信息…");
     let lead = read_lead(clip);
     let meta_path = clip.with_extension("meta.json");
     let frames_path = clip.with_extension("frames.json");
@@ -254,17 +267,17 @@ async fn finish(
     let meta = match read_json::<MetaCache>(&meta_path).await {
         Some(m) => m,
         None => {
-            on_progress("inspect", 0.94, "正在检测字幕与画幅…");
             let probed = ffmpeg::probe(bin, clip).await;
             let duration = probed.map(|m| m.duration).unwrap_or(expected + lead);
-            let m = MetaCache {
+            MetaCache {
                 duration,
                 width: probed.map_or(1920, |m| m.width),
                 height: probed.map_or(1080, |m| m.height),
-                has_burned_subtitles: inspect::burned_subtitles(bin, clip, lead, duration - lead).await,
-            };
-            write_json(&meta_path, &m).await;
-            m
+                has_burned_subtitles: false,
+                subject_x: None,
+                silences: Vec::new(),
+                analyzed: false,
+            }
         }
     };
     let span = (meta.duration - lead).max(0.1);
@@ -273,14 +286,7 @@ async fn finish(
             let best = f.best_frame.min(f.frames.len() - 1);
             (f.frames, best)
         }
-        _ => {
-            on_progress("inspect", 0.96, "正在提取封面剧照…");
-            let (frames, best_frame) = inspect::candidate_frames(bin, clip, lead, span).await;
-            if !frames.is_empty() {
-                write_json(&frames_path, &FramesCache { frames: frames.clone(), best_frame }).await;
-            }
-            (frames, best_frame)
-        }
+        _ => (Vec::new(), 0),
     };
     on_progress("done", 1.0, if cached { "已复用缓存片段" } else { "片段已就绪" });
     PreparedClip {
@@ -293,7 +299,71 @@ async fn finish(
         cached,
         frames,
         best_frame,
+        subject_x: meta.subject_x,
+        silences: meta.silences,
     }
+}
+
+/// 对已准备好的切片做异步画面与静音分析（硬字幕 + 主体追踪 + 5 帧封面 + 静音区间），写回旁路缓存。
+pub async fn analyze_prepared(
+    data: &Path,
+    clip_path: &Path,
+    lead: f64,
+    duration: f64,
+) -> Result<ClipAnalysis> {
+    let clips_root = data.join("work").join("clips");
+    let canon_root = std::fs::canonicalize(&clips_root).unwrap_or(clips_root);
+    let canon_clip = std::fs::canonicalize(clip_path).context("片段文件不存在")?;
+    if !canon_clip.starts_with(&canon_root) || !canon_clip.is_file() {
+        bail!("仅支持分析切片缓存目录内的视频文件");
+    }
+
+    let meta_path = canon_clip.with_extension("meta.json");
+    let frames_path = canon_clip.with_extension("frames.json");
+    if let (Some(meta), Some(fr)) = (
+        read_json::<MetaCache>(&meta_path).await,
+        read_json::<FramesCache>(&frames_path).await,
+    ) {
+        if meta.analyzed && !fr.frames.is_empty() {
+            let best = fr.best_frame.min(fr.frames.len() - 1);
+            return Ok(ClipAnalysis {
+                has_burned_subtitles: meta.has_burned_subtitles,
+                frames: fr.frames,
+                best_frame: best,
+                subject_x: meta.subject_x,
+                silences: meta.silences,
+            });
+        }
+    }
+
+    let never = AtomicBool::new(false);
+    let bin = ffmpeg::ensure(data, &never, |_, _| {}).await?;
+    let probed = ffmpeg::probe(&bin, &canon_clip).await;
+    let total_dur = probed.map(|m| m.duration).unwrap_or(duration + lead);
+    let span = duration.max((total_dur - lead).max(0.2));
+    let analysis = inspect::analyze_clip(&bin, &canon_clip, lead.max(0.0), span).await;
+
+    let meta = MetaCache {
+        duration: total_dur,
+        width: probed.map_or(1920, |m| m.width),
+        height: probed.map_or(1080, |m| m.height),
+        has_burned_subtitles: analysis.has_burned_subtitles,
+        subject_x: analysis.subject_x,
+        silences: analysis.silences.clone(),
+        analyzed: true,
+    };
+    write_json(&meta_path, &meta).await;
+    if !analysis.frames.is_empty() {
+        write_json(
+            &frames_path,
+            &FramesCache {
+                frames: analysis.frames.clone(),
+                best_frame: analysis.best_frame,
+            },
+        )
+        .await;
+    }
+    Ok(analysis)
 }
 
 // ============================================================================
@@ -336,7 +406,7 @@ pub(crate) async fn prepare_local_media(
         if matches!(ext.as_str(),"mp4"|"mov"|"mkv"|"webm") {
             ffmpeg::normalize(&bin,path,&tmp,Some((start,end-start)),end-start,cancel,|_|{}).await?;
         } else {
-            render_audio_clip(&bin,None,&path.to_string_lossy(),false,&[(start,end)],&tmp,cancel,|_|{}).await?;
+            render_audio_clip(&bin,None,&path.to_string_lossy(),false,&[(start,end)],"none",&tmp,cancel,|_|{}).await?;
         }
         tokio::fs::rename(tmp,&dest).await?;
     }
@@ -379,6 +449,21 @@ pub async fn prepare_segment(
                 ffmpeg::normalize(&bin, &parent, &tmp, Some((ss, span)), span, cancel, |p| {
                     on_progress("trim", 0.20 + p * 0.70, "正在从缓存片段截取…")
                 })
+                .await?;
+                commit(&tmp, &dest, 0.0).await?;
+                (bin, true)
+            } else if let Some(cached_vid) = crate::offline::find_video_cache(data, video_id) {
+                let cache_path = PathBuf::from(&cached_vid.path);
+                on_progress("trim", 0.20, "正在从本地缓存视频截取…");
+                ffmpeg::normalize(
+                    &bin,
+                    &cache_path,
+                    &tmp,
+                    Some((start, span)),
+                    span,
+                    cancel,
+                    |p| on_progress("trim", 0.20 + p * 0.70, "正在从本地缓存视频截取…"),
+                )
                 .await?;
                 commit(&tmp, &dest, 0.0).await?;
                 (bin, true)
@@ -627,31 +712,55 @@ async fn cleanup_tag_files(dir: &Path, tag: &str) {
     }
 }
 
-/// 同一视频的几段按顺序拼成一条（蒙太奇）：每段单独取并缓存，再统一尺寸后一次编码。
+fn normalize_transition(raw: Option<&str>) -> &'static str {
+    match raw.unwrap_or("none").trim() {
+        "fade" => "fade",
+        "fadeblack" => "fadeblack",
+        "slideleft" => "slideleft",
+        _ => "none",
+    }
+}
+
+/// 多段转场时长（秒）：上限 0.5 s 且不超过最短段 30%；过短（< 0.08 s）则退回硬切。
+pub fn transition_duration(trans: &str, min_part_dur: f64) -> f64 {
+    if trans == "none" {
+        return 0.0;
+    }
+    let td = 0.5_f64.min(min_part_dur * 0.3);
+    if td < 0.08 { 0.0 } else { td }
+}
+
+/// 同一视频的几段按顺序拼成一条（蒙太奇）：每段单独取并缓存，再统一尺寸后一次编码；支持 xfade + acrossfade 转场（失败自动回退硬切）。
 pub async fn prepare_montage(
     data: &Path,
     video_id: &str,
     ranges: &[(f64, f64)],
+    transition: Option<&str>,
     cancel: &AtomicBool,
     mut on_progress: impl FnMut(&str, f64, &str),
 ) -> Result<PreparedClip> {
     if ranges.len() < 2 {
         bail!("片段时间范围无效");
     }
+    let trans = normalize_transition(transition);
     let key: Vec<String> = ranges.iter().map(|&(a, b)| format!("{}-{}", ms(a), ms(b))).collect();
     let digest = hex::encode(Sha1::digest(key.join("_").as_bytes()));
     let dir = work_dir(data, video_id);
     tokio::fs::create_dir_all(&dir).await?;
-    let dest = dir.join(format!("montage-{}.mp4", &digest[..12]));
+    let dest = if trans == "none" {
+        dir.join(format!("montage-{}.mp4", &digest[..12]))
+    } else {
+        dir.join(format!("montage-{}-{trans}.mp4", &digest[..12]))
+    };
     let lock = keyed_lock(&dest.to_string_lossy());
     let total: f64 = ranges.iter().map(|(a, b)| b - a).sum();
 
     // 各段 prepare_segment 自带路径锁；montage dest 锁只罩拼接写入，finish 放锁外。
-    let (bin, cached) = {
+    let (bin, cached, expected_total) = {
         let _held = lock.lock().await;
         let bin = ensure_ffmpeg(data, cancel, &mut on_progress).await?;
         if usable(&dest) {
-            (bin, true)
+            (bin, true, total)
         } else {
             // 先放 montage 锁再取各段，避免与单段 prepare 互相嵌死。
             drop(_held);
@@ -671,69 +780,132 @@ pub async fn prepare_montage(
 
             let _held = lock.lock().await;
             if usable(&dest) {
-                (bin, true)
+                (bin, true, total)
             } else {
                 on_progress("trim", 0.88, "正在拼接片段…");
-                let (w, h) = (parts[0].width / 2 * 2, parts[0].height / 2 * 2);
-                let mut graph = String::new();
-                for k in 0..parts.len() {
-                    graph += &format!(
-                        "[{k}:v]scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[v{k}];"
-                    );
-                }
-                for k in 0..parts.len() {
-                    graph += &format!("[v{k}][{k}:a]");
-                }
-                graph += &format!("concat=n={}:v=1:a=1[v][a]", parts.len());
+                let (w, h) = ((parts[0].width / 2 * 2).max(2), (parts[0].height / 2 * 2).max(2));
+                let min_dur = parts
+                    .iter()
+                    .map(|p| p.duration)
+                    .fold(f64::INFINITY, f64::min);
+                let td = transition_duration(trans, min_dur);
+                let expected = if td > 0.0 {
+                    (total - td * (parts.len() as f64 - 1.0)).max(0.2)
+                } else {
+                    total
+                };
                 let tmp = dest.with_extension("part.mp4");
-                ffmpeg::encode_h264(
-                    &bin,
-                    None,
-                    &tmp,
-                    total,
-                    cancel,
-                    |p| on_progress("trim", 0.88 + p * 0.04, "正在拼接片段…"),
-                    |hw| {
-                        let mut args: Vec<String> = vec!["-y".into()];
-                        for p in &parts {
-                            args.extend([
-                                "-ss".into(),
-                                format!("{:.3}", p.lead),
-                                "-t".into(),
-                                format!("{:.3}", p.duration),
-                                "-i".into(),
-                                p.path.clone(),
-                            ]);
+
+                let build_args = |graph: &str, hw: bool| {
+                    let mut args: Vec<String> = vec!["-y".into()];
+                    for p in &parts {
+                        args.extend([
+                            "-ss".into(),
+                            format!("{:.3}", p.lead),
+                            "-t".into(),
+                            format!("{:.3}", p.duration),
+                            "-i".into(),
+                            p.path.clone(),
+                        ]);
+                    }
+                    args.extend([
+                        "-filter_complex".into(),
+                        graph.to_string(),
+                        "-map".into(),
+                        "[v]".into(),
+                        "-map".into(),
+                        "[a]".into(),
+                    ]);
+                    args.extend(ffmpeg::h264(hw, ":v", true));
+                    args.extend([
+                        "-c:a".into(),
+                        "aac".into(),
+                        "-b:a".into(),
+                        "192k".into(),
+                        "-movflags".into(),
+                        "+faststart".into(),
+                        tmp.to_string_lossy().into_owned(),
+                    ]);
+                    args
+                };
+
+                let mut encoded = false;
+                if td > 0.0 {
+                    let mut xgraph = String::new();
+                    for k in 0..parts.len() {
+                        xgraph += &format!(
+                            "[{k}:v]scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p[v{k}];"
+                        );
+                        xgraph += &format!(
+                            "[{k}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[a{k}];"
+                        );
+                    }
+                    let mut acc = parts[0].duration;
+                    let last_k = parts.len() - 1;
+                    for k in 1..parts.len() {
+                        let pv = if k == 1 { "v0".into() } else { format!("xv{}", k - 1) };
+                        let nv = if k == last_k { "v".into() } else { format!("xv{k}") };
+                        let pa = if k == 1 { "a0".into() } else { format!("xa{}", k - 1) };
+                        let na = if k == last_k { "a".into() } else { format!("xa{k}") };
+                        let offset = (acc - td * k as f64).max(0.0);
+                        xgraph += &format!(
+                            "[{pv}][v{k}]xfade=transition={trans}:duration={td:.3}:offset={offset:.3}[{nv}];"
+                        );
+                        xgraph += &format!(
+                            "[{pa}][a{k}]acrossfade=d={td:.3}:c1=tri:c2=tri[{na}];"
+                        );
+                        acc += parts[k].duration;
+                    }
+                    let xgraph = xgraph.trim_end_matches(';').to_string();
+                    match ffmpeg::encode_h264(
+                        &bin,
+                        None,
+                        &tmp,
+                        expected,
+                        cancel,
+                        |p| on_progress("trim", 0.88 + p * 0.04, "正在合成转场并拼接片段…"),
+                        |hw| build_args(&xgraph, hw),
+                    )
+                    .await
+                    {
+                        Ok(()) => encoded = true,
+                        Err(e) if cancel.load(Ordering::Relaxed) => return Err(e),
+                        Err(e) => {
+                            eprintln!("Subpodcast: montage xfade failed ({e}), falling back to hard concat");
+                            let _ = tokio::fs::remove_file(&tmp).await;
                         }
-                        args.extend([
-                            "-filter_complex".into(),
-                            graph.clone(),
-                            "-map".into(),
-                            "[v]".into(),
-                            "-map".into(),
-                            "[a]".into(),
-                        ]);
-                        args.extend(ffmpeg::h264(hw, ":v", true));
-                        args.extend([
-                            "-c:a".into(),
-                            "aac".into(),
-                            "-b:a".into(),
-                            "192k".into(),
-                            "-movflags".into(),
-                            "+faststart".into(),
-                            tmp.to_string_lossy().into_owned(),
-                        ]);
-                        args
-                    },
-                )
-                .await?;
+                    }
+                }
+
+                if !encoded {
+                    let mut graph = String::new();
+                    for k in 0..parts.len() {
+                        graph += &format!(
+                            "[{k}:v]scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[v{k}];"
+                        );
+                    }
+                    for k in 0..parts.len() {
+                        graph += &format!("[v{k}][{k}:a]");
+                    }
+                    graph += &format!("concat=n={}:v=1:a=1[v][a]", parts.len());
+                    ffmpeg::encode_h264(
+                        &bin,
+                        None,
+                        &tmp,
+                        total,
+                        cancel,
+                        |p| on_progress("trim", 0.88 + p * 0.04, "正在拼接片段…"),
+                        |hw| build_args(&graph, hw),
+                    )
+                    .await?;
+                }
                 commit(&tmp, &dest, 0.0).await?;
-                (bin, false)
+                (bin, false, if encoded { expected } else { total })
             }
         }
     };
 
-    Ok(finish(&bin, &dest, total, cached, &mut on_progress).await)
+    Ok(finish(&bin, &dest, expected_total, cached, &mut on_progress).await)
 }
 
 /// 后台预热：解析直链 + 备好 ffmpeg，再按顺序预取最可能被剪的前三段。失败静默（真正剪时会再报错）。
@@ -869,6 +1041,9 @@ async fn finish_audio(
                 width: probed.map_or(1080, |x| x.width),
                 height: probed.map_or(1080, |x| x.height),
                 has_burned_subtitles: false,
+                subject_x: None,
+                silences: Vec::new(),
+                analyzed: true,
             };
             write_json(&meta_path, &m).await;
             m
@@ -897,6 +1072,8 @@ async fn finish_audio(
         cached,
         frames,
         best_frame,
+        subject_x: None,
+        silences: Vec::new(),
     }
 }
 
@@ -930,14 +1107,29 @@ async fn render_audio_clip(
     audio_source: &str,
     remote: bool,
     ranges: &[(f64, f64)],
+    transition: &str,
     out: &Path,
     cancel: &AtomicBool,
     mut on_progress: impl FnMut(f64),
 ) -> Result<()> {
-    let total: f64 = ranges.iter().map(|(a, b)| (b - a).max(0.1)).sum();
+    let raw_total: f64 = ranges.iter().map(|(a, b)| (b - a).max(0.1)).sum();
+    let min_dur = ranges
+        .iter()
+        .map(|(a, b)| (b - a).max(0.1))
+        .fold(f64::INFINITY, f64::min);
+    let td = if ranges.len() > 1 {
+        transition_duration(transition, min_dur)
+    } else {
+        0.0
+    };
+    let total = if td > 0.0 {
+        (raw_total - td * (ranges.len() as f64 - 1.0)).max(0.2)
+    } else {
+        raw_total
+    };
     let cover_str = cover.map(|p| p.to_string_lossy().into_owned());
     let multi = ranges.len() > 1;
-    let build = |use_cover: bool, hw: bool| {
+    let build = |use_cover: bool, use_xfade: bool, hw: bool| {
         let mut a: Vec<String> = vec!["-y".into()];
         if use_cover {
             if let Some(ref c) = cover_str {
@@ -956,7 +1148,31 @@ async fn render_audio_clip(
         } else {
             "[0:v]format=yuv420p[v]"
         };
-        if multi {
+        let dur_limit = if use_xfade && td > 0.0 { total } else { raw_total };
+        if multi && use_xfade && td > 0.0 {
+            let mut graph = format!("{vf};");
+            for k in 0..ranges.len() {
+                graph += &format!(
+                    "[{}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[a{k}];",
+                    k + 1
+                );
+            }
+            let last_k = ranges.len() - 1;
+            for k in 1..ranges.len() {
+                let pa = if k == 1 { "a0".into() } else { format!("xa{}", k - 1) };
+                let na = if k == last_k { "a".into() } else { format!("xa{k}") };
+                graph += &format!("[{pa}][a{k}]acrossfade=d={td:.3}:c1=tri:c2=tri[{na}];");
+            }
+            let graph = graph.trim_end_matches(';').to_string();
+            a.extend([
+                "-filter_complex".into(),
+                graph,
+                "-map".into(),
+                "[v]".into(),
+                "-map".into(),
+                "[a]".into(),
+            ]);
+        } else if multi {
             let mut graph = format!("{vf};");
             for k in 0..ranges.len() {
                 graph += &format!("[{}:a]", k + 1);
@@ -980,7 +1196,7 @@ async fn render_audio_clip(
                 "1:a:0".into(),
             ]);
         }
-        a.extend(["-t".into(), format!("{total:.3}"), "-r".into(), "25".into(), "-g".into(), "50".into()]);
+        a.extend(["-t".into(), format!("{dur_limit:.3}"), "-r".into(), "25".into(), "-g".into(), "50".into()]);
         a.extend(ffmpeg::h264(hw, ":v", true));
         a.extend([
             "-c:a".into(),
@@ -994,16 +1210,44 @@ async fn render_audio_clip(
         a
     };
 
+    let try_xfade = multi && td > 0.0;
     if cover_str.is_some() {
-        match ffmpeg::encode_h264(bin, None, out, total, cancel, &mut on_progress, |hw| build(true, hw)).await {
+        match ffmpeg::encode_h264(bin, None, out, total, cancel, &mut on_progress, |hw| {
+            build(true, try_xfade, hw)
+        })
+        .await
+        {
             Ok(()) => return Ok(()),
             Err(e) if cancel.load(Ordering::Relaxed) => return Err(e),
             Err(_) => {
-                // 封面图异常（如畸形 WebP/AVIF）时回退深色纯底重试一次
+                if try_xfade {
+                    // 先保留封面、退回硬切重试
+                    if ffmpeg::encode_h264(bin, None, out, raw_total, cancel, &mut on_progress, |hw| {
+                        build(true, false, hw)
+                    })
+                    .await
+                    .is_ok()
+                    {
+                        return Ok(());
+                    }
+                }
             }
         }
     }
-    ffmpeg::encode_h264(bin, None, out, total, cancel, on_progress, |hw| build(false, hw)).await
+    if try_xfade {
+        if ffmpeg::encode_h264(bin, None, out, total, cancel, &mut on_progress, |hw| {
+            build(false, true, hw)
+        })
+        .await
+        .is_ok()
+        {
+            return Ok(());
+        }
+    }
+    ffmpeg::encode_h264(bin, None, out, raw_total, cancel, on_progress, |hw| {
+        build(false, false, hw)
+    })
+    .await
 }
 
 /// 纯音频播客取段（单段或多段拼接）：封面/纯色底 + 截取的音频段 → 标准 1080×1080 MP4，无缝接入剪辑工作室。
@@ -1014,12 +1258,14 @@ pub async fn prepare_audio_ranges(
     audio_url: &str,
     cover_url: Option<&str>,
     ranges: &[(f64, f64)],
+    transition: Option<&str>,
     cancel: Arc<AtomicBool>,
     mut on_progress: impl FnMut(&str, f64, &str),
 ) -> Result<PreparedClip> {
     if ranges.is_empty() {
         bail!("片段时间范围无效");
     }
+    let trans = normalize_transition(transition);
     let total: f64 = ranges.iter().map(|(a, b)| b - a).sum();
     if !(0.5..=900.0).contains(&total) || ranges.iter().any(|(a, b)| b - a < 0.2) {
         bail!("片段时间范围无效");
@@ -1032,7 +1278,11 @@ pub async fn prepare_audio_ranges(
     } else {
         let key: Vec<String> = ranges.iter().map(|&(a, b)| format!("{}-{}", ms(a), ms(b))).collect();
         let digest = hex::encode(Sha1::digest(key.join("_").as_bytes()));
-        dir.join(format!("montage-{}.mp4", &digest[..12]))
+        if trans == "none" {
+            dir.join(format!("montage-{}.mp4", &digest[..12]))
+        } else {
+            dir.join(format!("montage-{}-{trans}.mp4", &digest[..12]))
+        }
     };
     let lock = keyed_lock(&dest.to_string_lossy());
 
@@ -1060,6 +1310,7 @@ pub async fn prepare_audio_ranges(
                     &path.to_string_lossy(),
                     false,
                     ranges,
+                    trans,
                     &tmp,
                     &cancel,
                     |p| on_progress("trim", 0.28 + p * 0.62, "正在截取音频并生成画面…"),
@@ -1073,6 +1324,7 @@ pub async fn prepare_audio_ranges(
                     audio_url,
                     true,
                     ranges,
+                    trans,
                     &tmp,
                     &cancel,
                     |p| on_progress("download", 0.22 + p * 0.68, "正在获取这一段音频…"),
@@ -1112,6 +1364,7 @@ pub async fn prepare_audio_ranges(
                             &local.to_string_lossy(),
                             false,
                             ranges,
+                            trans,
                             &tmp,
                             &cancel,
                             |p| on_progress("trim", 0.76 + p * 0.14, "正在截取音频并生成画面…"),

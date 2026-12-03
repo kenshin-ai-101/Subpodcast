@@ -28,8 +28,13 @@ tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2.8.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks", "gzip", "brotli", "system-proxy", "multipart", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "rustls-tls-webpki-roots", "socks", "gzip", "brotli", "system-proxy", "multipart", "stream"] }
 tokio = { version = "1", features = ["full"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "std"] }
+rustls-native-certs = "0.8"
+webpki-roots = "1"
+ring = "0.17"
+cpal = "0.15"
 rusqlite = { version = "0.32", features = ["bundled"] }
 roxmltree = "0.20"
 regex = "1"
@@ -67,5 +72,5 @@ whisper-rs = "0.14"
 codegen-units = 1
 lto = true
 opt-level = 3
-panic = "abort"
+# 保留 unwind：macOS wry 依赖 objc2::exception::catch 捕获 WKWebView Range 取消异常，panic="abort" 会导致进程崩退
 strip = true

@@ -11,6 +11,7 @@ import { useT } from "../lib/i18n";
 import type { LearnLevel } from "../lib/settings";
 import { useWords } from "../lib/words";
 import { useStore } from "../store";
+import { ShadowPausePicker } from "./LearnPractice";
 import { exportWords } from "./WordsBook";
 
 const DAILY = [10, 20, 30];
@@ -198,6 +199,38 @@ export function LearnSettings() {
               </div>
             </div>
             <p className="muted small">{t("词典来自开源的 ECDICT，离线可用。")}</p>
+          </section>
+          <section className="setup-block">
+            <p className="setup-title">{t("跟读练习")}</p>
+            <div className="ls-group">
+              <div className="ls-row">
+                <span>{t("每句停顿时间")}</span>
+                <ShadowPausePicker
+                  value={s.shadowPauseSec ?? "smart"}
+                  onChange={(next) => void save({ shadowPauseSec: next })}
+                />
+              </div>
+              <div className="ls-row">
+                <label className="check">
+                  <input
+                    type="checkbox"
+                    checked={!!s.shadowScoring}
+                    onChange={(e) => void save({ shadowScoring: e.target.checked })}
+                  />{" "}
+                  {t("开启麦克风录音与本机 ASR 逐词打分")}
+                </label>
+                <button
+                  type="button"
+                  className="link-btn small"
+                  onClick={() => set({ settingsSection: "asr" })}
+                >
+                  {t("管理本机模型")}
+                </button>
+              </div>
+              <p className="muted small">
+                {t("智能停顿会按句长自动留出 5–30 秒（1.8×句长 + 2.5s）；录音打分完全在本地完成，支持无限次重读并保留每句最高分。")}
+              </p>
+            </div>
           </section>
         </>
       )}

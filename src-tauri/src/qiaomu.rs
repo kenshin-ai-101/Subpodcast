@@ -199,6 +199,7 @@ pub async fn channel(id: &str) -> Result<feeds::Resolved> {
         description: meta(&home, "description").or_else(|| meta(&home, "og:description")),
         updated_at: now_ms(),
         episode_count: 0,
+        new_count: 0,
     };
     let episodes: Vec<Episode> = list
         .iter()
@@ -295,9 +296,33 @@ fn inner_html(html: &str, class: &str) -> Option<String> {
     None
 }
 
+/// 精读单集页短时缓存（最多 4 页、10 分钟），避免打开详情与抓取原文重复请求。
+static PAGES: once_cell::sync::Lazy<
+    std::sync::Mutex<Vec<(String, std::time::Instant, String)>>,
+> = once_cell::sync::Lazy::new(|| std::sync::Mutex::new(Vec::new()));
+
+async fn fetch_page_cached(link: &str) -> Result<String> {
+    let ttl = std::time::Duration::from_secs(600);
+    if let Ok(mut guard) = PAGES.lock() {
+        guard.retain(|(_, ts, _)| ts.elapsed() < ttl);
+        if let Some((_, _, html)) = guard.iter().find(|(u, _, _)| u == link) {
+            return Ok(html.clone());
+        }
+    }
+    let html = net::get_text(link).await?;
+    if let Ok(mut guard) = PAGES.lock() {
+        guard.retain(|(u, ts, _)| u != link && ts.elapsed() < ttl);
+        if guard.len() >= 4 {
+            guard.remove(0);
+        }
+        guard.push((link.to_string(), std::time::Instant::now(), html.clone()));
+    }
+    Ok(html)
+}
+
 /// 精读站单集页：音频、中文精读 HTML、原文。
 pub async fn detail(link: &str) -> Result<Detail> {
-    let html = net::get_text(link).await?;
+    let html = fetch_page_cached(link).await?;
     let audio = Regex::new(r#"<audio[^>]+src="([^"]+)""#)
         .ok()
         .and_then(|re| re.captures(&html))
@@ -333,6 +358,97 @@ pub async fn detail(link: &str) -> Result<Detail> {
     })
 }
 
+/// 精读站带时间轴的识别字幕：`subcast.qiaomu.ai/tools/timed/{sha256[:32]}.json`。
+pub async fn timed_transcript(audio_url: &str) -> Option<Vec<Segment>> {
+    use sha2::{Digest, Sha256};
+    let normalized = crate::shared::canonical_audio_url(audio_url.trim());
+    for candidate in [audio_url.trim(), normalized.as_str()] {
+        if candidate.is_empty() {
+            continue;
+        }
+        let hex_digest = hex::encode(Sha256::digest(candidate.as_bytes()));
+        let key = &hex_digest[..32];
+        let url = format!("https://subcast.qiaomu.ai/tools/timed/{key}.json");
+        let Ok(v) = net::get_json(&url).await else {
+            continue;
+        };
+        let Some(arr) = v["segments"].as_array() else {
+            continue;
+        };
+        let segs: Vec<Segment> = arr
+            .iter()
+            .filter_map(|item| {
+                let start = item.get(0)?.as_f64()?;
+                let end = item.get(1)?.as_f64()?;
+                let text = item.get(2)?.as_str()?.trim().to_string();
+                (!text.is_empty() && end >= start).then(|| Segment::plain(start, end, text))
+            })
+            .collect();
+        if !segs.is_empty() {
+            return Some(segs);
+        }
+    }
+    None
+}
+
+/// Next Token（词元之外）官方精校 Markdown 稿件 URL，如 `#012 ...` -> `https://nexttoken.tv/weekly/012/transcript.md`。
+pub fn nexttoken_transcript_url(
+    show_title: &str,
+    feed_url: &str,
+    ep_title: &str,
+    ep_link: Option<&str>,
+) -> Option<String> {
+    let low_feed = feed_url.to_ascii_lowercase();
+    let low_show = show_title.to_ascii_lowercase();
+    let is_nexttoken = low_feed.contains("nexttoken")
+        || low_show.contains("next token")
+        || show_title.contains("词元之外")
+        || ep_link.is_some_and(|l| l.contains("nexttoken.tv"));
+    if !is_nexttoken {
+        return None;
+    }
+    static RE_NUM: once_cell::sync::Lazy<Regex> = once_cell::sync::Lazy::new(|| {
+        Regex::new(r"(?i)(?:^|[\s#|\[【（(第])(?:ep\.?\s*)?(\d{1,4})(?:[\s|\]】）)期.:：]|$)").unwrap()
+    });
+    let num: u32 = RE_NUM
+        .captures(ep_title)
+        .and_then(|c| c[1].parse().ok())
+        .or_else(|| {
+            ep_link.and_then(|l| {
+                Regex::new(r"/weekly/(\d{1,4})")
+                    .ok()?
+                    .captures(l)?[1]
+                    .parse()
+                    .ok()
+            })
+        })?;
+    if num == 0 {
+        return None;
+    }
+    Some(format!("https://nexttoken.tv/weekly/{num:03}/transcript.md"))
+}
+
+/// 拉取 Next Token 官方精校 Markdown 原文；404 或非 Markdown 内容返回 None。
+pub async fn fetch_nexttoken_markdown(url: &str) -> Result<Option<String>> {
+    let resp = net::client()
+        .get(url)
+        .timeout(std::time::Duration::from_secs(12))
+        .send()
+        .await?;
+    if resp.status().as_u16() == 404 {
+        return Ok(None);
+    }
+    if !resp.status().is_success() {
+        return Err(anyhow!("拉取官方精校稿失败 HTTP {}", resp.status().as_u16()));
+    }
+    let body = resp.text().await?;
+    let trimmed = body.trim();
+    if trimmed.len() < 200 || trimmed.starts_with("<!DOCTYPE") || trimmed.starts_with("<html") {
+        return Ok(None);
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 /// 无时间戳原文按时长摊成句段（精读站 transcript-text）。
 pub fn transcript_segments(text: &str, duration: f64) -> Vec<Segment> {
     let body: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
@@ -365,11 +481,11 @@ pub async fn podscribe_transcript(url: &str) -> Result<Vec<Segment>> {
         .iter()
         .filter_map(|s| {
             let text = s["text"].as_str()?.trim().to_string();
-            (!text.is_empty()).then(|| Segment {
-                start: s["start_seconds"].as_f64().unwrap_or(0.0),
-                end: 0.0,
+            (!text.is_empty()).then(|| Segment::plain(
+                s["start_seconds"].as_f64().unwrap_or(0.0),
+                0.0,
                 text,
-            })
+            ))
         })
         .collect();
     for i in 0..out.len() {
@@ -521,6 +637,7 @@ pub async fn rss_channel(id: &str) -> Result<feeds::Resolved> {
         description: None,
         updated_at: now_ms(),
         episode_count: 0,
+        new_count: 0,
     };
     let episodes = entries
         .iter()

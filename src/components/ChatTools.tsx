@@ -57,6 +57,34 @@ export function useFixedUpMenu(
   return style;
 }
 
+const RECENT_MODELS_KEY = "subpodcast.recentModels";
+interface RecentModelItem {
+  providerId: string;
+  model: string;
+}
+
+function readRecentModels(): RecentModelItem[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(RECENT_MODELS_KEY) ?? "[]");
+    return Array.isArray(raw) ? raw.slice(0, 6) : [];
+  } catch {
+    return [];
+  }
+}
+
+function pushRecentModel(providerId: string, model: string) {
+  const next = [
+    { providerId, model },
+    ...readRecentModels().filter((x) => !(x.providerId === providerId && x.model === model)),
+  ].slice(0, 6);
+  try {
+    localStorage.setItem(RECENT_MODELS_KEY, JSON.stringify(next));
+  } catch {
+    /* ignore */
+  }
+  return next;
+}
+
 export function ModelPicker({ disabled }: { disabled?: boolean }) {
   const t = useT();
   const { settings, saveSettings } = useStore(
@@ -64,9 +92,12 @@ export function ModelPicker({ disabled }: { disabled?: boolean }) {
   );
   const [open, setOpen] = useState(false);
   const [keys, setKeys] = useState<Record<string, boolean>>({});
+  const [tab, setTab] = useState<"all" | "recent" | "local">("all");
+  const [recents, setRecents] = useState<RecentModelItem[]>(() => readRecentModels());
   const btn = useRef<HTMLButtonElement>(null);
-  const menuStyle = useFixedUpMenu(open, btn, 240, "left");
+  const menuStyle = useFixedUpMenu(open, btn, 272, "left");
   const provider = settings.providers[settings.chatProvider];
+  const activeModel = settings.chatModel || provider?.model || "";
 
   useEffect(() => {
     const list = Object.values(settings.providers).filter((p) => p.needsKey);
@@ -77,11 +108,18 @@ export function ModelPicker({ disabled }: { disabled?: boolean }) {
 
   const options = useMemo(() => {
     return Object.values(settings.providers).filter((p) => {
-      if (!p.model) return false;
-      if (!p.needsKey) return p.group === "local" ? settings.chatProvider === p.id : true;
+      if (!p.model && !p.models?.length) return false;
+      if (tab === "local" && p.group !== "local") return false;
+      if (!p.needsKey) return true;
       return !!keys[p.id] || p.id === settings.chatProvider;
     });
-  }, [settings.providers, settings.chatProvider, keys]);
+  }, [settings.providers, settings.chatProvider, keys, tab]);
+
+  const choose = (providerId: string, model: string) => {
+    setRecents(pushRecentModel(providerId, model));
+    void saveSettings({ chatProvider: providerId, chatModel: model });
+    setOpen(false);
+  };
 
   return (
     <div className="model-picker">
@@ -94,28 +132,83 @@ export function ModelPicker({ disabled }: { disabled?: boolean }) {
         title={t("切换问答模型")}
         aria-expanded={open}
       >
-        {provider ? shortModel(provider.model) : t("选模型")}
+        {activeModel ? shortModel(activeModel) : t("选模型")}
         <ChevronDown size={12} />
       </button>
       {open && menuStyle && (
         <>
           <div className="mp-backdrop" onClick={() => setOpen(false)} />
-          <div className="mp-menu mp-fixed" role="listbox" style={menuStyle}>
-            {options.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                className={p.id === settings.chatProvider ? "on" : ""}
-                onClick={() => {
-                  void saveSettings({ chatProvider: p.id, chatModel: p.model });
-                  setOpen(false);
-                }}
-              >
-                <span className="mp-name">{t(p.name)}</span>
-                <span className="mp-model">{shortModel(p.model)}</span>
-              </button>
-            ))}
-            {!options.length && <p className="muted small">{t("先在设置 › AI 填好 Key")}</p>}
+          <div className="mp-menu mp-fixed mp-rich" role="listbox" style={menuStyle}>
+            <div className="mp-tabs">
+              {([
+                ["all", t("全部")],
+                ["recent", t("常用")],
+                ["local", t("本机")],
+              ] as const).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  className={tab === id ? "on" : ""}
+                  onClick={() => setTab(id)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            {tab === "recent" ? (
+              recents.length ? (
+                recents.map((r) => {
+                  const p = settings.providers[r.providerId];
+                  if (!p) return null;
+                  const on = p.id === settings.chatProvider && r.model === activeModel;
+                  return (
+                    <button
+                      key={`${r.providerId}:${r.model}`}
+                      type="button"
+                      className={on ? "on" : ""}
+                      onClick={() => choose(p.id, r.model)}
+                    >
+                      <span className="mp-name">{shortModel(r.model)}</span>
+                      <span className="mp-model">{t(p.name)}</span>
+                    </button>
+                  );
+                })
+              ) : (
+                <p className="muted small" style={{ padding: "8px 10px" }}>
+                  {t("切换过模型后会记在这里")}
+                </p>
+              )
+            ) : (
+              <>
+                {options.map((p) => {
+                  const list = Array.from(new Set([p.model, ...(p.models ?? [])].filter(Boolean)));
+                  return (
+                    <div key={p.id} className="mp-group">
+                      <div className="mp-group-head">{t(p.name)}</div>
+                      {list.map((m) => {
+                        const on = p.id === settings.chatProvider && m === activeModel;
+                        return (
+                          <button
+                            key={`${p.id}:${m}`}
+                            type="button"
+                            className={on ? "on" : ""}
+                            onClick={() => choose(p.id, m)}
+                          >
+                            <span className="mp-name">{shortModel(m)}</span>
+                            {on && <span className="mp-model">{t("当前")}</span>}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  );
+                })}
+                {!options.length && (
+                  <p className="muted small" style={{ padding: "8px 10px" }}>
+                    {t("先在设置 › AI 填好 Key")}
+                  </p>
+                )}
+              </>
+            )}
           </div>
         </>
       )}

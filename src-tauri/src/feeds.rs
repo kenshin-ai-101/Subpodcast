@@ -46,9 +46,52 @@ impl Resolved {
     }
 }
 
+/// 归一自定义播客协议、喜马拉雅专辑页与代理 YouTube RSS 路径。
+pub fn normalize_feed_input(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    for prefix in [
+        "feed://",
+        "feeds://",
+        "podcast://",
+        "podcasts://",
+        "pcast://",
+        "itpc://",
+    ] {
+        let lower = s.to_ascii_lowercase();
+        if lower.starts_with(prefix) {
+            let rest = s[prefix.len()..].trim();
+            if rest.to_ascii_lowercase().starts_with("http://")
+                || rest.to_ascii_lowercase().starts_with("https://")
+            {
+                s = rest.to_string();
+            } else {
+                s = format!("https://{rest}");
+            }
+            break;
+        }
+    }
+    // 喜马拉雅专辑页 → .xml
+    if s.contains("ximalaya.com") && !s.ends_with(".xml") {
+        if let Some(cap) = Regex::new(r"ximalaya\.com/(?:[^/]+/)*album/(\d+)")
+            .ok()
+            .and_then(|re| re.captures(&s))
+        {
+            return format!("https://www.ximalaya.com/album/{}.xml", &cap[1]);
+        }
+    }
+    // 第三方代理 YouTube 频道路径 → 官方 Atom
+    if s.contains("/yt-rss/") || s.contains("/youtube-channel/") || s.contains("/youtube/channel/") {
+        if let Some(m) = Regex::new(r"UC[\w-]{22}").ok().and_then(|re| re.find(&s)) {
+            return format!("https://www.youtube.com/feeds/videos.xml?channel_id={}", m.as_str());
+        }
+    }
+    s
+}
+
 /// 把用户粘贴的链接或搜索词解析成可订阅源。
 pub async fn resolve(input: &str) -> Result<Resolved> {
-    let raw = input.trim();
+    let normalized = normalize_feed_input(input);
+    let raw = normalized.trim();
     if raw.is_empty() {
         return Err(anyhow!("请输入链接或播客名"));
     }
@@ -66,8 +109,15 @@ pub async fn resolve(input: &str) -> Result<Resolved> {
     }
 
     if let Some(id) = apple_id(raw) {
-        let feed = itunes_feed_url(&id).await?;
-        return fetch_rss(&feed, "podcast").await;
+        match itunes_feed_url(&id).await {
+            Ok(feed) => return fetch_rss(&feed, "podcast").await,
+            Err(err) => {
+                if let Some(cat) = itunes_episode_catalog_by_id(&id).await {
+                    return Ok(attach_all_video_twins(cat).await);
+                }
+                return Err(err);
+            }
+        }
     }
 
     if let Some(pid) = xiaoyuzhou_podcast_id(raw) {
@@ -88,10 +138,99 @@ pub async fn resolve(input: &str) -> Result<Resolved> {
     Err(anyhow!("无法识别：请粘贴 YouTube / Apple Podcasts / 小宇宙 / RSS 链接"))
 }
 
-/// 目录搜索：YouTube 频道优先，再拼 Apple Podcasts；任一源失败时仍返回另一源（两边都失败才报错）。
+fn normalize_exact_title(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '|' | '｜' | '-' | '—' | '–' | ':' | '：' | '·'))
+        .collect::<String>()
+        .to_lowercase()
+}
+
+/// Level 4 兜底：按精确归一标题在 Apple CN / US 查找播客。
+async fn find_show_by_exact_title(title: &str) -> Result<Resolved> {
+    let want = normalize_exact_title(title);
+    if want.is_empty() {
+        return Err(anyhow!("标题为空"));
+    }
+    let q = urlencoding::encode(title.trim());
+    for cc in ["CN", "US"] {
+        let url = format!(
+            "https://itunes.apple.com/search?media=podcast&entity=podcast&limit=10&country={cc}&term={q}"
+        );
+        let Ok(Ok(body)) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            net::get_text(&url),
+        )
+        .await
+        else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) else {
+            continue;
+        };
+        for item in v["results"].as_array().into_iter().flatten() {
+            let name = item["collectionName"].as_str().unwrap_or("");
+            if normalize_exact_title(name) != want {
+                continue;
+            }
+            if let Some(feed) = item["feedUrl"].as_str().filter(|s| !s.is_empty()) {
+                if let Ok(Ok(r)) = tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    resolve(feed),
+                )
+                .await
+                {
+                    return Ok(r);
+                }
+            }
+            if let Some(cid) = item["collectionId"].as_i64() {
+                if let Ok(Some(r)) = tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    itunes_episode_catalog_by_id(&cid.to_string()),
+                )
+                .await
+                {
+                    return Ok(attach_all_video_twins(r).await);
+                }
+            }
+        }
+    }
+    Err(anyhow!("未在 Apple 目录找到同名节目「{title}」"))
+}
+
+/// OPML 四级兜底解析：L1/L2 主链接（20s）→ L3 htmlUrl（15s）→ L4 精确标题查 Apple 目录。
+pub async fn resolve_with_fallback(
+    input: &str,
+    html_url: Option<&str>,
+    title: Option<&str>,
+) -> Result<Resolved> {
+    let first_err = match tokio::time::timeout(std::time::Duration::from_secs(20), resolve(input)).await {
+        Ok(Ok(r)) => return Ok(r),
+        Ok(Err(e)) => e,
+        Err(_) => anyhow!("订阅解析超时（20s）"),
+    };
+    if let Some(html) = html_url.map(str::trim).filter(|h| !h.is_empty() && *h != input.trim()) {
+        if let Ok(Ok(r)) = tokio::time::timeout(std::time::Duration::from_secs(15), resolve(html)).await {
+            return Ok(r);
+        }
+    }
+    if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
+        if let Ok(r) = find_show_by_exact_title(t).await {
+            return Ok(r);
+        }
+    }
+    Err(first_err)
+}
+
+/// 目录搜索：YouTube 频道优先（8s 上限），再拼 Apple Podcasts；任一源失败时仍返回另一源（两边都失败才报错）。
 /// 与 SubCast 对齐，供 Discover / MCP `search_podcasts` / `find_show` 共用。
 pub async fn search_podcasts(term: &str, country: &str) -> Result<Vec<Show>> {
-    let (yt, pods) = tokio::join!(search_youtube_channels(term), search_apple_podcasts(term, country));
+    let yt_fut = async {
+        match tokio::time::timeout(std::time::Duration::from_secs(8), search_youtube_channels(term)).await {
+            Ok(res) => res,
+            Err(_) => Err(anyhow!("YouTube 频道搜索超时")),
+        }
+    };
+    let (yt, pods) = tokio::join!(yt_fut, search_apple_podcasts(term, country));
     let mut out = Vec::new();
     // 精读目录命中时置顶。
     if let Some((feed, title)) = qiaomu::curated_feed_for_query(term) {
@@ -106,6 +245,7 @@ pub async fn search_podcasts(term: &str, country: &str) -> Result<Vec<Show>> {
             description: Some("乔木精读 · 中文标题与精读长文".into()),
             updated_at: now_ms(),
             episode_count: 0,
+            new_count: 0,
         });
     }
     match yt {
@@ -138,13 +278,21 @@ async fn search_apple_podcasts(term: &str, country: &str) -> Result<Vec<Show>> {
     let v: serde_json::Value = serde_json::from_str(&body)?;
     let mut out = Vec::new();
     for item in v["results"].as_array().into_iter().flatten() {
-        let feed = item["feedUrl"].as_str().unwrap_or("");
-        if feed.is_empty() {
+        let feed = item["feedUrl"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                item["collectionId"]
+                    .as_i64()
+                    .map(|cid| format!("https://podcasts.apple.com/podcast/id{cid}"))
+            });
+        let Some(feed) = feed else {
             continue;
-        }
-        let kind = if is_xyzfm(feed) { "xiaoyuzhou" } else { "podcast" };
+        };
+        let kind = if is_xyzfm(&feed) { "xiaoyuzhou" } else { "podcast" };
         out.push(Show {
-            id: short_hash(feed, 16),
+            id: short_hash(&feed, 16),
             kind: kind.into(),
             title: item["collectionName"].as_str().unwrap_or("Untitled").into(),
             author: item["artistName"].as_str().map(str::to_string),
@@ -152,11 +300,12 @@ async fn search_apple_podcasts(term: &str, country: &str) -> Result<Vec<Show>> {
                 .as_str()
                 .or(item["artworkUrl100"].as_str())
                 .map(str::to_string),
-            feed_url: feed.into(),
+            feed_url: feed,
             link: item["collectionViewUrl"].as_str().map(str::to_string),
             description: None,
             updated_at: now_ms(),
             episode_count: 0,
+            new_count: 0,
         });
     }
     Ok(out)
@@ -223,6 +372,7 @@ fn collect_youtube_channels(v: &serde_json::Value, out: &mut Vec<Show>, max: usi
                             description: Some("YouTube 频道".into()),
                             updated_at: now_ms(),
                             episode_count: 0,
+                            new_count: 0,
                         });
                     }
                 }
@@ -273,6 +423,159 @@ pub async fn refresh_with_title(feed_url: &str, kind: &str, title: &str) -> Resu
     fetch_rss(feed_url, kind).await
 }
 
+/// 带 http→https 升级与 403/406 AppleCoreMedia UA 重试的 feed 拉取。
+async fn fetch_feed_text(feed_url: &str) -> Result<(String, String)> {
+    match net::get_text(feed_url).await {
+        Ok(body) => Ok((feed_url.to_string(), body)),
+        Err(first_err) => {
+            let msg = first_err.to_string();
+            // 403 / 406 常见于 UA 限制：改用 AppleCoreMedia 播客客户端 UA 再试
+            if msg.contains("403") || msg.contains("406") {
+                if let Ok(resp) = net::client()
+                    .get(feed_url)
+                    .header(
+                        "User-Agent",
+                        "AppleCoreMedia/1.0.0.21A329 (iPhone; U; CPU OS 17_0 like Mac OS X)",
+                    )
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(text) = resp.text().await {
+                            return Ok((feed_url.to_string(), text));
+                        }
+                    }
+                }
+            }
+            // http:// 失败时尝试升级 https://
+            if let Some(rest) = feed_url.strip_prefix("http://") {
+                let https = format!("https://{rest}");
+                if let Ok(body) = net::get_text(&https).await {
+                    return Ok((https, body));
+                }
+            }
+            Err(first_err)
+        }
+    }
+}
+
+/// 从网页 HTML 里探测 `<link rel="alternate" type="application/rss+xml|atom+xml" href="...">`（兼容属性反序）。
+fn discover_rss_in_html(html: &str, base_url: &str) -> Option<String> {
+    static LINK_RE: once_cell::sync::Lazy<Regex> =
+        once_cell::sync::Lazy::new(|| Regex::new(r"(?is)<link\b[^>]*>").unwrap());
+    static HREF_RE: once_cell::sync::Lazy<Regex> =
+        once_cell::sync::Lazy::new(|| Regex::new(r#"(?i)href\s*=\s*["']([^"']+)["']"#).unwrap());
+    let base = reqwest::Url::parse(base_url).ok();
+    for m in LINK_RE.find_iter(html) {
+        let tag = m.as_str();
+        let lower = tag.to_ascii_lowercase();
+        if !(lower.contains("application/rss+xml") || lower.contains("application/atom+xml")) {
+            continue;
+        }
+        if let Some(cap) = HREF_RE.captures(tag) {
+            let raw = cap[1].trim();
+            if raw.is_empty() {
+                continue;
+            }
+            if let Some(b) = &base {
+                if let Ok(joined) = b.join(raw) {
+                    return Some(joined.to_string());
+                }
+            }
+            if raw.starts_with("http://") || raw.starts_with("https://") {
+                return Some(raw.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 当严格 XML 解析失败时清洗常见脏字符、HTML 实体与裸 `&`（保留 CDATA 块内原文）。
+pub fn sanitize_xml_for_fallback(raw: &str) -> String {
+    let stripped = raw.trim_start_matches('\u{feff}');
+    let mut clean_ctrl = String::with_capacity(stripped.len());
+    for ch in stripped.chars() {
+        let c = ch as u32;
+        if c == 0x09 || c == 0x0A || c == 0x0D || (c >= 0x20 && c != 0x7F && c != 0xFFFE && c != 0xFFFF) {
+            clean_ctrl.push(ch);
+        }
+    }
+    let mut out = String::with_capacity(clean_ctrl.len() + 64);
+    let mut rest = clean_ctrl.as_str();
+    while !rest.is_empty() {
+        if let Some(start) = rest.find("<![CDATA[") {
+            escape_segment(&rest[..start], &mut out);
+            let after_open = &rest[start..];
+            if let Some(end) = after_open.find("]]>") {
+                out.push_str(&after_open[..end + 3]);
+                rest = &after_open[end + 3..];
+            } else {
+                out.push_str(after_open);
+                break;
+            }
+        } else {
+            escape_segment(rest, &mut out);
+            break;
+        }
+    }
+    out
+}
+
+fn escape_segment(seg: &str, out: &mut String) {
+    const HTML_ENTITIES: &[(&str, &str)] = &[
+        ("nbsp", " "),
+        ("mdash", "—"),
+        ("ndash", "–"),
+        ("rsquo", "’"),
+        ("lsquo", "‘"),
+        ("rdquo", "”"),
+        ("ldquo", "“"),
+        ("hellip", "…"),
+        ("copy", "©"),
+        ("reg", "®"),
+        ("trade", "™"),
+        ("bull", "•"),
+        ("middot", "·"),
+        ("laquo", "«"),
+        ("raquo", "»"),
+    ];
+    let bytes = seg.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let tail = &seg[i + 1..];
+            if let Some(semi) = tail.find(';').filter(|&p| p > 0 && p <= 12) {
+                let ent = &tail[..semi];
+                if matches!(ent, "amp" | "lt" | "gt" | "quot" | "apos")
+                    || (ent.starts_with('#')
+                        && ent.len() >= 2
+                        && (ent[1..].chars().all(|c| c.is_ascii_digit())
+                            || (ent[1..].starts_with(['x', 'X'])
+                                && ent.len() >= 3
+                                && ent[2..].chars().all(|c| c.is_ascii_hexdigit()))))
+                {
+                    out.push('&');
+                    out.push_str(ent);
+                    out.push(';');
+                    i += semi + 2;
+                    continue;
+                }
+                if let Some((_, repl)) = HTML_ENTITIES.iter().find(|(k, _)| *k == ent) {
+                    out.push_str(repl);
+                    i += semi + 2;
+                    continue;
+                }
+            }
+            out.push_str("&amp;");
+            i += 1;
+        } else {
+            let ch = seg[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+}
+
 async fn fetch_rss(feed_url: &str, kind_hint: &str) -> Result<Resolved> {
     // feed.xyzfm.space 常被 IP ACL 302 到 200 HTML；改走节目页 / iTunes / 精读。
     if is_xyzfm(feed_url) {
@@ -281,14 +584,59 @@ async fn fetch_rss(feed_url: &str, kind_hint: &str) -> Result<Resolved> {
         }
         return xyz_slug_or_title(feed_url, "").await;
     }
-    let xml = net::get_text(feed_url).await?;
+    let (actual_url, xml) = match fetch_feed_text(feed_url).await {
+        Ok(pair) => pair,
+        Err(err) => {
+            // YouTube UULF 播放列表偶发空/404：自动降级为 channel_id=UC...
+            if let Some(rest) = feed_url.split("playlist_id=UULF").nth(1) {
+                let id_tail: String = rest.chars().take(22).collect();
+                if id_tail.len() == 22 {
+                    let alt = format!("https://www.youtube.com/feeds/videos.xml?channel_id=UC{id_tail}");
+                    return Box::pin(fetch_rss(&alt, "youtube")).await;
+                }
+            }
+            return Err(err);
+        }
+    };
     if looks_like_html(&xml) {
+        if let Some(alt_feed) = discover_rss_in_html(&xml, &actual_url) {
+            if alt_feed != actual_url && alt_feed != feed_url {
+                return Box::pin(fetch_rss(&alt_feed, kind_hint)).await;
+            }
+        }
+        if let Some(pid) = preferred_xyz_pid(&xml) {
+            return xiaoyuzhou_show(&pid).await;
+        }
+        if let Some(aid) = Regex::new(r#"podcasts\.apple\.com/[^\s"'<>]*?id(\d{6,})"#)
+            .ok()
+            .and_then(|re| re.captures(&xml))
+            .map(|c| c[1].to_string())
+        {
+            if let Ok(feed) = itunes_feed_url(&aid).await {
+                if feed != actual_url {
+                    return Box::pin(fetch_rss(&feed, "podcast")).await;
+                }
+            }
+        }
         return Err(anyhow!(
             "源返回了网页而非 RSS（链接可能已失效或被 CDN 拦截）"
         ));
     }
-    let (mut show, episodes) = parse_feed(&xml, feed_url)?;
-    if kind_hint == "youtube" || feed_url.contains("youtube.com/feeds") {
+    let (mut show, episodes) = parse_feed(&xml, &actual_url)?;
+    if episodes.is_empty() {
+        if let Some(rest) = actual_url.split("playlist_id=UULF").nth(1) {
+            let id_tail: String = rest.chars().take(22).collect();
+            if id_tail.len() == 22 {
+                let alt = format!("https://www.youtube.com/feeds/videos.xml?channel_id=UC{id_tail}");
+                if let Ok(r) = Box::pin(fetch_rss(&alt, "youtube")).await {
+                    if !r.episodes.is_empty() {
+                        return Ok(r);
+                    }
+                }
+            }
+        }
+    }
+    if kind_hint == "youtube" || actual_url.contains("youtube.com/feeds") {
         show.kind = "youtube".into();
     } else if kind_hint == "xiaoyuzhou" {
         show.kind = "xiaoyuzhou".into();
@@ -306,7 +654,19 @@ fn parse_feed(xml: &str, feed_url: &str) -> Result<(Show, Vec<Episode>)> {
     if looks_like_html(xml) {
         return Err(anyhow!("RSS 解析失败: 源返回了网页而非 XML"));
     }
-    let doc = Document::parse(xml).map_err(|e| anyhow!("RSS 解析失败: {e}"))?;
+    let opts = roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    let sanitized;
+    let doc = match Document::parse_with_options(xml, opts) {
+        Ok(d) => d,
+        Err(first_err) => {
+            sanitized = sanitize_xml_for_fallback(xml);
+            Document::parse_with_options(&sanitized, opts)
+                .map_err(|_| anyhow!("RSS 解析失败: {first_err}"))?
+        }
+    };
     let root = doc.root_element();
 
     // Atom (YouTube)
@@ -382,6 +742,7 @@ fn parse_feed(xml: &str, feed_url: &str) -> Result<(Show, Vec<Episode>)> {
         description: text_child(channel, "description"),
         updated_at: now_ms(),
         episode_count: 0,
+        new_count: 0,
     };
     Ok((show, episodes))
 }
@@ -451,6 +812,7 @@ fn parse_atom(doc: &Document, feed_url: &str) -> Result<(Show, Vec<Episode>)> {
         description: None,
         updated_at: now_ms(),
         episode_count: 0,
+        new_count: 0,
     };
     Ok((show, episodes))
 }
@@ -487,6 +849,7 @@ async fn xiaoyuzhou_show(pid: &str) -> Result<Resolved> {
             description: None,
             updated_at: now_ms(),
             episode_count: 0,
+            new_count: 0,
         },
         vec![],
     );
@@ -857,6 +1220,7 @@ async fn itunes_episode_catalog(title: &str, feed_hint: &str) -> Option<Resolved
         description: None,
         updated_at: now_ms(),
         episode_count: declared,
+        new_count: 0,
     };
     Some(if declared > episodes.len() as i64 {
         Resolved::partial(show, episodes)
@@ -948,6 +1312,7 @@ fn xiaoyuzhou_from_next_data(html: &str, page: &str) -> Result<Resolved> {
         description: p["description"].as_str().map(str::to_string),
         updated_at: now_ms(),
         episode_count: declared,
+        new_count: 0,
     };
     Ok(if partial {
         Resolved::partial(show, episodes)
@@ -1397,8 +1762,256 @@ async fn itunes_feed_url(id: &str) -> Result<String> {
         .as_array()
         .and_then(|a| a.first())
         .and_then(|r| r["feedUrl"].as_str())
+        .filter(|s| !s.is_empty())
         .map(str::to_string)
         .ok_or_else(|| anyhow!("找不到 Apple Podcasts 的 RSS"))
+}
+
+/// 当 Apple lookup 不提供 feedUrl 时，直接通过 collectionId 拉取 Apple 单集目录（最多 200 期）。
+async fn itunes_episode_catalog_by_id(cid: &str) -> Option<Resolved> {
+    let url = format!("https://itunes.apple.com/lookup?id={cid}&entity=podcastEpisode&limit=200");
+    let body = net::get_text(&url).await.ok()?;
+    let v: serde_json::Value = serde_json::from_str(&body).ok()?;
+    let results = v["results"].as_array()?;
+    let head = results.first()?;
+    let feed = head["feedUrl"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("https://podcasts.apple.com/podcast/id{cid}"));
+    let show_title = head["collectionName"].as_str().unwrap_or("Apple 播客").to_string();
+    let author = head["artistName"].as_str().map(str::to_string);
+    let cover = head["artworkUrl600"]
+        .as_str()
+        .or_else(|| head["artworkUrl100"].as_str())
+        .map(str::to_string);
+    let track_count = head["trackCount"].as_i64().unwrap_or(0);
+    let show_id = short_hash(&feed, 16);
+    let mut episodes = Vec::new();
+    for e in results.iter().skip(1) {
+        if e["kind"].as_str() != Some("podcast-episode") {
+            continue;
+        }
+        let audio = e["episodeUrl"]
+            .as_str()
+            .or_else(|| e["previewUrl"].as_str())
+            .filter(|u| !u.is_empty())
+            .map(shared::canonical_audio_url);
+        let Some(raw_guid) = e["episodeGuid"]
+            .as_str()
+            .map(str::to_string)
+            .filter(|g| !g.is_empty())
+            .or_else(|| e["trackId"].as_i64().map(|id| id.to_string()))
+        else {
+            continue;
+        };
+        let guid = raw_guid
+            .strip_suffix(".html")
+            .or_else(|| raw_guid.strip_suffix(".htm"))
+            .unwrap_or(&raw_guid)
+            .to_string();
+        episodes.push(Episode {
+            id: short_hash(&format!("{show_id}|{guid}"), 20),
+            show_id: show_id.clone(),
+            guid,
+            title: e["trackName"].as_str().unwrap_or("未命名单集").to_string(),
+            published: e["releaseDate"].as_str().and_then(parse_any_date),
+            duration: e["trackTimeMillis"].as_f64().map(|ms| ms / 1000.0),
+            audio_url: audio,
+            video_id: None,
+            link: e["trackViewUrl"].as_str().map(str::to_string),
+            cover: e["artworkUrl600"]
+                .as_str()
+                .or_else(|| e["artworkUrl160"].as_str())
+                .map(str::to_string),
+            notes: e["description"]
+                .as_str()
+                .or_else(|| e["shortDescription"].as_str())
+                .map(str::to_string),
+            transcript_url: None,
+            transcript_type: None,
+            deep: false,
+            progress: 0.0,
+            has_transcript: false,
+            show_title: Some(show_title.clone()),
+        });
+    }
+    if episodes.is_empty() {
+        return None;
+    }
+    episodes.sort_by(|a, b| b.published.cmp(&a.published));
+    let declared = track_count.max(episodes.len() as i64);
+    let show = Show {
+        id: show_id,
+        kind: if is_xyzfm(&feed) {
+            "xiaoyuzhou".into()
+        } else {
+            "podcast".into()
+        },
+        title: show_title,
+        author,
+        cover,
+        feed_url: feed.clone(),
+        link: Some(feed),
+        description: None,
+        updated_at: now_ms(),
+        episode_count: declared,
+        new_count: 0,
+    };
+    Some(if declared > episodes.len() as i64 {
+        Resolved::partial(show, episodes)
+    } else {
+        Resolved::full(show, episodes)
+    })
+}
+
+/// 分页拉取 YouTube 频道更早的长视频单集（优先 UULF 跳过 Shorts，失败回退 `/videos`）。
+pub async fn load_more_youtube_episodes(
+    data: &std::path::Path,
+    show: &Show,
+    existing_vids: &std::collections::HashSet<String>,
+    count: usize,
+) -> Result<(Vec<Episode>, bool)> {
+    let uc = Regex::new(r"UC[\w-]{22}")
+        .ok()
+        .and_then(|re| {
+            re.find(&show.feed_url)
+                .or_else(|| show.link.as_deref().and_then(|l| re.find(l)))
+                .map(|m| m.as_str().to_string())
+        })
+        .ok_or_else(|| anyhow!("该节目不是标准的 YouTube 频道，无法加载更早视频"))?;
+    let bin = crate::ytdlp::ensure_ytdlp(data).await?;
+    crate::ytdlp::warm_ytdlp(&bin).await;
+
+    let want = count.clamp(10, 100);
+    let start = existing_vids.len() + 1;
+    let end = start + want + 14;
+    let targets = [
+        format!("https://www.youtube.com/playlist?list=UULF{}", &uc[2..]),
+        format!("https://www.youtube.com/channel/{uc}/videos"),
+    ];
+
+    let mut entries_val: Option<Vec<serde_json::Value>> = None;
+    let mut last_err = anyhow!("无法加载更早的 YouTube 节目");
+    for target in &targets {
+        let res = crate::ytdlp::with_bot_fallback(|extra| {
+            let bin = bin.clone();
+            let target = target.clone();
+            async move {
+                let mut cmd = crate::ytdlp::ytdlp_command(&bin);
+                cmd.args([
+                    "--flat-playlist",
+                    "-J",
+                    "--no-warnings",
+                    "--playlist-start",
+                    &start.to_string(),
+                    "--playlist-end",
+                    &end.to_string(),
+                ])
+                .args(extra)
+                .arg(&target);
+                let out = tokio::time::timeout(std::time::Duration::from_secs(45), cmd.output())
+                    .await
+                    .map_err(|_| anyhow!("拉取频道历史视频超时"))??;
+                if !out.status.success() {
+                    let mut picker = crate::ytdlp::StderrPicker::default();
+                    for line in out.stderr.split(|&b| b == b'\n') {
+                        picker.push_bytes(line);
+                    }
+                    return Err(anyhow!("{}", picker.summary()));
+                }
+                let v: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+                Ok(v["entries"].as_array().cloned().unwrap_or_default())
+            }
+        })
+        .await;
+        match res {
+            Ok(list) if !list.is_empty() => {
+                entries_val = Some(list);
+                break;
+            }
+            Ok(_) => {
+                entries_val = Some(Vec::new());
+            }
+            Err(err) => last_err = err,
+        }
+    }
+
+    let entries = entries_val.ok_or(last_err)?;
+    let raw_len = entries.len();
+    let mut added = Vec::new();
+    let mut seen = existing_vids.clone();
+    for item in entries {
+        let Some(vid) = item["id"].as_str().filter(|s| s.len() == 11) else {
+            continue;
+        };
+        if !seen.insert(vid.to_string()) {
+            continue;
+        }
+        let title = item["title"].as_str().unwrap_or("").trim();
+        if title.is_empty()
+            || title == "[Private video]"
+            || title == "[Deleted video]"
+            || title == "[Unavailable video]"
+        {
+            continue;
+        }
+        let url = item["url"].as_str().unwrap_or("");
+        if url.contains("/shorts/") {
+            continue;
+        }
+        let dur = item["duration"].as_f64().filter(|d| *d > 0.0);
+        // 跳过极短的 Shorts 样式视频（若来自 /videos 且时长 ≤ 61s）
+        if dur.is_some_and(|d| d <= 61.0) && url.contains("shorts") {
+            continue;
+        }
+        let published = item["timestamp"]
+            .as_i64()
+            .map(|s| s * 1000)
+            .or_else(|| {
+                item["upload_date"].as_str().and_then(|d| {
+                    if d.len() == 8 {
+                        chrono::NaiveDate::parse_from_str(d, "%Y%m%d")
+                            .ok()
+                            .and_then(|nd| nd.and_hms_opt(0, 0, 0))
+                            .map(|ndt| ndt.and_utc().timestamp_millis())
+                    } else {
+                        None
+                    }
+                })
+            });
+        let cover = item["thumbnails"]
+            .as_array()
+            .and_then(|a| a.last())
+            .and_then(|t| t["url"].as_str())
+            .map(str::to_string)
+            .or_else(|| Some(format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg")));
+        let guid = format!("yt:video:{vid}");
+        added.push(Episode {
+            id: short_hash(&format!("{}|{guid}", show.id), 20),
+            show_id: show.id.clone(),
+            guid,
+            title: title.to_string(),
+            published,
+            duration: dur,
+            audio_url: None,
+            video_id: Some(vid.to_string()),
+            link: Some(format!("https://www.youtube.com/watch?v={vid}")),
+            cover,
+            notes: item["description"].as_str().map(str::to_string),
+            transcript_url: None,
+            transcript_type: None,
+            deep: false,
+            progress: 0.0,
+            has_transcript: false,
+            show_title: Some(show.title.clone()),
+        });
+        if added.len() >= want {
+            break;
+        }
+    }
+    let has_more = raw_len >= want;
+    Ok((added, has_more))
 }
 
 async fn youtube_channel_id(input: &str) -> Result<String> {
@@ -1814,6 +2427,7 @@ mod tests {
                 description: None,
                 updated_at: 0,
                 episode_count: 100,
+                new_count: 0,
             },
             vec![Episode {
                 guid: "e1".into(),
@@ -1834,6 +2448,7 @@ mod tests {
                 description: None,
                 updated_at: 0,
                 episode_count: 2,
+                new_count: 0,
             },
             vec![
                 Episode {

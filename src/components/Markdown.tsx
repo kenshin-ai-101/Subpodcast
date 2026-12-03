@@ -10,26 +10,62 @@ import { parseClock } from "../lib/format";
 import { tNow, useT } from "../lib/i18n";
 
 const INLINE =
-  /(\*\*[^*]+\*\*|`[^`]+`|\[\d{1,2}:\d{2}(?::\d{2})?\](?:\s*[-–~至]\s*\[\d{1,2}:\d{2}(?::\d{2})?\])?)/g;
+  /(\*\*[^*]+\*\*|`[^`]+`|\[E(\d+)(?:\s*@\s*(\d{1,2}:\d{2}(?::\d{2})?))?\]|\[\d{1,2}:\d{2}(?::\d{2})?\](?:\s*[-–~至]\s*\[\d{1,2}:\d{2}(?::\d{2})?\])?)/g;
 
 function inline(
   text: string,
   onSeek: (t: number) => void,
   key: string,
   onClip?: (start: number, end?: number) => void,
+  onCite?: (idx: number, sec?: number) => void,
 ): ReactNode[] {
-  return text.split(INLINE).map((part, i) => {
-    const k = `${key}-${i}`;
-    if (part.startsWith("**") && part.endsWith("**")) return <strong key={k}>{part.slice(2, -2)}</strong>;
-    if (part.startsWith("`") && part.endsWith("`")) return <code key={k}>{part.slice(1, -1)}</code>;
+  const parts: ReactNode[] = [];
+  let last = 0;
+  let seq = 0;
+  for (const m of text.matchAll(INLINE)) {
+    const start = m.index ?? 0;
+    if (start > last) parts.push(<Fragment key={`${key}-t${seq++}`}>{text.slice(last, start)}</Fragment>);
+    const part = m[0];
+    const k = `${key}-${seq++}`;
+    last = start + part.length;
+
+    if (part.startsWith("**") && part.endsWith("**")) {
+      parts.push(<strong key={k}>{part.slice(2, -2)}</strong>);
+      continue;
+    }
+    if (part.startsWith("`") && part.endsWith("`")) {
+      parts.push(<code key={k}>{part.slice(1, -1)}</code>);
+      continue;
+    }
+    const cite = part.match(/^\[E(\d+)(?:\s*@\s*(\d{1,2}:\d{2}(?::\d{2})?))?\]$/);
+    if (cite && onCite) {
+      const idx = Number(cite[1]);
+      const sec = cite[2] ? parseClock(cite[2]) ?? undefined : undefined;
+      parts.push(
+        <button
+          key={k}
+          type="button"
+          className="cite-pill"
+          title={cite[2] ? tNow("跳转到来源 E{n} · {t}", { n: idx, t: cite[2] }) : tNow("跳转到来源 E{n}", { n: idx })}
+          onClick={() => onCite(idx, sec)}
+        >
+          E{idx}
+          {cite[2] ? ` · ${cite[2]}` : ""}
+        </button>,
+      );
+      continue;
+    }
     const range = part.match(
       /^\[(\d{1,2}:\d{2}(?::\d{2})?)\]\s*[-–~至]\s*\[(\d{1,2}:\d{2}(?::\d{2})?)\]$/,
     );
     if (range) {
       const s1 = parseClock(range[1]);
       const s2 = parseClock(range[2]);
-      if (s1 == null) return <Fragment key={k}>{part}</Fragment>;
-      return (
+      if (s1 == null) {
+        parts.push(<Fragment key={k}>{part}</Fragment>);
+        continue;
+      }
+      parts.push(
         <span key={k} className="stamp-range">
           <button type="button" className="stamp" title={tNow("跳到这里播放")} onClick={() => onSeek(s1)}>
             {range[1]}
@@ -54,14 +90,18 @@ function inline(
               <Scissors size={11} />
             </button>
           )}
-        </span>
+        </span>,
       );
+      continue;
     }
     const stamp = part.match(/^\[(\d{1,2}:\d{2}(?::\d{2})?)\]$/);
     if (stamp) {
       const sec = parseClock(stamp[1]);
-      if (sec == null) return <Fragment key={k}>{part}</Fragment>;
-      return (
+      if (sec == null) {
+        parts.push(<Fragment key={k}>{part}</Fragment>);
+        continue;
+      }
+      parts.push(
         <span key={k} className="stamp-range">
           <button type="button" className="stamp" title={tNow("跳到这里播放")} onClick={() => onSeek(sec)}>
             {stamp[1]}
@@ -77,21 +117,26 @@ function inline(
               <Scissors size={11} />
             </button>
           )}
-        </span>
+        </span>,
       );
+      continue;
     }
-    return <Fragment key={k}>{part}</Fragment>;
-  });
+    parts.push(<Fragment key={k}>{part}</Fragment>);
+  }
+  if (last < text.length) parts.push(<Fragment key={`${key}-tail`}>{text.slice(last)}</Fragment>);
+  return parts;
 }
 
 export const Markdown = memo(function Markdown({
   text,
   onSeek,
   onClip,
+  onCite,
 }: {
   text: string;
   onSeek: (t: number) => void;
   onClip?: (start: number, end?: number) => void;
+  onCite?: (idx: number, sec?: number) => void;
 }) {
   useT();
   const blocks: ReactNode[] = [];
@@ -110,7 +155,7 @@ export const Markdown = memo(function Markdown({
           <thead>
             <tr>
               {head.map((c, j) => (
-                <th key={j}>{inline(c, onSeek, `${k}h${j}`, onClip)}</th>
+                <th key={j}>{inline(c, onSeek, `${k}h${j}`, onClip, onCite)}</th>
               ))}
             </tr>
           </thead>
@@ -118,7 +163,7 @@ export const Markdown = memo(function Markdown({
             {body.map((r, i) => (
               <tr key={i}>
                 {r.map((c, j) => (
-                  <td key={j}>{inline(c, onSeek, `${k}${i}-${j}`, onClip)}</td>
+                  <td key={j}>{inline(c, onSeek, `${k}${i}-${j}`, onClip, onCite)}</td>
                 ))}
               </tr>
             ))}
@@ -166,7 +211,7 @@ export const Markdown = memo(function Markdown({
       timeline &&= stamped;
       list.push(
         <li key={i} className={stamped ? "ts-item" : undefined}>
-          {inline(bullet[2], onSeek, `b${i}`, onClip)}
+          {inline(bullet[2], onSeek, `b${i}`, onClip, onCite)}
         </li>,
       );
       continue;
@@ -174,7 +219,7 @@ export const Markdown = memo(function Markdown({
     if (line.trim().startsWith(">")) {
       flush();
       blocks.push(
-        <blockquote key={i}>{inline(line.trim().replace(/^>\s*/, ""), onSeek, `q${i}`, onClip)}</blockquote>,
+        <blockquote key={i}>{inline(line.trim().replace(/^>\s*/, ""), onSeek, `q${i}`, onClip, onCite)}</blockquote>,
       );
       continue;
     }
@@ -183,15 +228,15 @@ export const Markdown = memo(function Markdown({
     if (heading) {
       blocks.push(
         heading[1].length <= 2 ? (
-          <h3 key={i}>{inline(heading[2], onSeek, `h${i}`, onClip)}</h3>
+          <h3 key={i}>{inline(heading[2], onSeek, `h${i}`, onClip, onCite)}</h3>
         ) : (
-          <h4 key={i}>{inline(heading[2], onSeek, `h${i}`, onClip)}</h4>
+          <h4 key={i}>{inline(heading[2], onSeek, `h${i}`, onClip, onCite)}</h4>
         ),
       );
     } else if (line.trim() === "---") {
       blocks.push(<hr key={i} />);
     } else if (line.trim()) {
-      blocks.push(<p key={i}>{inline(line, onSeek, `p${i}`, onClip)}</p>);
+      blocks.push(<p key={i}>{inline(line, onSeek, `p${i}`, onClip, onCite)}</p>);
     }
   }
   flush();
