@@ -17,6 +17,19 @@ export type CoverTemplateId =
   | "cinema"
   | "minimal";
 export type CoverAspect = "9:16" | "16:9" | "3:4" | "1:1";
+export type CoverSlotId = "kicker" | "title" | "sub" | "footer";
+export interface CoverOffset {
+  dx: number;
+  dy: number;
+}
+export type CoverOffsets = Partial<Record<CoverSlotId, CoverOffset>>;
+export interface CoverBox {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+export type CoverBoxes = Partial<Record<CoverSlotId, CoverBox>>;
 
 export interface CoverConfig {
   template: CoverTemplateId;
@@ -33,6 +46,7 @@ export interface CoverConfig {
   font?: CoverFontId;
   titleScale?: number;
   tracking?: number;
+  offsets?: CoverOffsets;
 }
 
 const inkOn = (hex: string) => {
@@ -309,6 +323,23 @@ function fitTitle(
   max: number,
   min: number,
 ): { size: number; rows: RichToken[][] } {
+  // 支持显式换行符 \n：逐行独立排布，不把手动换行揉成一行
+  if (/[\r\n]/.test(text)) {
+    const manual = text
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (manual.length > 0) {
+      const cap = Math.max(lines, manual.length);
+      for (let size = max; size >= min; size -= 2) {
+        g.font = font(size);
+        const rows = manual.flatMap((ln) => wrapRichLines(g, ln, maxW, cap));
+        if (rows.length <= cap) return { size, rows };
+      }
+      g.font = font(min);
+      return { size: min, rows: manual.flatMap((ln) => wrapRichLines(g, ln, maxW, cap)).slice(0, cap) };
+    }
+  }
   const phrases: string[] = [];
   let cur = "";
   let depth = 0;
@@ -429,13 +460,42 @@ export function subjectCenterX(img: HTMLImageElement, cropBottom = 0): number {
   return res;
 }
 
-export async function renderCoverCanvas(config: CoverConfig): Promise<HTMLCanvasElement> {
+export async function renderCoverWithLayout(
+  config: CoverConfig,
+): Promise<{ canvas: HTMLCanvasElement; boxes: CoverBoxes }> {
   const { width: W, height: H } = coverDimensions(config.aspect);
   const c = document.createElement("canvas");
   c.width = W;
   c.height = H;
   const g = c.getContext("2d")!;
   g.textBaseline = "alphabetic";
+  const boxes: CoverBoxes = {};
+  const offsets = config.offsets ?? {};
+  const slotShift = (slot: CoverSlotId) => {
+    const o = offsets[slot];
+    if (!o) return { ox: 0, oy: 0 };
+    return {
+      ox: Math.max(-0.45, Math.min(0.45, o.dx || 0)) * W,
+      oy: Math.max(-0.45, Math.min(0.45, o.dy || 0)) * H,
+    };
+  };
+  const withSlot = (
+    slot: CoverSlotId,
+    box: { x: number; y: number; w: number; h: number },
+    draw: () => void,
+  ) => {
+    const { ox, oy } = slotShift(slot);
+    boxes[slot] = {
+      x: Math.max(0, Math.min(1, (box.x + ox) / W)),
+      y: Math.max(0, Math.min(1, (box.y + oy) / H)),
+      w: Math.max(0.05, Math.min(1, box.w / W)),
+      h: Math.max(0.03, Math.min(1, box.h / H)),
+    };
+    g.save();
+    if (ox || oy) g.translate(ox, oy);
+    draw();
+    g.restore();
+  };
   const img = await loadImageSafe(config.backdropUrl);
   const face = config.font ?? "";
   const faceReady = await ensureFont(
@@ -491,16 +551,19 @@ export async function renderCoverCanvas(config: CoverConfig): Promise<HTMLCanvas
   const footer = (color: string, y: number, align: "center" | "left" = "center") => {
     const text = [brand, !brand ? config.showName : ""].filter(Boolean).join(" · ");
     if (!text) return;
-    g.font = `600 ${Math.round(28 * u)}px ${TF(SANS)}`;
-    g.fillStyle = color;
-    g.save();
-    if (color.startsWith("rgba(255")) {
-      g.shadowColor = "rgba(0,0,0,0.6)";
-      g.shadowBlur = 8 * u;
-    }
+    const fSize = Math.round(28 * u);
+    g.font = `600 ${fSize}px ${TF(SANS)}`;
     const tw = g.measureText(text).width;
-    g.fillText(text, align === "center" ? (W - tw) / 2 : padX, y);
-    g.restore();
+    const fx = align === "center" ? (W - tw) / 2 : padX;
+    withSlot("footer", { x: fx - 12 * u, y: y - fSize * 1.1, w: tw + 24 * u, h: fSize * 1.5 }, () => {
+      g.font = `600 ${fSize}px ${TF(SANS)}`;
+      g.fillStyle = color;
+      if (color.startsWith("rgba(255")) {
+        g.shadowColor = "rgba(0,0,0,0.6)";
+        g.shadowBlur = 8 * u;
+      }
+      g.fillText(text, fx, y);
+    });
   };
   const subLines = (font: string, width: number) => {
     g.font = font;
@@ -541,26 +604,43 @@ export async function renderCoverCanvas(config: CoverConfig): Promise<HTMLCanvas
     const areaH = (land ? H : H - ph) - Math.round(90 * u);
     let y = areaTop + Math.max(Math.round(50 * u), Math.round((areaH - blockH) / 2));
     if (kicker) {
-      pill(g, kicker, left, y, Math.round(28 * u), HOT("#ffd23f"), inkOn(HOT("#ffd23f")), "left", TF(SANS));
+      const kh = Math.round(28 * u * 1.9);
+      withSlot("kicker", { x: left, y, w: Math.min(width, W * 0.55), h: kh }, () => {
+        pill(g, kicker, left, y, Math.round(28 * u), HOT("#ffd23f"), inkOn(HOT("#ffd23f")), "left", TF(SANS));
+      });
       y += Math.round(84 * u);
     }
-    g.font = `700 ${size}px ${TF(SANS)}`;
-    rows.forEach((r) => {
-      y += Math.round(size * 1.22);
-      drawHeavyLine(g, r, left, y, size, "#ffffff", HOT("#ffd23f"));
+    const titleStartY = y;
+    const titleH = rows.length * Math.round(size * 1.22);
+    withSlot("title", { x: left, y: titleStartY, w: width, h: titleH }, () => {
+      g.font = `700 ${size}px ${TF(SANS)}`;
+      let ty = titleStartY;
+      rows.forEach((r) => {
+        ty += Math.round(size * 1.22);
+        drawHeavyLine(g, r, left, ty, size, "#ffffff", HOT("#ffd23f"));
+      });
     });
+    y += titleH;
     const sl = subLines(`600 ${Math.round(40 * u)}px ${TF(SANS)}`, width);
-    y += Math.round(28 * u);
-    g.fillStyle = "rgba(255,255,255,0.86)";
-    sl.forEach((l) => {
-      y += Math.round(56 * u);
-      g.fillText(l, left, y);
-    });
+    if (sl.length) {
+      const subTop = y + Math.round(28 * u);
+      const subH = sl.length * Math.round(56 * u);
+      withSlot("sub", { x: left, y: subTop, w: width, h: subH }, () => {
+        let sy = subTop;
+        g.font = `600 ${Math.round(40 * u)}px ${TF(SANS)}`;
+        g.fillStyle = "rgba(255,255,255,0.86)";
+        sl.forEach((l) => {
+          sy += Math.round(56 * u);
+          g.fillText(l, left, sy);
+        });
+      });
+      y = subTop + subH;
+    }
     if (dur) {
       pill(g, dur, W - padX, Math.round(40 * u), Math.round(26 * u), "rgba(0,0,0,0.62)", "#fff", "right", TF(SANS));
     }
     footer("rgba(255,255,255,0.62)", H - Math.round(48 * u), land ? "left" : "center");
-    return c;
+    return { canvas: c, boxes };
   }
 
   if (tpl === "bold") {
@@ -574,36 +654,48 @@ export async function renderCoverCanvas(config: CoverConfig): Promise<HTMLCanvas
       Math.round((land ? 120 : 118) * u),
       Math.round(64 * u),
     );
-    g.font = `700 ${size}px ${TF(SANS)}`;
     const lh = Math.round(size * 1.18);
-    let y = Math.round(H * (land ? 0.52 : tall ? 0.64 : 0.6) - (rows.length * lh) / 2);
-    rows.forEach((r) => {
-      y += lh;
-      const w = measureRichLine(g, r, size, false);
-      drawHeavyLine(g, r, (W - w) / 2, y, size, "#ffffff", HOT("#ffe14d"), {
-        outline: "#111",
-        outlineW: size * 0.2,
+    const titleStartY = Math.round(H * (land ? 0.52 : tall ? 0.64 : 0.6) - (rows.length * lh) / 2);
+    withSlot("title", { x: padX, y: titleStartY, w: maxW, h: rows.length * lh }, () => {
+      g.font = `700 ${size}px ${TF(SANS)}`;
+      let ty = titleStartY;
+      rows.forEach((r) => {
+        ty += lh;
+        const w = measureRichLine(g, r, size, false);
+        drawHeavyLine(g, r, (W - w) / 2, ty, size, "#ffffff", HOT("#ffe14d"), {
+          outline: "#111",
+          outlineW: size * 0.2,
+        });
       });
     });
+    let y = titleStartY + rows.length * lh;
     const sl = subLines(`600 ${Math.round(44 * u)}px ${TF(SANS)}`, maxW);
     if (sl.length) {
-      y += Math.round(30 * u);
-      sl.forEach((l) => {
-        g.font = `600 ${Math.round(44 * u)}px ${TF(SANS)}`;
-        const w = g.measureText(l).width + 40 * u;
-        y += Math.round(72 * u);
-        g.fillStyle = "rgba(0,0,0,0.8)";
-        roundRect(g, (W - w) / 2, y - 52 * u, w, 68 * u, 10 * u);
-        g.fill();
-        g.fillStyle = "#fff";
-        g.fillText(l, (W - w) / 2 + 20 * u, y);
+      const subTop = y + Math.round(30 * u);
+      const subH = sl.length * Math.round(72 * u);
+      withSlot("sub", { x: padX, y: subTop, w: maxW, h: subH }, () => {
+        let sy = subTop;
+        sl.forEach((l) => {
+          g.font = `600 ${Math.round(44 * u)}px ${TF(SANS)}`;
+          const w = g.measureText(l).width + 40 * u;
+          sy += Math.round(72 * u);
+          g.fillStyle = "rgba(0,0,0,0.8)";
+          roundRect(g, (W - w) / 2, sy - 52 * u, w, 68 * u, 10 * u);
+          g.fill();
+          g.fillStyle = "#fff";
+          g.fillText(l, (W - w) / 2 + 20 * u, sy);
+        });
       });
+      y = subTop + subH;
     }
     if (kicker) {
-      pill(g, kicker, padX, Math.round(56 * u), Math.round(28 * u), "rgba(0,0,0,0.66)", HOT("#ffe14d"), "left", TF(SANS));
+      const ky = Math.round(56 * u);
+      withSlot("kicker", { x: padX, y: ky, w: maxW * 0.6, h: Math.round(28 * u * 1.9) }, () => {
+        pill(g, kicker, padX, ky, Math.round(28 * u), "rgba(0,0,0,0.66)", HOT("#ffe14d"), "left", TF(SANS));
+      });
     }
     footer("rgba(255,255,255,0.8)", H - Math.round(60 * u));
-    return c;
+    return { canvas: c, boxes };
   }
 
   if (tpl === "quote") {
@@ -640,34 +732,50 @@ export async function renderCoverCanvas(config: CoverConfig): Promise<HTMLCanvas
       g.restore();
     }
     if (!land) y += r * 2 + Math.round(60 * u);
-    g.font = `700 ${Math.round(160 * u)}px ${TF(SERIF)}`;
-    g.fillStyle = HOT("#d9480f");
-    g.fillText("“", left - 8 * u, y + Math.round(120 * u));
-    y += markH;
-    g.font = `700 ${size}px ${TF(SERIF)}`;
-    rows.forEach((row) => {
-      y += lh;
-      drawRichLine(g, row, left, y - lh * 0.2, size, "#18181b", HOT("#d9480f"));
+    const titleStartY = y;
+    withSlot("title", { x: left, y: titleStartY, w: width, h: markH + rows.length * lh }, () => {
+      g.font = `700 ${Math.round(160 * u)}px ${TF(SERIF)}`;
+      g.fillStyle = HOT("#d9480f");
+      g.fillText("“", left - 8 * u, titleStartY + Math.round(120 * u));
+      let ty = titleStartY + markH;
+      g.font = `700 ${size}px ${TF(SERIF)}`;
+      rows.forEach((row) => {
+        ty += lh;
+        drawRichLine(g, row, left, ty - lh * 0.2, size, "#18181b", HOT("#d9480f"));
+      });
     });
-    y += Math.round(30 * u);
-    g.font = `500 ${Math.round(38 * u)}px ${TF(SANS)}`;
-    g.fillStyle = "#44403c";
-    sl.forEach((l) => {
-      y += Math.round(54 * u);
-      g.fillText(l, left, y);
-    });
+    y = titleStartY + markH + rows.length * lh;
+    if (sl.length) {
+      const subTop = y + Math.round(30 * u);
+      withSlot("sub", { x: left, y: subTop, w: width, h: sl.length * Math.round(54 * u) }, () => {
+        let sy = subTop;
+        g.font = `500 ${Math.round(38 * u)}px ${TF(SANS)}`;
+        g.fillStyle = "#44403c";
+        sl.forEach((l) => {
+          sy += Math.round(54 * u);
+          g.fillText(l, left, sy);
+        });
+      });
+    }
     g.fillStyle = "rgba(24,24,27,0.16)";
     g.fillRect(left, H - Math.round(118 * u), Math.round(80 * u), Math.max(2, 3 * u));
-    g.font = `600 ${Math.round(30 * u)}px ${TF(SANS)}`;
-    g.fillStyle = "#3f3f46";
-    g.fillText(kicker, left, H - Math.round(70 * u));
+    if (kicker) {
+      withSlot("kicker", { x: left, y: H - Math.round(104 * u), w: width * 0.65, h: Math.round(44 * u) }, () => {
+        g.font = `600 ${Math.round(30 * u)}px ${TF(SANS)}`;
+        g.fillStyle = "#3f3f46";
+        g.fillText(kicker, left, H - Math.round(70 * u));
+      });
+    }
     if (brand) {
       g.font = `600 ${Math.round(28 * u)}px ${TF(SANS)}`;
-      g.fillStyle = "#57534e";
       const bw = g.measureText(brand).width;
-      g.fillText(brand, W - padX - bw, H - Math.round(70 * u));
+      withSlot("footer", { x: W - padX - bw, y: H - Math.round(102 * u), w: bw + 12 * u, h: Math.round(42 * u) }, () => {
+        g.font = `600 ${Math.round(28 * u)}px ${TF(SANS)}`;
+        g.fillStyle = "#57534e";
+        g.fillText(brand, W - padX - bw, H - Math.round(70 * u));
+      });
     }
-    return c;
+    return { canvas: c, boxes };
   }
 
   if (tpl === "magazine") {
@@ -680,10 +788,12 @@ export async function renderCoverCanvas(config: CoverConfig): Promise<HTMLCanvas
       pill(g, dur, W - padX, Math.round(44 * u), Math.round(26 * u), "rgba(18,18,22,0.72)", "#fff", "right", TF(SANS));
     }
     let y = ph + Math.round((land ? 40 : 64) * u);
-    g.font = `700 ${Math.round(30 * u)}px ${TF(SANS)}`;
-    g.fillStyle = HOT("#d9481a");
     if (kicker) {
-      g.fillText(kicker, padX, y);
+      withSlot("kicker", { x: padX, y: y - Math.round(34 * u), w: maxW * 0.7, h: Math.round(44 * u) }, () => {
+        g.font = `700 ${Math.round(30 * u)}px ${TF(SANS)}`;
+        g.fillStyle = HOT("#d9481a");
+        g.fillText(kicker, padX, y);
+      });
       y += Math.round(20 * u);
     }
     const { size, rows } = fit(
@@ -694,22 +804,34 @@ export async function renderCoverCanvas(config: CoverConfig): Promise<HTMLCanvas
       Math.round(82 * u),
       Math.round(52 * u),
     );
-    g.font = `700 ${size}px ${TF(SANS)}`;
-    rows.forEach((r) => {
-      y += Math.round(size * 1.24);
-      drawHeavyLine(g, r, padX, y, size, "#18181b", HOT("#d9481a"));
+    const titleStartY = y;
+    const titleH = rows.length * Math.round(size * 1.24);
+    withSlot("title", { x: padX, y: titleStartY, w: maxW, h: titleH }, () => {
+      g.font = `700 ${size}px ${TF(SANS)}`;
+      let ty = titleStartY;
+      rows.forEach((r) => {
+        ty += Math.round(size * 1.24);
+        drawHeavyLine(g, r, padX, ty, size, "#18181b", HOT("#d9481a"));
+      });
     });
+    y += titleH;
     const sl = subLines(`500 ${Math.round(38 * u)}px ${TF(SANS)}`, maxW);
-    y += Math.round(20 * u);
-    g.fillStyle = "#44403c";
-    sl.forEach((l) => {
-      y += Math.round(54 * u);
-      g.fillText(l, padX, y);
-    });
+    if (sl.length) {
+      const subTop = y + Math.round(20 * u);
+      withSlot("sub", { x: padX, y: subTop, w: maxW, h: sl.length * Math.round(54 * u) }, () => {
+        let sy = subTop;
+        g.font = `500 ${Math.round(38 * u)}px ${TF(SANS)}`;
+        g.fillStyle = "#44403c";
+        sl.forEach((l) => {
+          sy += Math.round(54 * u);
+          g.fillText(l, padX, sy);
+        });
+      });
+    }
     g.fillStyle = "#e6e0d6";
     g.fillRect(padX, H - Math.round(100 * u), maxW, Math.max(2, 2 * u));
     footer("#57534e", H - Math.round(54 * u), "left");
-    return c;
+    return { canvas: c, boxes };
   }
 
   if (tpl === "cinema") {
@@ -718,10 +840,15 @@ export async function renderCoverCanvas(config: CoverConfig): Promise<HTMLCanvas
     const fw = W - padX * 2;
     const fh = Math.round(land ? H * 0.52 : (fw * 9) / 16);
     const top = Math.round(land ? 96 * u : H * (tall ? 0.16 : 0.12));
-    g.font = `600 ${Math.round(28 * u)}px ${TF(SANS)}`;
-    g.fillStyle = "rgba(255,255,255,0.82)";
-    if (kicker) g.fillText(kicker, padX, top - 26 * u);
+    if (kicker) {
+      withSlot("kicker", { x: padX, y: top - Math.round(58 * u), w: fw * 0.6, h: Math.round(40 * u) }, () => {
+        g.font = `600 ${Math.round(28 * u)}px ${TF(SANS)}`;
+        g.fillStyle = "rgba(255,255,255,0.82)";
+        g.fillText(kicker, padX, top - 26 * u);
+      });
+    }
     if (dur) {
+      g.font = `600 ${Math.round(28 * u)}px ${TF(SANS)}`;
       const dw = g.measureText(dur).width;
       g.fillStyle = "#f5a623";
       g.fillText(dur, W - padX - dw, top - 26 * u);
@@ -740,22 +867,32 @@ export async function renderCoverCanvas(config: CoverConfig): Promise<HTMLCanvas
       rows.length * Math.round(size * 1.32) +
       (slPre.length ? Math.round(18 * u) + slPre.length * Math.round(54 * u) : 0);
     const below = H - (top + fh) - Math.round(100 * u);
-    let y = top + fh + Math.max(Math.round((land ? 20 : 50) * u), Math.round((below - blockH) / 2));
-    g.font = `700 ${size}px ${TF(SERIF)}`;
-    rows.forEach((r) => {
-      y += Math.round(size * 1.32);
-      const w = measureRichLine(g, r, size, false);
-      drawRichLine(g, r, (W - w) / 2, y, size, "#f5f2eb", HOT("#fbbf24"));
+    const titleStartY = top + fh + Math.max(Math.round((land ? 20 : 50) * u), Math.round((below - blockH) / 2));
+    const titleH = rows.length * Math.round(size * 1.32);
+    withSlot("title", { x: padX, y: titleStartY, w: fw, h: titleH }, () => {
+      g.font = `700 ${size}px ${TF(SERIF)}`;
+      let ty = titleStartY;
+      rows.forEach((r) => {
+        ty += Math.round(size * 1.32);
+        const w = measureRichLine(g, r, size, false);
+        drawRichLine(g, r, (W - w) / 2, ty, size, "#f5f2eb", HOT("#fbbf24"));
+      });
     });
     const sl = subLines(`500 ${Math.round(38 * u)}px ${TF(SANS)}`, fw);
-    y += Math.round(18 * u);
-    g.fillStyle = "rgba(245,242,235,0.88)";
-    sl.forEach((l) => {
-      y += Math.round(54 * u);
-      g.fillText(l, (W - g.measureText(l).width) / 2, y);
-    });
+    if (sl.length) {
+      const subTop = titleStartY + titleH + Math.round(18 * u);
+      withSlot("sub", { x: padX, y: subTop, w: fw, h: sl.length * Math.round(54 * u) }, () => {
+        let sy = subTop;
+        g.font = `500 ${Math.round(38 * u)}px ${TF(SANS)}`;
+        g.fillStyle = "rgba(245,242,235,0.88)";
+        sl.forEach((l) => {
+          sy += Math.round(54 * u);
+          g.fillText(l, (W - g.measureText(l).width) / 2, sy);
+        });
+      });
+    }
     footer("rgba(255,255,255,0.6)", H - Math.round(54 * u));
-    return c;
+    return { canvas: c, boxes };
   }
 
   if (tpl === "minimal") {
@@ -772,33 +909,44 @@ export async function renderCoverCanvas(config: CoverConfig): Promise<HTMLCanvas
     g.font = `600 ${size}px ${TF(SERIF)}`;
     const sl = subLines(`500 ${Math.round(36 * u)}px ${TF(SANS)}`, maxW);
     const lh = Math.round(size * 1.34);
-    let y =
+    const titleStartY =
       H -
       Math.round((brand || config.showName ? 130 : 90) * u) -
       rows.length * lh -
       sl.length * Math.round(52 * u);
-    g.shadowColor = "rgba(0,0,0,0.5)";
-    g.shadowBlur = 12 * u;
-    rows.forEach((r) => {
-      y += lh;
-      drawRichLine(g, r, padX, y, size, "#ffffff", HOT("#ffd27a"));
+    withSlot("title", { x: padX, y: titleStartY, w: maxW, h: rows.length * lh }, () => {
+      g.font = `600 ${size}px ${TF(SERIF)}`;
+      g.shadowColor = "rgba(0,0,0,0.5)";
+      g.shadowBlur = 12 * u;
+      let ty = titleStartY;
+      rows.forEach((r) => {
+        ty += lh;
+        drawRichLine(g, r, padX, ty, size, "#ffffff", HOT("#ffd27a"));
+      });
     });
-    g.font = `500 ${Math.round(36 * u)}px ${TF(SANS)}`;
-    g.fillStyle = "rgba(255,255,255,0.9)";
-    y += Math.round(10 * u);
-    sl.forEach((l) => {
-      y += Math.round(52 * u);
-      g.fillText(l, padX, y);
-    });
-    g.shadowColor = "transparent";
-    g.shadowBlur = 0;
+    if (sl.length) {
+      const subTop = titleStartY + rows.length * lh + Math.round(10 * u);
+      withSlot("sub", { x: padX, y: subTop, w: maxW, h: sl.length * Math.round(52 * u) }, () => {
+        g.font = `500 ${Math.round(36 * u)}px ${TF(SANS)}`;
+        g.fillStyle = "rgba(255,255,255,0.9)";
+        g.shadowColor = "rgba(0,0,0,0.5)";
+        g.shadowBlur = 12 * u;
+        let sy = subTop;
+        sl.forEach((l) => {
+          sy += Math.round(52 * u);
+          g.fillText(l, padX, sy);
+        });
+      });
+    }
     if (kicker) {
-      g.font = `600 ${Math.round(28 * u)}px ${TF(SANS)}`;
-      g.fillStyle = "rgba(255,255,255,0.88)";
-      g.fillText(kicker.toUpperCase(), padX, Math.round(80 * u));
+      withSlot("kicker", { x: padX, y: Math.round(46 * u), w: maxW * 0.65, h: Math.round(44 * u) }, () => {
+        g.font = `600 ${Math.round(28 * u)}px ${TF(SANS)}`;
+        g.fillStyle = "rgba(255,255,255,0.88)";
+        g.fillText(kicker.toUpperCase(), padX, Math.round(80 * u));
+      });
     }
     footer("rgba(255,255,255,0.78)", H - Math.round(56 * u), "left");
-    return c;
+    return { canvas: c, boxes };
   }
 
   // impact / marker default
@@ -807,7 +955,9 @@ export async function renderCoverCanvas(config: CoverConfig): Promise<HTMLCanvas
   shade(g, W, H * 0.38, H, "rgba(8,8,12,0)", "rgba(8,8,12,0.92)");
   const top = Math.round(56 * u);
   if (kicker) {
-    pill(g, kicker, padX, top, Math.round(28 * u), "rgba(18,18,22,0.74)", HOT("#ffd23f"), "left", TF(SANS));
+    withSlot("kicker", { x: padX, y: top, w: maxW * 0.6, h: Math.round(28 * u * 1.9) }, () => {
+      pill(g, kicker, padX, top, Math.round(28 * u), "rgba(18,18,22,0.74)", HOT("#ffd23f"), "left", TF(SANS));
+    });
   }
   if (dur) {
     pill(g, dur, W - padX, top, Math.round(28 * u), "rgba(18,18,22,0.74)", "#fff", "right", TF(SANS));
@@ -823,37 +973,48 @@ export async function renderCoverCanvas(config: CoverConfig): Promise<HTMLCanvas
   const sl = subLines(`600 ${Math.round(44 * u)}px ${TF(SANS)}`, maxW);
   const lh = Math.round(size * 1.26);
   const subH = sl.length ? sl.length * Math.round(60 * u) + Math.round(26 * u) : 0;
-  let y = H - Math.round((land ? 100 : tall ? 220 : 130) * u) - rows.length * lh - subH;
-  g.font = `700 ${size}px ${TF(SANS)}`;
-  g.shadowColor = "rgba(0,0,0,0.6)";
-  g.shadowBlur = 20 * u;
-  g.shadowOffsetY = 3 * u;
-  rows.forEach((r) => {
-    y += lh;
-    const w = measureRichLine(g, r, size, marker);
-    drawHeavyLine(
-      g,
-      r,
-      (W - w) / 2,
-      y,
-      size,
-      "#ffffff",
-      HOT("#ffd23f"),
-      marker ? { marker: HOT("#ffd23f"), markerInk: inkOn(HOT("#ffd23f")) } : {},
-    );
+  const titleStartY = H - Math.round((land ? 100 : tall ? 220 : 130) * u) - rows.length * lh - subH;
+  withSlot("title", { x: padX, y: titleStartY, w: maxW, h: rows.length * lh }, () => {
+    g.font = `700 ${size}px ${TF(SANS)}`;
+    g.shadowColor = "rgba(0,0,0,0.6)";
+    g.shadowBlur = 20 * u;
+    g.shadowOffsetY = 3 * u;
+    let ty = titleStartY;
+    rows.forEach((r) => {
+      ty += lh;
+      const w = measureRichLine(g, r, size, marker);
+      drawHeavyLine(
+        g,
+        r,
+        (W - w) / 2,
+        ty,
+        size,
+        "#ffffff",
+        HOT("#ffd23f"),
+        marker ? { marker: HOT("#ffd23f"), markerInk: inkOn(HOT("#ffd23f")) } : {},
+      );
+    });
   });
-  g.font = `600 ${Math.round(44 * u)}px ${TF(SANS)}`;
-  g.fillStyle = "rgba(255,255,255,0.94)";
-  g.shadowBlur = 12 * u;
-  g.shadowOffsetY = 2 * u;
-  y += Math.round(26 * u);
-  sl.forEach((l) => {
-    y += Math.round(60 * u);
-    g.fillText(l, (W - g.measureText(l).width) / 2, y);
-  });
-  g.shadowColor = "transparent";
-  g.shadowBlur = 0;
-  g.shadowOffsetY = 0;
+  if (sl.length) {
+    const subTop = titleStartY + rows.length * lh + Math.round(26 * u);
+    withSlot("sub", { x: padX, y: subTop, w: maxW, h: sl.length * Math.round(60 * u) }, () => {
+      g.font = `600 ${Math.round(44 * u)}px ${TF(SANS)}`;
+      g.fillStyle = "rgba(255,255,255,0.94)";
+      g.shadowColor = "rgba(0,0,0,0.6)";
+      g.shadowBlur = 12 * u;
+      g.shadowOffsetY = 2 * u;
+      let sy = subTop;
+      sl.forEach((l) => {
+        sy += Math.round(60 * u);
+        g.fillText(l, (W - g.measureText(l).width) / 2, sy);
+      });
+    });
+  }
   footer("rgba(255,255,255,0.75)", H - Math.round((land ? 40 : 70) * u));
-  return c;
+  return { canvas: c, boxes };
+}
+
+export async function renderCoverCanvas(config: CoverConfig): Promise<HTMLCanvasElement> {
+  const { canvas } = await renderCoverWithLayout(config);
+  return canvas;
 }

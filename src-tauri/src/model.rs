@@ -57,11 +57,33 @@ pub struct Episode {
     pub watched_override: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct WordTiming {
     pub s: f64,
     pub e: f64,
     pub w: String,
+    /// 对齐/识别置信度（0..=1，可选）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<f32>,
+    /// 该词在所属 `Segment.text` 中的 UTF-8 起始字节偏移（可选）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sb: Option<u32>,
+    /// 该词在所属 `Segment.text` 中的 UTF-8 结束字节偏移（可选）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eb: Option<u32>,
+}
+
+impl WordTiming {
+    pub fn plain(s: f64, e: f64, w: String) -> Self {
+        Self {
+            s,
+            e,
+            w,
+            score: None,
+            sb: None,
+            eb: None,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]

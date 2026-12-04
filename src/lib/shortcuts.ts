@@ -16,6 +16,7 @@ export type ActionId =
   | "nextLine"
   | "fullscreen"
   | "subtitleMode"
+  | "toggleStamps"
   | "subBigger"
   | "subSmaller"
   | "speedUp"
@@ -57,6 +58,7 @@ export const ACTIONS: ActionDef[] = [
   { id: "volumeDown", label: "调低音量", group: "播放", keys: ["Mod+ArrowDown", "-"] },
   { id: "fullscreen", label: "全屏看视频", group: "视频与字幕", keys: ["F"] },
   { id: "subtitleMode", label: "切换字幕：双语 / 中文 / 原文", group: "视频与字幕", keys: ["C"] },
+  { id: "toggleStamps", label: "显示 / 隐藏文中时间戳", group: "视频与字幕", keys: ["T"] },
   { id: "subBigger", label: "字幕变大", group: "视频与字幕", keys: ["Mod+="] },
   { id: "subSmaller", label: "字幕变小", group: "视频与字幕", keys: ["Mod+-"] },
   { id: "toggleSidebar", label: "显示 / 收起侧栏", group: "窗口", keys: ["Mod+B"], global: true },

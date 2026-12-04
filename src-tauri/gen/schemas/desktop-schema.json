@@ -519,6 +519,12 @@
           "markdownDescription": "Enables the export_opml command without any pre-configured scope."
         },
         {
+          "description": "Enables the export_pdf command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-export-pdf",
+          "markdownDescription": "Enables the export_pdf command without any pre-configured scope."
+        },
+        {
           "description": "Enables the extract_takeout_zip command without any pre-configured scope.",
           "type": "string",
           "const": "allow-extract-takeout-zip",
@@ -903,6 +909,18 @@
           "markdownDescription": "Enables the shadow_stop command without any pre-configured scope."
         },
         {
+          "description": "Enables the share_article command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-share-article",
+          "markdownDescription": "Enables the share_article command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the share_chapters command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-share-chapters",
+          "markdownDescription": "Enables the share_chapters command without any pre-configured scope."
+        },
+        {
           "description": "Enables the share_guide command without any pre-configured scope.",
           "type": "string",
           "const": "allow-share-guide",
@@ -919,6 +937,18 @@
           "type": "string",
           "const": "allow-share-translation",
           "markdownDescription": "Enables the share_translation command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the shared_article command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-shared-article",
+          "markdownDescription": "Enables the shared_article command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the shared_chapters command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-shared-chapters",
+          "markdownDescription": "Enables the shared_chapters command without any pre-configured scope."
         },
         {
           "description": "Enables the shared_exists command without any pre-configured scope.",
@@ -1317,6 +1347,12 @@
           "markdownDescription": "Denies the export_opml command without any pre-configured scope."
         },
         {
+          "description": "Denies the export_pdf command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-export-pdf",
+          "markdownDescription": "Denies the export_pdf command without any pre-configured scope."
+        },
+        {
           "description": "Denies the extract_takeout_zip command without any pre-configured scope.",
           "type": "string",
           "const": "deny-extract-takeout-zip",
@@ -1701,6 +1737,18 @@
           "markdownDescription": "Denies the shadow_stop command without any pre-configured scope."
         },
         {
+          "description": "Denies the share_article command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-share-article",
+          "markdownDescription": "Denies the share_article command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the share_chapters command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-share-chapters",
+          "markdownDescription": "Denies the share_chapters command without any pre-configured scope."
+        },
+        {
           "description": "Denies the share_guide command without any pre-configured scope.",
           "type": "string",
           "const": "deny-share-guide",
@@ -1717,6 +1765,18 @@
           "type": "string",
           "const": "deny-share-translation",
           "markdownDescription": "Denies the share_translation command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the shared_article command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-shared-article",
+          "markdownDescription": "Denies the shared_article command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the shared_chapters command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-shared-chapters",
+          "markdownDescription": "Denies the shared_chapters command without any pre-configured scope."
         },
         {
           "description": "Denies the shared_exists command without any pre-configured scope.",

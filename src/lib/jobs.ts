@@ -6,14 +6,28 @@
  */
 import { listen } from "@tauri-apps/api/event";
 import { create } from "zustand";
+import {
+  contextBlock,
+  loadEpisodeContext,
+  makeEpisodeContext,
+  PROMPT_VERSION,
+  translationSystem,
+  type EpisodeContext,
+} from "./ai";
 import { api, errText, type Episode, type Segment, type Transcript } from "./api";
 import { useAsrModels } from "./asrModels";
-import { tNow } from "./i18n";
+import { charBudgets, sentenceGroups, splitPieces } from "./cueSplit";
+import { resolveLocale, tNow } from "./i18n";
 import { agentUsable } from "./agents";
+import { parseLineProtocol, stripLeadingSpeakerDash } from "./lineProtocol";
+import { feedLiveSegments, finishLiveSession, stopLiveSession } from "./liveTranslate";
+import { clearPlaceholders, requestPlaceholders } from "./machinePlaceholder";
 import { type AiTask, resolveTaskModel, resolveTaskProvider } from "./modelResolve";
 import { loadDownloads } from "./offline";
 import { activeCloudAsr, type SubtitleMode } from "./settings";
 import { loadAlign } from "./timemap";
+import { batchCost, dueForPlaceholder, splitAtPlayhead } from "./translateQueue";
+import { fillFromMemory, loadMemory, putMany, saveMemory } from "./translationMemory";
 import { useStore } from "../store";
 
 export type OfficialState = "idle" | "searching" | "found" | "none" | "error";
@@ -32,6 +46,7 @@ const saveTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const ensuring = new Map<string, Promise<void>>();
 const loadingTranslations = new Map<string, Promise<void>>();
 const startingTranslations = new Set<string>();
+const activeAsrEpisodes = new Map<string, Episode>();
 
 function sleep(ms: number, signal?: AbortSignal) {
   return new Promise<void>((resolve, reject) => {
@@ -56,18 +71,10 @@ function toBatches(segments: readonly Segment[], items: (string | null)[], playh
     .map((seg, i) => (items[i] == null && seg.text.trim().length > 0 ? i : -1))
     .filter((i) => i >= 0);
   if (!missing.length) return [];
-  // 在播放头附近切一个 12 行微批，让首屏 1 秒内出译文，其余按 24 行高吞吐打包
-  let pivot = missing.findIndex((i) => segments[i]!.end >= playheadSec);
-  if (pivot < 0) pivot = 0;
-  const microStart = Math.max(0, pivot - 2);
-  const microIds = missing.slice(microStart, microStart + BATCH_FIRST);
-  const microSet = new Set(microIds);
-  const rest = missing.filter((id) => !microSet.has(id));
-  const out: Batch[] = [{ ids: microIds }];
-  for (let i = 0; i < rest.length; i += BATCH_MAIN) {
-    out.push({ ids: rest.slice(i, i + BATCH_MAIN) });
-  }
-  return out;
+  return splitAtPlayhead(segments, missing, playheadSec, {
+    firstSize: BATCH_FIRST,
+    mainSize: BATCH_MAIN,
+  }).map((ids) => ({ ids }));
 }
 
 function concurrencyLimits(engine: TranslateEngine): { start: number; max: number } {
@@ -162,6 +169,8 @@ async function ensureAsrListen() {
         live.sort((a, b) => a.start - b.start);
       }
       patch("asrProgress", episodeId, { ...cur, live });
+      const activeEp = activeAsrEpisodes.get(episodeId);
+      if (activeEp) feedLiveSegments(activeEp, live);
       return;
     }
     patch("asrProgress", episodeId, {
@@ -395,10 +404,16 @@ export async function loadTranslation(id: string, total: number) {
   return task;
 }
 
-/** 外语字幕就绪后先读本地 zh 翻译；已有 zh 翻译或原文模式不自动翻译，降低翻译 API 调用。 */
+/** 外语字幕就绪后先读本地 zh 翻译；已有 zh 翻译或原文模式不自动翻译，降低翻译 API 调用；机器字幕后台触发术语校对。 */
 export function autoTranslate(ep: Episode) {
   const t = useJobs.getState().transcripts[ep.id];
   if (!t?.segments.length) return;
+  // 机器字幕后台校对（含中文或原文模式单集；有指纹缓存，未变即跳过）
+  if (typeof window !== "undefined") {
+    void import("./proofreadJob")
+      .then((m) => m.maybeProofreadTranscript(ep, t))
+      .catch(() => {});
+  }
   if (!needsTranslation(t)) return;
   if (useStore.getState().settings.subtitleMode === "original") {
     void loadTranslation(ep.id, t.segments.length).catch(() => {});
@@ -444,9 +459,23 @@ export async function translateEpisode(ep: Episode, t: Transcript, force?: Trans
       ? t.segments.map(() => null)
       : [...job.items];
   const label: TranslateEngine = keepLabel ? job.engine! : engine;
+  const targetLang = resolveLocale(settings.uiLang) === "zh-TW" ? "zh-TW" : "zh-CN";
+  const tm = await loadMemory(ep.id, targetLang);
+  let tmDirty = false;
+  if (force == null || force === job.engine) {
+    const { filled } = fillFromMemory(t.segments, items, tm, {
+      acceptEngines: engine === "google" ? ["google", "llm", "shared"] : ["llm", "shared"],
+    });
+    if (filled > 0) {
+      patch("translations", ep.id, { items: [...items], running: false, engine: label, error: undefined });
+    }
+  }
   const playhead = useStore.getState().current?.id === ep.id ? useStore.getState().time : 0;
   const queue = toBatches(t.segments, items, playhead);
   if (!queue.length) {
+    if (hasZhTranslation(items)) {
+      await api.setBlob(ep.id, "zh", JSON.stringify(items)).catch(() => {});
+    }
     patch("translations", ep.id, { items, running: false, engine: label, error: undefined });
     return;
   }
@@ -461,6 +490,45 @@ export async function translateEpisode(ep: Episode, t: Transcript, force?: Trans
 
   const provider = resolveTaskProvider(settings, "translate");
   const translateModel = resolveTaskModel(settings, "translate", provider);
+  let epCtx: EpisodeContext | null = null;
+  if (engine === "llm" && provider && translateModel) {
+    epCtx = await loadEpisodeContext(ep.id);
+    if (!epCtx && t.segments.length >= 12) {
+      const askCtx = (system: string, user: string) =>
+        api.llmChat({
+          provider: provider.id,
+          baseUrl: provider.baseUrl,
+          model: translateModel,
+          protocol: provider.protocol,
+          stream: false,
+          jsonMode: true,
+          quick: true,
+          thinkingMode: "off",
+          messages: [
+            { role: "system", content: system },
+            { role: "user", content: user },
+          ],
+        });
+      void makeEpisodeContext(ep, t.segments, askCtx, targetLang)
+        .then((c) => {
+          if (c) epCtx = c;
+        })
+        .catch(() => {});
+    }
+  }
+
+  // LLM 翻译期间定期检查即将上屏且仍未译出的句，触发仅驻留内存的灰显机翻占位
+  const placeholderTimer =
+    engine === "llm" && typeof window !== "undefined"
+      ? window.setInterval(() => {
+          const st = useStore.getState();
+          if (st.current?.id !== ep.id || st.settings.subtitleMode === "original") return;
+          const curItems = useJobs.getState().translations[ep.id]?.items ?? items;
+          const due = dueForPlaceholder(t.segments, curItems, st.time, st.rate || 1);
+          if (due.length > 0) requestPlaceholders(ep.id, t.segments, due);
+        }, 900)
+      : null;
+
   const save = () => {
     globalThis.clearTimeout(saveTimers.get(ep.id));
     saveTimers.set(
@@ -478,7 +546,15 @@ export async function translateEpisode(ep: Episode, t: Transcript, force?: Trans
     const cur = useJobs.getState().translations[ep.id];
     if (!cur || signal.aborted) return;
     items = [...cur.items];
-    for (const [i, text] of got) items[i] = text;
+    const tmEntries: Array<{ src: string; tr: string; engine: string; quality: "fast"; version: number }> = [];
+    for (const [i, text] of got) {
+      items[i] = text;
+      const src = t.segments[i]?.text;
+      if (src && text.trim()) {
+        tmEntries.push({ src, tr: text, engine, quality: "fast", version: PROMPT_VERSION });
+      }
+    }
+    if (tmEntries.length && putMany(tm, tmEntries)) tmDirty = true;
     patch("translations", ep.id, { ...cur, items });
     save();
   };
@@ -490,7 +566,7 @@ export async function translateEpisode(ep: Episode, t: Transcript, force?: Trans
     queue.forEach((b, i) => {
       const at = t.segments[b.ids[0]]!.start;
       const end = t.segments[b.ids[b.ids.length - 1]!]!.end;
-      const cost = end < now ? (now - end) * 2 : Math.max(0, at - now);
+      const cost = batchCost(at, end, now);
       if (cost < bestCost) {
         bestCost = cost;
         best = i;
@@ -511,11 +587,89 @@ export async function translateEpisode(ep: Episode, t: Transcript, force?: Trans
       if (engine === "google") {
         const out = await api.translateTexts(b.ids.map((i) => t.segments[i]!.text));
         merge(new Map(b.ids.map((id, j) => [id, out[j] ?? ""])));
+      } else if (provider && translateModel) {
+        // 字幕 v3 整句流式快翻：‖ 拼整句 + 语速字符预算 + 字节稳定前缀缓存系统提示词 + id|text 协议
+        const groups = sentenceGroups(t.segments, b.ids);
+        const budgets = charBudgets(t.segments, b.ids);
+        const brief = contextBlock(epCtx, ep.showTitle ?? undefined, ep.title);
+        const allowed = new Set(groups.map((_, gi) => gi));
+        const body = groups
+          .map((g, gi) => {
+            const sumBudget = g.ids.reduce((acc, id) => acc + (budgets.get(id) ?? 0), 0);
+            const tag = sumBudget > 0 && g.ids.every((id) => budgets.has(id)) ? `[<=${sumBudget}字] ` : "";
+            return `${gi}|${tag}${g.text}`;
+          })
+          .join("\n");
+        const userMsg = brief ? `Episode Context:\n${brief}\n\nLines:\n${body}` : `Lines:\n${body}`;
+
+        const jobId = `tr-${ep.id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        let acc = "";
+        const emitted = new Set<number>();
+        const applyParsed = (raw: string, final: boolean) => {
+          const parsed = parseLineProtocol(raw, allowed, { final });
+          const delta = new Map<number, string>();
+          for (const [gi, text] of parsed) {
+            if (!final && emitted.has(gi)) continue;
+            emitted.add(gi);
+            const group = groups[gi]!;
+            const srcPieces = group.ids.map((id) => t.segments[id]!.text);
+            const pieces = splitPieces(text, srcPieces);
+            group.ids.forEach((id, pi) => {
+              const clean = stripLeadingSpeakerDash(pieces[pi] ?? "", srcPieces[pi]);
+              if (clean) delta.set(id, clean);
+            });
+          }
+          if (delta.size > 0) merge(delta);
+        };
+
+        let unlisten: (() => void) | undefined;
+        try {
+          if (typeof window !== "undefined") {
+            unlisten = await listen<{ requestId?: string; delta?: string }>("llm-delta", (ev) => {
+              if (signal.aborted || ev.payload.requestId !== jobId || !ev.payload.delta) return;
+              acc += ev.payload.delta;
+              if (acc.includes("\n")) applyParsed(acc, false);
+            });
+          }
+          const full = await api.llmChat({
+            provider: provider.id,
+            baseUrl: provider.baseUrl,
+            model: translateModel,
+            protocol: provider.protocol,
+            stream: Boolean(unlisten),
+            quick: true,
+            thinkingMode: "off",
+            jobId,
+            messages: [
+              { role: "system", content: translationSystem(targetLang, budgets.size > 0) },
+              { role: "user", content: userMsg },
+            ],
+          });
+          applyParsed(full || acc, true);
+        } finally {
+          unlisten?.();
+        }
+        // 若流式协议有漏行，回退 translateBatch 补齐本批余行
+        const curItems = useJobs.getState().translations[ep.id]?.items ?? items;
+        const leftover = b.ids.filter((id) => !curItems[id]?.trim());
+        if (leftover.length > 0 && !signal.aborted) {
+          const out = await api.translateBatch({
+            texts: leftover.map((i) => t.segments[i]!.text),
+            target: targetLang,
+            engine: "llm",
+            quality: settings.translateQuality,
+            provider: provider.id,
+            baseUrl: provider.baseUrl,
+            model: translateModel,
+            protocol: provider.protocol,
+          });
+          merge(new Map(leftover.map((id, j) => [id, out[j] ?? ""])));
+        }
       } else {
         const texts = b.ids.map((i) => t.segments[i]!.text);
         const out = await api.translateBatch({
           texts,
-          target: "zh-CN",
+          target: targetLang,
           engine: "llm",
           quality: settings.translateQuality,
           provider: provider?.id,
@@ -568,9 +722,16 @@ export async function translateEpisode(ep: Episode, t: Transcript, force?: Trans
     pump();
   });
 
+  if (placeholderTimer != null && typeof window !== "undefined") {
+    window.clearInterval(placeholderTimer);
+  }
+  clearPlaceholders(ep.id);
   controllers.delete(ep.id);
   globalThis.clearTimeout(saveTimers.get(ep.id));
   saveTimers.delete(ep.id);
+  if (tmDirty) {
+    await saveMemory(ep.id, tm, targetLang);
+  }
   const final = useJobs.getState().translations[ep.id];
   if (!final) return;
   if (hasZhTranslation(final.items)) {
@@ -589,12 +750,19 @@ export async function translateEpisode(ep: Episode, t: Transcript, force?: Trans
     countMissingTranslations(t.segments, final.items) === 0
   ) {
     void api
-      .shareTranslation(ep.id, engine, engine === "llm" ? translateModel : "")
+      .shareTranslation(
+        ep.id,
+        engine,
+        engine === "llm" ? translateModel : "",
+        engine === "llm" ? "fast" : undefined,
+        engine === "llm" ? PROMPT_VERSION : undefined,
+      )
       .catch(() => {});
   }
 }
 
 export function stopTranslation(id: string) {
+  clearPlaceholders(id);
   globalThis.clearTimeout(saveTimers.get(id));
   saveTimers.delete(id);
   controllers.get(id)?.abort();
@@ -738,6 +906,7 @@ export async function generateTranscript(ep: Episode, opts?: GenerateTranscriptO
   if (!ep.audioUrl && !ep.videoId) throw new Error(tNow("这集没有可识别的音频"));
 
   await ensureAsrListen();
+  activeAsrEpisodes.set(ep.id, ep);
   patch("asrRunning", ep.id, true);
   patch("asrError", ep.id, undefined);
   patch("asrProgress", ep.id, { stage: "download", progress: 0 });
@@ -777,10 +946,20 @@ export async function generateTranscript(ep: Episode, opts?: GenerateTranscriptO
         skipShared,
       });
     }
+    const carried = await finishLiveSession(ep, t);
     patch("transcripts", ep.id, t);
     patch("official", ep.id, "found");
     patch("transcriptUpdatedAt", ep.id, Date.now());
     forgetTranslation(ep.id);
+    if (hasZhTranslation(carried) && needsTranslation(t)) {
+      const carryEngine: TranslateEngine = settings.translateMode === "google" ? "google" : "llm";
+      patch("translations", ep.id, { items: carried, running: false, engine: carryEngine });
+      await api.setBlob(ep.id, "zh", JSON.stringify(carried)).catch(() => {});
+      void api.setBlob(ep.id, "zh-engine", carryEngine).catch(() => {});
+      if (countMissingTranslations(t.segments, carried) > 0 && settings.subtitleMode !== "original") {
+        void translateEpisode(ep, t).catch(() => {});
+      }
+    }
     patch("asrProgress", ep.id, { stage: "done", progress: 1 });
     // ASR 可能将播客音频写入 audio-cache/：刷新清单，并同步重置/载入当前集时间映射
     void loadDownloads();
@@ -790,16 +969,19 @@ export async function generateTranscript(ep: Episode, opts?: GenerateTranscriptO
     }
     autoTranslate(ep);
   } catch (e) {
+    stopLiveSession(ep.id);
     const msg = errText(e);
     patch("asrError", ep.id, msg);
     patch("asrProgress", ep.id, { stage: "error", progress: 0, message: msg });
     throw e;
   } finally {
+    activeAsrEpisodes.delete(ep.id);
     patch("asrRunning", ep.id, false);
   }
 }
 
 export async function cancelAsr(epId: string) {
+  stopLiveSession(epId);
   await api.cancelJob(epId);
 }
 

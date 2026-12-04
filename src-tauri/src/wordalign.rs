@@ -267,7 +267,18 @@ fn parse_words(body: &str, offset: f64) -> Result<Vec<WordTiming>> {
             }
             let s = offset + w["start"].as_f64()?;
             let e = offset + w["end"].as_f64().unwrap_or(0.0);
-            Some(WordTiming { s, e: e.max(s), w: text.to_string() })
+            let score = w["score"]
+                .as_f64()
+                .or_else(|| w["confidence"].as_f64())
+                .map(|v| v as f32);
+            Some(WordTiming {
+                s,
+                e: e.max(s),
+                w: text.to_string(),
+                score,
+                sb: None,
+                eb: None,
+            })
         })
         .collect())
 }
@@ -287,7 +298,7 @@ fn plausible(words: &[WordTiming]) -> bool {
     ordered && stuck * 2 < words.len() && words.last().is_some_and(|l| l.e > words[0].s)
 }
 
-/// 原文按句拆开，再把对齐器的词时间按字母骨架逐字符映射回每个分词：句子从首词开口到末词收声。
+/// 原文按句拆开，再把对齐器的词时间按字母骨架逐字符映射回每个分词：句子从首词开口到末词收声，并记录 UTF-8 字节区间 `sb`/`eb`。
 /// 对齐器的词与原文对不上（不同文本、乱码）时返回 None，调用方回落。
 fn sentences_from_words(text: &str, words: &[WordTiming]) -> Option<Vec<Segment>> {
     if !plausible(words) {
@@ -296,8 +307,8 @@ fn sentences_from_words(text: &str, words: &[WordTiming]) -> Option<Vec<Segment>
     // 对齐器的每个骨架字符 → 所属词下标
     let owner: Vec<usize> = words.iter().enumerate().flat_map(|(i, w)| std::iter::repeat(i).take(key(&w.w).len())).collect();
     let parts = crate::vad::split_sentences_abbrev_safe(text);
-    let toks: Vec<Vec<String>> = parts.iter().map(|p| tokens(p)).collect();
-    let text_keys: usize = toks.iter().flatten().map(|t| key(t).len()).sum();
+    let toks: Vec<Vec<(String, usize, usize)>> = parts.iter().map(|p| tokens_with_bytes(p)).collect();
+    let text_keys: usize = toks.iter().flatten().map(|(t, _, _)| key(t).len()).sum();
     // 同一段文字骨架长度应一致；允许 5% 出入（对齐器会丢弃或展开个别符号）
     if owner.is_empty() || text_keys.abs_diff(owner.len()) * 20 > text_keys.max(1) {
         return None;
@@ -307,19 +318,26 @@ fn sentences_from_words(text: &str, words: &[WordTiming]) -> Option<Vec<Segment>
     let mut out = Vec::with_capacity(parts.len());
     for (part, ptoks) in parts.into_iter().zip(toks) {
         let mut timed: Vec<WordTiming> = Vec::with_capacity(ptoks.len());
-        for tok in ptoks {
+        for (tok, sb, eb) in ptoks {
             let n = key(&tok).len();
-            let (s, e) = if n == 0 {
-                (last_end, last_end) // 纯标点：不占发声时间
+            let (s, e, score) = if n == 0 {
+                (last_end, last_end, None) // 纯标点：不占发声时间
             } else {
                 let (a, b) = (&words[at(pos)], &words[at(pos + n - 1)]);
-                (a.s, b.e.max(a.s))
+                (a.s, b.e.max(a.s), a.score)
             };
             pos += n;
             let s = s.max(last_start); // 对齐器偶尔让相邻词重叠：保持单调
             last_start = s;
             last_end = e.max(s);
-            timed.push(WordTiming { s, e: e.max(s + 0.02), w: tok });
+            timed.push(WordTiming {
+                s,
+                e: e.max(s + 0.02),
+                w: tok,
+                score,
+                sb: Some(sb as u32),
+                eb: Some(eb as u32),
+            });
         }
         let Some(first) = timed.iter().find(|w| !key(&w.w).is_empty()).or(timed.first()) else { continue };
         let start = first.s;
@@ -329,25 +347,29 @@ fn sentences_from_words(text: &str, words: &[WordTiming]) -> Option<Vec<Segment>
     (!out.is_empty()).then_some(out)
 }
 
-/// 句内分词：英文按空白，CJK 逐字（与字幕卡拉 OK 高亮的粒度一致）。
-fn tokens(sentence: &str) -> Vec<String> {
+/// 句内分词（附带 UTF-8 字节区间 `[sb, eb)`）：英文按空白，CJK 逐字（与字幕卡拉 OK 高亮的粒度一致）。
+fn tokens_with_bytes(sentence: &str) -> Vec<(String, usize, usize)> {
     let mut out = Vec::new();
     let mut buf = String::new();
-    for ch in sentence.chars() {
+    let mut buf_start = 0usize;
+    for (idx, ch) in sentence.char_indices() {
         let cjk = ('\u{2e80}'..='\u{9fff}').contains(&ch) || ('\u{f900}'..='\u{faff}').contains(&ch);
         if ch.is_whitespace() || cjk {
             if !buf.is_empty() {
-                out.push(std::mem::take(&mut buf));
+                out.push((std::mem::take(&mut buf), buf_start, idx));
             }
             if cjk {
-                out.push(ch.to_string());
+                out.push((ch.to_string(), idx, idx + ch.len_utf8()));
             }
         } else {
+            if buf.is_empty() {
+                buf_start = idx;
+            }
             buf.push(ch);
         }
     }
     if !buf.is_empty() {
-        out.push(buf);
+        out.push((buf, buf_start, sentence.len()));
     }
     out
 }
@@ -400,12 +422,63 @@ async fn time_with(al: Option<(PathBuf, PathBuf)>, work: &Path, text: &str, star
     out
 }
 
+/// 对已有句段做全集逐窗精对齐（≤ 90 s 一窗）：命中对齐模型时补全词级时间戳与字节区间，失败窗口保留原句。
+#[allow(dead_code)]
+pub async fn align_transcript_segments(
+    data: &Path,
+    work: &Path,
+    segments: &[Segment],
+    pcm: &[f32],
+) -> Vec<Segment> {
+    let Some((bin, aligner)) = aligner_in(data) else {
+        return segments.to_vec();
+    };
+    if segments.is_empty() || pcm.len() < 8_000 {
+        return segments.to_vec();
+    }
+    let total_secs = pcm.len() as f64 / 16_000.0;
+    let mut out = Vec::with_capacity(segments.len());
+    let mut i = 0usize;
+    while i < segments.len() {
+        let mut j = i;
+        while j + 1 < segments.len() && segments[j + 1].end - segments[i].start <= MAX_SECS {
+            j += 1;
+        }
+        let win = &segments[i..=j];
+        let ws = (win[0].start - 0.5).max(0.0);
+        let we = (win[win.len() - 1].end + 0.5).min(total_secs);
+        let a = (ws * 16_000.0) as usize;
+        let b = (we * 16_000.0) as usize;
+        let slice = &pcm[a.min(pcm.len())..b.min(pcm.len())];
+        let joined = win
+            .iter()
+            .map(|s| s.text.trim())
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let aligned = if slice.len() > 8_000 && !joined.is_empty() {
+            match align_text(&bin, &aligner, work, slice, &joined, ws).await {
+                Ok(words) => sentences_from_words(&joined, &words),
+                Err(e) => {
+                    eprintln!("[wordalign] {e:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        out.extend(aligned.unwrap_or_else(|| win.to_vec()));
+        i = j + 1;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn w(s: f64, e: f64, t: &str) -> WordTiming {
-        WordTiming { s, e, w: t.into() }
+        WordTiming::plain(s, e, t.into())
     }
 
     #[test]

@@ -139,7 +139,7 @@ export async function askChat(ep: Episode, history: ChatMessage[]) {
       thinkingMode: settings.thinkingMode,
       jobId,
       messages: [
-        { role: "system", content: qaSystem(ep.title, ep.showTitle ?? "", context, instruction) },
+        { role: "system", content: qaSystem(ep.title, ep.showTitle ?? "", context, instruction, ep.notes) },
         ...history.map((m) => ({ role: m.role, content: m.content })),
       ],
     });

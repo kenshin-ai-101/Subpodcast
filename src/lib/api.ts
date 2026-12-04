@@ -49,6 +49,9 @@ export interface WordTiming {
   s: number;
   e: number;
   w: string;
+  score?: number;
+  sb?: number;
+  eb?: number;
 }
 
 export interface Segment {
@@ -206,13 +209,46 @@ export const api = {
   sharedTranscript: (episodeId: string) =>
     invoke<Transcript | null>("shared_transcript", { episodeId }),
   sharedExists: (episodeIds: string[]) => invoke<string[]>("shared_exists", { episodeIds }),
-  shareTranslation: (episodeId: string, engine: string, model: string) =>
-    invoke<string>("share_translation", { episodeId, engine, model }),
+  shareTranslation: (
+    episodeId: string,
+    engine: string,
+    model: string,
+    tier?: "fast" | "refined",
+    promptVersion?: number,
+  ) =>
+    invoke<string>("share_translation", {
+      episodeId,
+      engine,
+      model,
+      tier: tier ?? null,
+      promptVersion: promptVersion ?? null,
+    }),
   sharePolished: (episodeId: string, model: string) =>
     invoke<string>("share_polished", { episodeId, model }),
   sharedGuide: (episodeId: string) => invoke<string | null>("shared_guide", { episodeId }),
   shareGuide: (episodeId: string, text: string, model: string) =>
     invoke<string>("share_guide", { episodeId, text, model }),
+  sharedArticle: (episodeId: string, lang?: string) =>
+    invoke<string | null>("shared_article", { episodeId, lang: lang ?? null }),
+  shareArticle: (episodeId: string, text: string, model: string, lang?: string) =>
+    invoke<string>("share_article", { episodeId, text, model, lang: lang ?? null }),
+  sharedChapters: (episodeId: string, lang?: string) =>
+    invoke<{ title: string; start: number }[] | null>("shared_chapters", {
+      episodeId,
+      lang: lang ?? null,
+    }),
+  shareChapters: (
+    episodeId: string,
+    chapters: { title: string; start: number }[],
+    model: string,
+    lang?: string,
+  ) =>
+    invoke<string>("share_chapters", {
+      episodeId,
+      chapters,
+      model,
+      lang: lang ?? null,
+    }),
   ttsSpeak: (text: string, voice: string, resource?: string) =>
     invoke<string>("tts_speak", { text, voice, resource: resource ?? null }),
   ttsSynthesize: (req: TtsRequest) => invoke<TtsResult>("tts_synthesize", { req }),
@@ -370,6 +406,8 @@ export const api = {
   openMicSettings: () => invoke<void>("open_mic_settings"),
   /** 把文本写到用户选定的路径。 */
   saveText: (path: string, text: string) => invoke<void>("save_text", { path, text }),
+  exportPdf: (path: string, html: string, title?: string) =>
+    invoke<void>("export_pdf", { path, html, title: title ?? null }),
   /** 写出 Anki 包；返回带原声音频的笔记数。 */
   exportAnki: (path: string, deck: string, model: string, notes: AnkiNote[]) =>
     invoke<number>("export_anki", { path, deck, model, notes }),

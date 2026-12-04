@@ -807,3 +807,85 @@ export async function runSentencing(
   };
   return { segments: rebuildSegments(units, fixedSpans), stats };
 }
+
+/* ══════════════════════════════════════════════════════════════
+ * 增量流式成句：边识别边成句，保留句尾缓冲直到新块或收尾
+ * ══════════════════════════════════════════════════════════════ */
+
+export interface LiveSentencingState {
+  buffer: WordUnit[];
+  context?: string;
+}
+
+export function createLiveSentencingState(): LiveSentencingState {
+  return { buffer: [] };
+}
+
+/**
+ * 增量处理一段新到达的流式 ASR 片段：
+ * - `final = false` 时在最后一个句末/静音处切分，或保留约 12 权重作尾缓冲等下一块拼接；
+ * - `final = true` 时冲刷全部剩余缓冲。
+ */
+export async function sentenceChunk(
+  state: LiveSentencingState,
+  incoming: readonly Segment[],
+  ask: SentenceAsk,
+  opts: { final?: boolean; terms?: TermFix[]; signal?: AbortSignal } = {},
+): Promise<{ emitted: Segment[]; pending: Segment[] }> {
+  if (incoming.length > 0) {
+    state.buffer.push(...segmentToUnits([...incoming]));
+    refreshGaps(state.buffer);
+  }
+  const units = state.buffer;
+  if (units.length === 0) {
+    return { emitted: [], pending: [] };
+  }
+
+  let commitEnd = units.length - 1;
+  if (!opts.final) {
+    // 找最后一个靠后的硬边界或自然停顿，保留尾部未完句到下一块
+    let tailWeight = 0;
+    let cut = -1;
+    for (let i = units.length - 1; i >= 0; i--) {
+      tailWeight += units[i]!.weight;
+      if (tailWeight < 10) continue;
+      if (isHardBoundary(units, i) || SENTENCE_END.test(units[i]!.text) || units[i]!.gapAfter >= 0.5) {
+        cut = i;
+        break;
+      }
+    }
+    if (cut < 0) {
+      const pendingSpans = applyHardRules(units, fallbackRuleSplit(units));
+      return { emitted: [], pending: rebuildSegments(units, pendingSpans) };
+    }
+    commitEnd = cut;
+  }
+
+  const head = units.slice(0, commitEnd + 1);
+  const tail = units.slice(commitEnd + 1);
+  state.buffer = tail;
+
+  const windows = partitionWindows(head, 280);
+  const allSpans: UnitSpan[] = [];
+  for (const [from, to] of windows) {
+    if (opts.signal?.aborted) break;
+    const res = await processWindow(head.slice(from, to + 1), ask, {
+      context: state.context,
+      terms: opts.terms,
+      signal: opts.signal,
+    });
+    for (const s of res.spans) {
+      allSpans.push({ ...s, from: s.from + from, to: s.to + from });
+    }
+    if (res.spans.length > 0) {
+      const last = res.spans[res.spans.length - 1]!;
+      state.context = spanTextOf(head, { ...last, from: last.from + from, to: last.to + from });
+    }
+  }
+
+  const fixed = applyHardRules(head, allSpans);
+  const emitted = rebuildSegments(head, fixed);
+  const pending =
+    tail.length > 0 ? rebuildSegments(tail, applyHardRules(tail, fallbackRuleSplit(tail))) : [];
+  return { emitted, pending };
+}

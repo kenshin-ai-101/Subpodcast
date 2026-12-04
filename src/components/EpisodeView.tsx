@@ -17,6 +17,7 @@ import {
   Copy,
   Download,
   ExternalLink,
+  FileDown,
   ListPlus,
   ListStart,
   Loader2,
@@ -39,6 +40,7 @@ import { useChatSeed } from "../lib/chats";
 import { useClipMark } from "../lib/clipMark";
 import { ask } from "../lib/confirm";
 import { exportEpisodeMarkdown } from "../lib/exportMd";
+import { exportEpisodePdf } from "../lib/exportPdf";
 import { date, duration, parseClock, plainText } from "../lib/format";
 import { tNow, useT } from "../lib/i18n";
 import { autoTranslate, ensureTranscript, useJobs } from "../lib/jobs";
@@ -272,6 +274,7 @@ function EpisodeMoreMenu({
   watched,
   sub,
   onExportMd,
+  onExportPdf,
   onGenerateChapters,
   hasAiContext,
   chaptersBusy,
@@ -284,6 +287,7 @@ function EpisodeMoreMenu({
   watched: boolean;
   sub: ReturnType<typeof useShowSubscription>;
   onExportMd: (mode: "save" | "copy") => void;
+  onExportPdf: () => void;
   onGenerateChapters: () => void;
   hasAiContext: boolean;
   chaptersBusy: boolean;
@@ -441,6 +445,17 @@ function EpisodeMoreMenu({
             >
               <Download size={14} />
               <span>{t("导出 Markdown 笔记…")}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setOpen(false);
+                onExportPdf();
+              }}
+            >
+              <FileDown size={14} />
+              <span>{t("导出 PDF 笔记…")}</span>
             </button>
             <button
               type="button"
@@ -687,6 +702,19 @@ function EpisodeBody({
     }).catch((e) => useStore.getState().notify(errText(e)));
   };
 
+  const handleExportPdf = () => {
+    const epNotes = useNotes.getState().items.filter((n) => n.episodeId === ep.id);
+    const epQuotes = useQuotes.getState().bundles[ep.id]?.quotes;
+    void exportEpisodePdf(ep, {
+      show: epShow,
+      notes: epNotes,
+      quotes: epQuotes,
+      chapters,
+      segments: transcript?.segments,
+      translation: translation?.items,
+    }).catch((e) => useStore.getState().notify(errText(e)));
+  };
+
   const showMetaEl = showDisplay
     ? ep.showId !== "single"
       ? hasShow
@@ -804,6 +832,7 @@ function EpisodeBody({
                 watched={watched}
                 sub={sub}
                 onExportMd={handleExportMd}
+                onExportPdf={handleExportPdf}
                 onGenerateChapters={handleGenerateChapters}
                 hasAiContext={hasAiContext}
                 chaptersBusy={chaptersBusy}

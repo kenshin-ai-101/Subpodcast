@@ -81,8 +81,12 @@ import {
 } from "../lib/videoClipCanvas";
 import {
   renderCoverCanvas,
+  renderCoverWithLayout,
   subjectCenterX,
   type CoverAspect,
+  type CoverBoxes,
+  type CoverOffsets,
+  type CoverSlotId,
   type CoverTemplateId,
 } from "../lib/videoCoverCanvas";
 import { type CoverFontId } from "../lib/webfonts";
@@ -278,12 +282,25 @@ function VideoClipDialogBody({
   const [coverFont, setCoverFont] = useState<CoverFontId>(() => prefs.coverFont ?? "");
   const [coverScale, setCoverScale] = useState(() => prefs.coverScale ?? 1);
   const [coverTracking, setCoverTracking] = useState(() => prefs.coverTracking ?? 0);
+  const [coverOffsets, setCoverOffsets] = useState<CoverOffsets>({});
+  const [coverBoxes, setCoverBoxes] = useState<CoverBoxes>({});
+  const [draggingCoverSlot, setDraggingCoverSlot] = useState<CoverSlotId | null>(null);
+  const coverDragRef = useRef<{
+    slot: CoverSlotId;
+    startX: number;
+    startY: number;
+    baseDx: number;
+    baseDy: number;
+    rectW: number;
+    rectH: number;
+  } | null>(null);
   const [coverAdvanced, setCoverAdvanced] = useState(false);
   const coverStyle = {
     accent: coverAccent || undefined,
     font: coverFont || undefined,
     titleScale: coverScale,
     tracking: coverTracking,
+    offsets: coverOffsets,
   };
 
   const [cropX, setCropXRaw] = useState(0.5);
@@ -828,7 +845,7 @@ function VideoClipDialogBody({
 
   useEffect(() => {
     let live = true;
-    void renderCoverCanvas({
+    void renderCoverWithLayout({
       template: coverTpl,
       aspect: effectiveCoverAspect,
       hookTitle: coverHook,
@@ -841,8 +858,11 @@ function VideoClipDialogBody({
       ...coverStyle,
       cropBottom: prepared?.hasBurnedSubtitles ? 0.2 : 0,
     })
-      .then((c) => {
-        if (live) setCoverPreviewUrl(c.toDataURL("image/png"));
+      .then(({ canvas, boxes }) => {
+        if (live) {
+          setCoverPreviewUrl(canvas.toDataURL("image/png"));
+          setCoverBoxes(boxes);
+        }
       })
       .catch(() => {});
     return () => {
@@ -863,6 +883,7 @@ function VideoClipDialogBody({
     coverFont,
     coverScale,
     coverTracking,
+    coverOffsets,
     prepared?.hasBurnedSubtitles,
   ]);
 
@@ -1674,7 +1695,71 @@ function VideoClipDialogBody({
               {pvView === "cover" ? (
                 <div className={`vclip-cover-stage aspect-${effectiveCoverAspect.replace(":", "-")}`}>
                   {coverPreviewUrl ? (
-                    <img src={coverPreviewUrl} alt={t("封面预览")} className="vclip-cover-img" />
+                    <div
+                      className={`vclip-cover-canvas-wrap${draggingCoverSlot ? " dragging" : ""}`}
+                      onPointerMove={(e) => {
+                        const d = coverDragRef.current;
+                        if (!d) return;
+                        const dx = Math.max(-0.45, Math.min(0.45, d.baseDx + (e.clientX - d.startX) / Math.max(1, d.rectW)));
+                        const dy = Math.max(-0.45, Math.min(0.45, d.baseDy + (e.clientY - d.startY) / Math.max(1, d.rectH)));
+                        setCoverOffsets((prev) => ({ ...prev, [d.slot]: { dx, dy } }));
+                      }}
+                      onPointerUp={() => {
+                        coverDragRef.current = null;
+                        setDraggingCoverSlot(null);
+                      }}
+                      onPointerCancel={() => {
+                        coverDragRef.current = null;
+                        setDraggingCoverSlot(null);
+                      }}
+                    >
+                      <img src={coverPreviewUrl} alt={t("封面预览")} className="vclip-cover-img" draggable={false} />
+                      {(["kicker", "title", "sub", "footer"] as CoverSlotId[]).map((slot) => {
+                        const box = coverBoxes[slot];
+                        if (!box) return null;
+                        return (
+                          <div
+                            key={slot}
+                            className={`vclip-cover-slot${draggingCoverSlot === slot ? " on" : ""}`}
+                            title={t("拖拽调整位置")}
+                            style={{
+                              left: `${box.x * 100}%`,
+                              top: `${box.y * 100}%`,
+                              width: `${box.w * 100}%`,
+                              height: `${box.h * 100}%`,
+                            }}
+                            onPointerDown={(e) => {
+                              if (e.button !== 0) return;
+                              e.stopPropagation();
+                              const wrap = e.currentTarget.parentElement;
+                              if (!wrap) return;
+                              const rect = wrap.getBoundingClientRect();
+                              wrap.setPointerCapture(e.pointerId);
+                              const cur = coverOffsets[slot];
+                              coverDragRef.current = {
+                                slot,
+                                startX: e.clientX,
+                                startY: e.clientY,
+                                baseDx: cur?.dx ?? 0,
+                                baseDy: cur?.dy ?? 0,
+                                rectW: rect.width,
+                                rectH: rect.height,
+                              };
+                              setDraggingCoverSlot(slot);
+                            }}
+                          />
+                        );
+                      })}
+                      {Object.keys(coverOffsets).length > 0 && (
+                        <button
+                          type="button"
+                          className="vclip-cover-reset"
+                          onClick={() => setCoverOffsets({})}
+                        >
+                          {t("复位排版")}
+                        </button>
+                      )}
+                    </div>
                   ) : (
                     <p className="muted small">
                       <Loader2 size={16} className="spin" /> {t("正在生成封面…")}
@@ -2449,11 +2534,12 @@ function VideoClipDialogBody({
                         </button>
                       ))}
                     </div>
-                    <input
-                      className="vclip-title-input"
+                    <textarea
+                      className="vclip-title-input vclip-cover-hook"
+                      rows={2}
                       value={coverHook}
                       onChange={(e) => setCoverHook(e.target.value)}
-                      placeholder={t("封面大字，如：未来三年，【会提问的人】胜出")}
+                      placeholder={t("封面大字，支持回车换行，如：未来三年，【会提问的人】胜出")}
                     />
                     <div className="vclip-cover-inputs">
                       <input

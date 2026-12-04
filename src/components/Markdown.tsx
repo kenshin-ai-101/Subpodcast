@@ -137,12 +137,15 @@ export const Markdown = memo(function Markdown({
   onClip,
   onCite,
   citeTitle,
+  editorial = false,
 }: {
   text: string;
   onSeek: (t: number) => void;
   onClip?: (start: number, end?: number) => void;
   onCite?: (idx: number, sec?: number) => void;
   citeTitle?: (idx: number, at?: string) => string | undefined;
+  /** 杂志级排版模式（精读长文使用）：支持 h1 题头、首段导语 ed-deck、多行合并引文与署名 footer。 */
+  editorial?: boolean;
 }) {
   useT();
   const cite: Cite | undefined = onCite ? { go: onCite, title: citeTitle } : undefined;
@@ -151,6 +154,9 @@ export const Markdown = memo(function Markdown({
   let ordered = false;
   let timeline = true;
   let rows: string[][] = [];
+  let quoteLines: string[] = [];
+  let seenTitle = false;
+  let seenDeck = false;
 
   const flushTable = () => {
     if (!rows.length) return;
@@ -181,8 +187,28 @@ export const Markdown = memo(function Markdown({
     rows = [];
   };
 
+  const flushQuote = () => {
+    if (!quoteLines.length) return;
+    const k = `q${blocks.length}`;
+    const cleaned = quoteLines.filter((l) => l.length > 0);
+    let attribution: string | null = null;
+    if (editorial && cleaned.length >= 2 && /^(?:—|——|--)\s*\S/.test(cleaned[cleaned.length - 1]!)) {
+      attribution = cleaned.pop()!.replace(/^(?:—|——|--)\s*/, "").trim();
+    }
+    blocks.push(
+      <blockquote key={k} className={editorial ? "ed-quote" : undefined}>
+        {cleaned.map((ql, qi) => (
+          <p key={`${k}-${qi}`}>{inline(ql, onSeek, `${k}p${qi}`, onClip, cite)}</p>
+        ))}
+        {attribution && <footer className="ed-quote-by">— {inline(attribution, onSeek, `${k}by`, onClip, cite)}</footer>}
+      </blockquote>,
+    );
+    quoteLines = [];
+  };
+
   const flush = () => {
     flushTable();
+    flushQuote();
     if (list.length) {
       blocks.push(
         ordered ? (
@@ -204,11 +230,17 @@ export const Markdown = memo(function Markdown({
     const line = raw.trimEnd();
     const cells = line.trim().match(/^\|(.*)\|$/);
     if (cells) {
-      if (list.length) flush();
+      if (list.length || quoteLines.length) flush();
       if (!/^[\s|:-]+$/.test(cells[1])) rows.push(cells[1].split("|").map((c) => c.trim()));
       continue;
     }
     flushTable();
+    if (line.trim().startsWith(">")) {
+      if (list.length) flush();
+      quoteLines.push(line.trim().replace(/^>\s?/, ""));
+      continue;
+    }
+    flushQuote();
     const bullet = line.match(/^\s*(?:[-*•]|(\d+)[.)、])\s+(.*)$/);
     if (bullet) {
       const isOrdered = Boolean(bullet[1]);
@@ -223,29 +255,58 @@ export const Markdown = memo(function Markdown({
       );
       continue;
     }
-    if (line.trim().startsWith(">")) {
-      flush();
-      blocks.push(
-        <blockquote key={i}>{inline(line.trim().replace(/^>\s*/, ""), onSeek, `q${i}`, onClip, cite)}</blockquote>,
-      );
-      continue;
-    }
     flush();
     const heading = line.match(/^(#{1,4})\s+(.*)$/);
     if (heading) {
-      blocks.push(
-        heading[1].length <= 2 ? (
-          <h3 key={i}>{inline(heading[2], onSeek, `h${i}`, onClip, cite)}</h3>
-        ) : (
-          <h4 key={i}>{inline(heading[2], onSeek, `h${i}`, onClip, cite)}</h4>
-        ),
-      );
+      const level = heading[1].length;
+      if (editorial) {
+        if (level === 1) {
+          seenTitle = true;
+          blocks.push(
+            <h1 key={i} className="ed-title">
+              {inline(heading[2], onSeek, `h${i}`, onClip, cite)}
+            </h1>,
+          );
+        } else if (level === 2) {
+          blocks.push(
+            <h2 key={i} className="ed-h2">
+              {inline(heading[2], onSeek, `h${i}`, onClip, cite)}
+            </h2>,
+          );
+        } else if (level === 3) {
+          blocks.push(
+            <h3 key={i} className="ed-h3">
+              {inline(heading[2], onSeek, `h${i}`, onClip, cite)}
+            </h3>,
+          );
+        } else {
+          blocks.push(
+            <h4 key={i} className="ed-h4">
+              {inline(heading[2], onSeek, `h${i}`, onClip, cite)}
+            </h4>,
+          );
+        }
+      } else {
+        blocks.push(
+          level <= 2 ? (
+            <h3 key={i}>{inline(heading[2], onSeek, `h${i}`, onClip, cite)}</h3>
+          ) : (
+            <h4 key={i}>{inline(heading[2], onSeek, `h${i}`, onClip, cite)}</h4>
+          ),
+        );
+      }
     } else if (line.trim() === "---") {
       blocks.push(<hr key={i} />);
     } else if (line.trim()) {
-      blocks.push(<p key={i}>{inline(line, onSeek, `p${i}`, onClip, cite)}</p>);
+      const isDeck = editorial && (seenTitle || blocks.length === 0) && !seenDeck;
+      if (isDeck) seenDeck = true;
+      blocks.push(
+        <p key={i} className={isDeck ? "ed-deck" : undefined}>
+          {inline(line, onSeek, `p${i}`, onClip, cite)}
+        </p>,
+      );
     }
   }
   flush();
-  return <div className="markdown">{blocks}</div>;
+  return <div className={editorial ? "markdown editorial" : "markdown"}>{blocks}</div>;
 });

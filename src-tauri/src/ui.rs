@@ -10,12 +10,38 @@ pub const LOCAL_PORT: u16 = 14427;
 pub const UI_PORTS: u16 = 20;
 
 static BOUND_PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+static PDF_STAGING: once_cell::sync::Lazy<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+    once_cell::sync::Lazy::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 /// 若本地 UI 服务已启动，返回 `/__yt-login` 过渡页地址（消除 WebView2 外部跳转白屏）。
 pub fn yt_login_splash_url() -> Option<String> {
     BOUND_PORT
         .get()
         .map(|port| format!("http://127.0.0.1:{port}/__yt-login"))
+}
+
+/// 暂存一份一次性 PDF 排版页，供 Windows WebView2 通过本机回环安全加载（无脚本 CSP）。
+#[allow(dead_code)]
+pub fn stage_pdf_html(html: String) -> Option<(String, reqwest::Url)> {
+    let port = *BOUND_PORT.get()?;
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let url = format!("http://127.0.0.1:{port}/__pdf/{token}").parse().ok()?;
+    if let Ok(mut map) = PDF_STAGING.lock() {
+        map.insert(token.clone(), html);
+    }
+    Some((token, url))
+}
+
+#[allow(dead_code)]
+pub fn drop_pdf_html(token: &str) {
+    if let Ok(mut map) = PDF_STAGING.lock() {
+        map.remove(token);
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn take_pdf_html(token: &str) -> Option<String> {
+    PDF_STAGING.lock().ok()?.remove(token)
 }
 
 #[cfg(not(debug_assertions))]
@@ -85,6 +111,27 @@ pub fn serve_bundled_ui(app: &tauri::AppHandle) -> anyhow::Result<u16> {
                         }
                     }
                     let _ = req.respond(resp);
+                    continue;
+                }
+                if let Some(tok) = path.strip_prefix("/__pdf/") {
+                    if let Some(html) = take_pdf_html(tok) {
+                        let mut resp = tiny_http::Response::from_data(html.into_bytes());
+                        for (k, v) in [
+                            ("Content-Type", "text/html; charset=utf-8"),
+                            ("Cache-Control", "no-store"),
+                            (
+                                "Content-Security-Policy",
+                                "default-src 'none'; style-src 'unsafe-inline'; img-src data: https: http:; font-src data: local:;",
+                            ),
+                        ] {
+                            if let Ok(h) = tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()) {
+                                resp.add_header(h);
+                            }
+                        }
+                        let _ = req.respond(resp);
+                    } else {
+                        let _ = req.respond(tiny_http::Response::empty(404));
+                    }
                     continue;
                 }
                 let Some(asset) = resolver.get(path) else {

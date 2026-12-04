@@ -1,11 +1,11 @@
 /**
  * [INPUT]: store（current/view/playing/player/time/length/loadingSince/theater/skipBack/skipForward）、layout（panel/panelOpen）、queue、playback.pressPlay/playSoon、SleepTimerPopover、Tooltip、YtEngine.useVideoFloating
- * [OUTPUT]: MiniPlayer — 离页迷你播放条：底角 44px 封面球（进度环 + 播放/暂停遮罩）+ 悬停横向滑出的单行磨砂胶囊
- * [POS]: App 根挂载；离页续听入口。球体单击=播放/暂停、双击=回到单集；胶囊含拖动把手（双击复位）/ 标题·节目·时间·细进度条 / ±秒 / 睡眠 / 待播 / 固定 / 关闭；
+ * [OUTPUT]: MiniPlayer — 离页迷你播放条：默认收起为底角 44px 封面球（进度环 + 播放/暂停遮罩），鼠标悬停时自动展开单行磨砂播放条，移走后恢复收起
+ * [POS]: App 根挂载；离页续听入口。球体单击=播放/暂停、双击=回到单集；胶囊含拖动把手（双击复位）/ 标题·节目·时间·细进度条 / ±秒 / 睡眠 / 待播 / 关闭；
  *        整体可拖动，松手按中线吸附左右边并记住距底高度；默认位在他集页且右栏展开时自动让开右栏
  * [PROTOCOL]: 变更时更新此头部，然后检查 src/CLAUDE.md
  */
-import { GripVertical, ListMusic, Loader2, Pause, Pin, PinOff, Play, RotateCcw, RotateCw, X } from "lucide-react";
+import { GripVertical, ListMusic, Loader2, Pause, Play, RotateCcw, RotateCw, X } from "lucide-react";
 import { type PointerEvent as ReactPointerEvent, useEffect, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { pauseAudioHost, releaseAudioHost } from "../lib/audioHost";
@@ -26,8 +26,8 @@ import { useVideoFloating } from "./YtEngine";
 
 const MARGIN = 12;
 const ORB = 44;
-/** 鼠标离开后延迟收起，避免掠过缝隙时闪烁 */
-const COLLAPSE_DELAY = 260;
+/** 鼠标离开后短暂延迟收起，避免掠过边缘时闪烁 */
+const COLLAPSE_DELAY = 220;
 const RING_R = 20.75;
 const RING_C = 2 * Math.PI * RING_R;
 
@@ -41,7 +41,6 @@ interface DockPos {
 }
 
 const POS_KEY = "subpodcast.mini-dock";
-const PIN_KEY = "subpodcast.mini-pinned";
 const HOME: DockPos = { side: "right", edge: 20, bottom: 20 };
 
 function readPos(): { pos: DockPos; custom: boolean } {
@@ -67,14 +66,6 @@ function writePos(pos: DockPos | null) {
     /* ignore */
   }
 }
-
-const readPinned = () => {
-  try {
-    return localStorage.getItem(PIN_KEY) === "1";
-  } catch {
-    return false;
-  }
-};
 
 /** 拖动不该从这些控件上发起（它们有自己的指针语义）。 */
 const NO_DRAG = ".mini-seek, .mini-ctrls button, .media-pop, input, textarea, select";
@@ -103,7 +94,6 @@ export function MiniPlayer() {
   );
 
   const [{ pos, custom }, setDock] = useState(readPos);
-  const [pinned, setPinned] = useState(readPinned);
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
   const [sleepOpen, setSleepOpen] = useState(false);
@@ -115,6 +105,13 @@ export function MiniPlayer() {
   const swallowClick = useRef(false);
   const offDrag = useRef<(() => void) | null>(null);
 
+  const visible = Boolean(
+    current &&
+      !theater &&
+      !(view.kind === "episode" && view.id === current.id) &&
+      floatingEpId !== current.id,
+  );
+
   useEffect(
     () => () => {
       window.clearTimeout(collapseTimer.current);
@@ -122,6 +119,29 @@ export function MiniPlayer() {
     },
     [],
   );
+
+  // 离场（切进当前单集、剧场、画中画或关闭）时复位交互态，避免下次出现直接卡在展开态
+  useEffect(() => {
+    if (visible) return;
+    window.clearTimeout(collapseTimer.current);
+    offDrag.current?.();
+    setHovered(false);
+    setFocused(false);
+    setSleepOpen(false);
+    setSeekRatio(null);
+    setLive(null);
+  }, [visible]);
+
+  // 鼠标直接划出应用窗口导致未触发 mouseleave 时，失焦自动收起
+  useEffect(() => {
+    const onWinBlur = () => {
+      window.clearTimeout(collapseTimer.current);
+      setHovered(false);
+      setFocused(false);
+    };
+    window.addEventListener("blur", onWinBlur);
+    return () => window.removeEventListener("blur", onWinBlur);
+  }, []);
 
   // 窗口缩小时把位置收回可视区
   useEffect(() => {
@@ -135,12 +155,10 @@ export function MiniPlayer() {
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
-  if (!current || theater) return null;
-  if (view.kind === "episode" && view.id === current.id) return null;
-  if (floatingEpId === current.id) return null;
+  if (!visible || !current) return null;
 
   const dragging = live != null;
-  const expanded = pinned || hovered || focused || sleepOpen || seekRatio != null;
+  const expanded = hovered || focused || sleepOpen || seekRatio != null;
 
   /* ------------------------------------------------------------ 几何 */
 
@@ -204,6 +222,7 @@ export function MiniPlayer() {
       setDock({ pos: next, custom: true });
       writePos(next);
       setLive(null);
+      if (!boxRef.current?.matches(":hover")) setHovered(false);
     };
     const off = () => {
       window.removeEventListener("pointermove", move);
@@ -247,18 +266,11 @@ export function MiniPlayer() {
     openEpisode(current);
   };
 
-  const togglePinned = () => {
-    const next = !pinned;
-    setPinned(next);
-    try {
-      localStorage.setItem(PIN_KEY, next ? "1" : "0");
-    } catch {
-      /* ignore */
-    }
-    if (!next) {
+  const handleSleepOpenChange = (open: boolean) => {
+    setSleepOpen(open);
+    if (!open && !boxRef.current?.matches(":hover")) {
       setHovered(false);
       setFocused(false);
-      (document.activeElement as HTMLElement | null)?.blur?.();
     }
   };
 
@@ -289,9 +301,18 @@ export function MiniPlayer() {
       }}
       onMouseLeave={() => {
         window.clearTimeout(collapseTimer.current);
-        collapseTimer.current = window.setTimeout(() => setHovered(false), COLLAPSE_DELAY);
+        collapseTimer.current = window.setTimeout(() => {
+          setHovered(false);
+          setFocused(false);
+          const active = document.activeElement as HTMLElement | null;
+          if (active && boxRef.current?.contains(active)) active.blur();
+        }, COLLAPSE_DELAY);
       }}
-      onFocusCapture={() => setFocused(true)}
+      onFocusCapture={(e) => {
+        // 仅键盘导航（:focus-visible）时保持展开；鼠标点击球体/按钮不锁死展开态
+        const target = e.target as HTMLElement | null;
+        if (target?.matches?.(":focus-visible")) setFocused(true);
+      }}
       onBlurCapture={(e) => {
         if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setFocused(false);
       }}
@@ -347,8 +368,12 @@ export function MiniPlayer() {
                 const ratio = ratioAt(e.currentTarget, e.clientX);
                 setSeekRatio(null);
                 if (player && length) (player.seekRaw ?? player.seek)(ratio * length);
+                if (!boxRef.current?.matches(":hover")) setHovered(false);
               }}
-              onPointerCancel={() => setSeekRatio(null)}
+              onPointerCancel={() => {
+                setSeekRatio(null);
+                if (!boxRef.current?.matches(":hover")) setHovered(false);
+              }}
             >
               <div className="bar">
                 <div style={{ width: `${pct}%` }} />
@@ -381,7 +406,7 @@ export function MiniPlayer() {
                 <RotateCw size={14} />
               </button>
             </Tooltip>
-            <SleepTimerPopover compact onOpenChange={setSleepOpen} />
+            <SleepTimerPopover compact onOpenChange={handleSleepOpenChange} />
             <Tooltip label={t("待播列表")} kbd="Q">
               <button
                 type="button"
@@ -392,18 +417,6 @@ export function MiniPlayer() {
               >
                 <ListMusic size={14} />
                 {queueLen > 0 && <span className="mini-badge">{queueLen}</span>}
-              </button>
-            </Tooltip>
-            <Tooltip label={pinned ? t("收起为悬浮球") : t("固定展开")}>
-              <button
-                type="button"
-                className={`icon-btn sm mini-pin${pinned ? " on" : ""}`}
-                tabIndex={tab}
-                aria-pressed={pinned}
-                aria-label={pinned ? t("收起为悬浮球") : t("固定展开")}
-                onClick={togglePinned}
-              >
-                {pinned ? <PinOff size={13.5} /> : <Pin size={13.5} />}
               </button>
             </Tooltip>
             <Tooltip label={t("关闭")}>

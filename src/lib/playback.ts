@@ -9,6 +9,7 @@ import { api, type Episode } from "./api";
 import { tNow } from "./i18n";
 import { currentMap, toContent } from "./timemap";
 import { notePlaybackProgress } from "./watched";
+import type { PlayerHandle } from "../store";
 import { useStore } from "../store";
 
 /** Play loading this long gets a slow-load note with ways out. */
@@ -23,11 +24,19 @@ let stuckTimer: number | undefined;
 
 /**
  * `raw` 是媒体元素时钟（YouTube 侧可为外推平滑值）；store.time 永远是字幕时间。
+ * 传入 `owner` 时仅当前已注册的 player 拥有者才允许推进时钟，避免旧引擎或已切走引擎回写。
  * 返回广告空隙终点（播放时钟），供 skipAds 跳过。
  */
-export function track(ep: Episode, raw: number, length?: number): number | undefined {
+export function track(
+  ep: Episode,
+  raw: number,
+  length?: number,
+  owner?: PlayerHandle | null,
+): number | undefined {
+  if (!Number.isFinite(raw) || raw < 0) return;
   const s = useStore.getState();
   if (s.current?.id !== ep.id) return;
+  if (owner !== undefined && s.player !== owner) return;
   const { at: time, gapEnd } = toContent(currentMap(ep.id), raw);
   // 同毫秒级抖动不写 store，减轻叠字订阅压力
   if (

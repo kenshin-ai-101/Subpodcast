@@ -108,6 +108,7 @@ export function useReadingSettings() {
       chatSize: x.settings.chatSize,
       chatScale: x.settings.chatScale,
       audioNextLine: x.settings.audioNextLine,
+      readStamps: x.settings.readStamps ?? "show",
       theme: x.settings.theme ?? "system",
       uiLang: x.settings.uiLang,
     })),
@@ -124,6 +125,7 @@ export function useReadingSettings() {
     root.setProperty("--sub-font", f && f.id !== "system" ? `${f.family}, var(--font)` : "inherit");
     html.dataset.subLook = s.subtitleLook ?? "outline";
     html.dataset.nextLine = s.audioNextLine ? "on" : "off";
+    html.dataset.readStamps = s.readStamps;
     if (s.theme === "light" || s.theme === "dark") {
       html.dataset.theme = s.theme;
     } else {
@@ -138,8 +140,36 @@ export function useReadingSettings() {
     s.subtitleFont,
     s.subtitleLook,
     s.chatSize,
+    s.chatScale,
     s.audioNextLine,
+    s.readStamps,
     s.theme,
     s.uiLang,
   ]);
+
+  // 隐藏时间戳时，按住 Alt/⌥ 临时窥视全文所有时间戳
+  useEffect(() => {
+    if (s.readStamps !== "hide") {
+      delete document.documentElement.dataset.readStampsPeek;
+      return;
+    }
+    const onDown = (e: KeyboardEvent) => {
+      if (e.key === "Alt") document.documentElement.dataset.readStampsPeek = "on";
+    };
+    const clear = () => {
+      delete document.documentElement.dataset.readStampsPeek;
+    };
+    const onUp = (e: KeyboardEvent) => {
+      if (e.key === "Alt") clear();
+    };
+    window.addEventListener("keydown", onDown);
+    window.addEventListener("keyup", onUp);
+    window.addEventListener("blur", clear);
+    return () => {
+      window.removeEventListener("keydown", onDown);
+      window.removeEventListener("keyup", onUp);
+      window.removeEventListener("blur", clear);
+      clear();
+    };
+  }, [s.readStamps]);
 }

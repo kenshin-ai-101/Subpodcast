@@ -191,6 +191,20 @@ export function ReadingSettings() {
             onChange={(v) => useLayout.getState().put({ transcriptBelow: v === "below" })}
           />
         </div>
+        <div className="reading-row">
+          <span>{t("文中时间戳")}</span>
+          <Seg
+            value={settings.readStamps ?? "show"}
+            options={[
+              ["show", t("显示")],
+              ["hide", t("隐藏")],
+            ]}
+            onChange={(v) => save({ readStamps: v })}
+          />
+        </div>
+        <p className="muted small reading-note">
+          {t("隐藏导读与精读中的时间戳，按 T 随时切换，隐藏时按住 ⌥ 可临时查看。")}
+        </p>
         <label className="check">
           <input
             type="checkbox"

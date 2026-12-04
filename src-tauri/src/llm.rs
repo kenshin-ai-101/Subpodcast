@@ -312,6 +312,7 @@ async fn send_openai_with_fallback(
     let url = openai_chat_url(&cfg.base_url);
     let mut use_completion_tokens = false;
     let mut use_json_mode = opts.json_mode;
+    let mut use_stream_usage = stream;
     let mut max_tokens = opts.max_tokens;
     let mut think_field = match effective_thinking_mode(opts) {
         "off" => quick_think_field(&cfg.base_url, &cfg.model),
@@ -326,6 +327,9 @@ async fn send_openai_with_fallback(
         });
         if stream {
             body["stream"] = Value::Bool(true);
+            if use_stream_usage {
+                body["stream_options"] = serde_json::json!({ "include_usage": true });
+            }
         }
         if let Some(n) = max_tokens {
             let key = if use_completion_tokens {
@@ -355,6 +359,16 @@ async fn send_openai_with_fallback(
         let err_body = resp.text().await.unwrap_or_default();
         let lower = err_body.to_ascii_lowercase();
         if matches!(status.as_u16(), 400 | 422) && attempt < 8 {
+            if use_stream_usage
+                && (lower.contains("stream_options")
+                    || lower.contains("include_usage")
+                    || lower.contains("unrecognized")
+                    || lower.contains("unknown")
+                    || lower.contains("extra"))
+            {
+                use_stream_usage = false;
+                continue;
+            }
             if !use_completion_tokens
                 && max_tokens.is_some()
                 && lower.contains("max_completion_tokens")
@@ -400,6 +414,43 @@ async fn send_openai_with_fallback(
     Err(anyhow!("模型请求重试次数耗尽"))
 }
 
+/// 按 Claude 型号族估算 Anthropic Prompt Caching 最低可缓存 token 门槛。
+fn anthropic_cache_min_tokens(model: &str) -> usize {
+    let m = model.to_ascii_lowercase();
+    if m.contains("haiku-4-5") || m.contains("opus-4-5") || m.contains("opus-4-6") {
+        4096
+    } else if m.contains("sonnet-3-5") || m.contains("sonnet-3-7") || m.contains("opus-3") {
+        1024
+    } else {
+        2048
+    }
+}
+
+fn log_cache_usage(model: &str, usage: &Value) {
+    if !usage.is_object() {
+        return;
+    }
+    let input = usage["input_tokens"]
+        .as_u64()
+        .or_else(|| usage["prompt_tokens"].as_u64())
+        .unwrap_or(0);
+    let output = usage["output_tokens"]
+        .as_u64()
+        .or_else(|| usage["completion_tokens"].as_u64())
+        .unwrap_or(0);
+    let cache_read = usage["cache_read_input_tokens"]
+        .as_u64()
+        .or_else(|| usage["prompt_cache_hit_tokens"].as_u64())
+        .or_else(|| usage["prompt_tokens_details"]["cached_tokens"].as_u64())
+        .unwrap_or(0);
+    let cache_write = usage["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+    if cache_read > 0 || cache_write > 0 {
+        eprintln!(
+            "[llm-cache] model={model} in={input} out={output} cache_read={cache_read} cache_write={cache_write}"
+        );
+    }
+}
+
 async fn openai_once(cfg: &LlmConfig, messages: &[ChatMessage], opts: &ChatOpts) -> Result<String> {
     let resp = send_openai_with_fallback(cfg, messages, opts, false).await?;
     let t = resp.text().await.map_err(net_err)?;
@@ -407,6 +458,7 @@ async fn openai_once(cfg: &LlmConfig, messages: &[ChatMessage], opts: &ChatOpts)
     if let Some(err) = v["error"]["message"].as_str() {
         return Err(anyhow!("模型服务出错：{err}"));
     }
+    log_cache_usage(&cfg.model, &v["usage"]);
     let choice = &v["choices"][0];
     let msg = &choice["message"];
     let saw_reasoning = has_reasoning(msg);
@@ -438,10 +490,20 @@ async fn anthropic_once(
     if high_think && max_tokens < 20_480 {
         max_tokens = 24_576;
     }
+    let use_cache = !system.is_empty() && system.len() >= anthropic_cache_min_tokens(&cfg.model) * 4;
+    let system_val = if use_cache {
+        serde_json::json!([{
+            "type": "text",
+            "text": system,
+            "cache_control": { "type": "ephemeral" }
+        }])
+    } else {
+        Value::String(system.clone())
+    };
     let mut body = serde_json::json!({
         "model": cfg.model,
         "max_tokens": max_tokens,
-        "system": system,
+        "system": system_val,
         "messages": rest.iter().map(|m| serde_json::json!({"role": m.role, "content": m.content})).collect::<Vec<_>>(),
     });
     if high_think {
@@ -455,9 +517,10 @@ async fn anthropic_once(
         .send()
         .await
         .map_err(net_err)?;
-    let resp = if matches!(resp.status().as_u16(), 400 | 422) && high_think {
-        // 模型不支持扩展思考时自动回退标准请求
+    let resp = if matches!(resp.status().as_u16(), 400 | 422) && (high_think || use_cache) {
+        // 模型/兼容代理不支持扩展思考或 cache_control 时自动回退标准请求
         body.as_object_mut().map(|m| m.remove("thinking"));
+        body["system"] = Value::String(system);
         body["max_tokens"] = Value::from(opts.max_tokens.unwrap_or(8_192));
         net::client()
             .post(&url)
@@ -477,6 +540,7 @@ async fn anthropic_once(
     }
     let t = resp.text().await.map_err(net_err)?;
     let v: Value = serde_json::from_str(&t).map_err(|e| anyhow!("Anthropic 返回无法解析：{e}"))?;
+    log_cache_usage(&cfg.model, &v["usage"]);
     let mut out = String::new();
     let mut saw_reasoning = false;
     for block in v["content"].as_array().into_iter().flatten() {
@@ -539,11 +603,11 @@ pub async fn chat_stream_opts(
             }
             let chunk = chunk.map_err(net_err)?;
             raw_buf.extend_from_slice(&chunk);
-            drain_sse_lines(&mut raw_buf, &mut full, &mut stripper, &mut state, &mut on_delta)?;
+            drain_sse_lines(&mut raw_buf, &cfg.model, &mut full, &mut stripper, &mut state, &mut on_delta)?;
         }
         if !raw_buf.is_empty() {
             raw_buf.push(b'\n');
-            drain_sse_lines(&mut raw_buf, &mut full, &mut stripper, &mut state, &mut on_delta)?;
+            drain_sse_lines(&mut raw_buf, &cfg.model, &mut full, &mut stripper, &mut state, &mut on_delta)?;
         }
         let tail = stripper.flush();
         if !tail.is_empty() {
@@ -576,6 +640,7 @@ struct StreamState {
 /// 按完整字节行切分 SSE，避免 UTF-8 多字节字符跨 chunk 被截断为 U+FFFD。
 fn drain_sse_lines(
     raw_buf: &mut Vec<u8>,
+    model: &str,
     full: &mut String,
     stripper: &mut ThinkStripper,
     state: &mut StreamState,
@@ -597,6 +662,9 @@ fn drain_sse_lines(
         if let Ok(v) = serde_json::from_str::<Value>(data) {
             if let Some(e) = v["error"]["message"].as_str() {
                 return Err(anyhow!("模型服务出错：{e}"));
+            }
+            if v["usage"].is_object() {
+                log_cache_usage(model, &v["usage"]);
             }
             let choice = &v["choices"][0];
             if has_reasoning(&choice["delta"]) || has_reasoning(&choice["message"]) {
@@ -636,11 +704,11 @@ mod tests {
         let mut stripper = ThinkStripper::default();
         let mut state = StreamState::default();
         raw.extend_from_slice(&bytes[..mid]);
-        drain_sse_lines(&mut raw, &mut full, &mut stripper, &mut state, &mut |d| pieces.push(d))
+        drain_sse_lines(&mut raw, "test-model", &mut full, &mut stripper, &mut state, &mut |d| pieces.push(d))
             .unwrap();
         assert!(full.is_empty());
         raw.extend_from_slice(&bytes[mid..]);
-        drain_sse_lines(&mut raw, &mut full, &mut stripper, &mut state, &mut |d| pieces.push(d))
+        drain_sse_lines(&mut raw, "test-model", &mut full, &mut stripper, &mut state, &mut |d| pieces.push(d))
             .unwrap();
         assert_eq!(full, "声译双语字幕测试");
         assert_eq!(pieces, vec!["声译双语字幕测试"]);

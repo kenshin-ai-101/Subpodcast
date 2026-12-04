@@ -1468,7 +1468,7 @@ pub async fn run_crispasr(
     cancel: Arc<AtomicBool>,
     on_progress: impl FnMut(f64),
 ) -> Result<Vec<Segment>> {
-    run_crispasr_with_vad(bin, model, wav, language, None, cancel, on_progress).await
+    run_crispasr_with_vad(bin, model, wav, language, None, None, cancel, on_progress).await
 }
 
 /// 单次调用 CrispASR（可选附带 Silero VAD 模型防静音幻觉）。
@@ -1478,6 +1478,7 @@ pub async fn run_crispasr_with_vad(
     wav: &Path,
     language: &str,
     silero: Option<&Path>,
+    hints: Option<&crate::asr_context::AsrHints>,
     cancel: Arc<AtomicBool>,
     mut on_progress: impl FnMut(f64),
 ) -> Result<Vec<Segment>> {
@@ -1490,6 +1491,14 @@ pub async fn run_crispasr_with_vad(
         .args(["-oj", "-np", "-pp"])
         .arg("-of")
         .arg(&out);
+    if let Some(h) = hints {
+        if !h.qwen_context.is_empty() {
+            cmd.arg("--context").arg(&h.qwen_context);
+        }
+        if !h.hotwords.is_empty() {
+            cmd.arg("--hotwords").arg(h.hotwords.join(","));
+        }
+    }
     if let Some(vm) = silero.filter(|p| p.is_file()) {
         cmd.args(["--vad", "-vm"])
             .arg(vm)
@@ -1557,7 +1566,7 @@ pub async fn run_crispasr_with_vad(
     Ok(segs)
 }
 
-/// 流式分块 Qwen3-ASR：首块 ~40s 尽快出字，后续 120–165s 提效；每块用纯 Rust VAD 静音谷做句/词对齐并实时发射字幕。
+/// 流式分块 Qwen3-ASR：三档渐进分块（首块 35–50s 尽快出字 → 第二块 120–150s → 后续 300–360s 减半进程重启开销）。
 pub async fn run_crispasr_stream(
     bin: &Path,
     model: &Path,
@@ -1565,10 +1574,17 @@ pub async fn run_crispasr_stream(
     language: &str,
     work: &Path,
     silero: Option<&Path>,
+    hints: Option<&crate::asr_context::AsrHints>,
     cancel: Arc<AtomicBool>,
     mut on: impl FnMut(WorkerEvent),
 ) -> Result<Vec<Segment>> {
-    let chunks = vad::split_audio_chunks_progressive(samples, 16_000, 38.0, 50.0, 125.0, 165.0);
+    let total_secs = samples.len() as f64 / 16_000.0;
+    let tiers: &[(f64, f64)] = if total_secs > 230.0 {
+        &[(35.0, 50.0), (120.0, 150.0), (300.0, 360.0)]
+    } else {
+        &[(35.0, 50.0), (140.0, 185.0)]
+    };
+    let chunks = vad::split_audio_chunks_tiered(samples, 16_000, tiers);
     let chunks = if chunks.is_empty() && !samples.is_empty() {
         vec![vad::AudioChunk {
             start_sample: 0,
@@ -1603,6 +1619,7 @@ pub async fn run_crispasr_stream(
             &chunk_wav,
             language,
             silero,
+            hints,
             cancel.clone(),
             |p| {
                 let overall = (base_done as f64 + chunk_len as f64 * p) / total_samples as f64;
@@ -1805,11 +1822,7 @@ fn extract_whisper_words(
         if !trimmed.is_empty() {
             let ws = (s.clamp(seg_start, seg_end) * 1000.0).round() / 1000.0;
             let we = (e.max(s).clamp(seg_start, seg_end) * 1000.0).round() / 1000.0;
-            words.push(WordTiming {
-                s: ws,
-                e: we,
-                w: trimmed.to_string(),
-            });
+            words.push(WordTiming::plain(ws, we, trimmed.to_string()));
         }
         w.clear();
     };
@@ -1845,11 +1858,11 @@ fn extract_whisper_words(
             flush(&mut words, &mut cur_w, cur_s, cur_e);
             for ch in trimmed_check.chars() {
                 if !ch.is_whitespace() {
-                    words.push(WordTiming {
-                        s: (t0.clamp(seg_start, seg_end) * 1000.0).round() / 1000.0,
-                        e: (t1.max(t0).clamp(seg_start, seg_end) * 1000.0).round() / 1000.0,
-                        w: ch.to_string(),
-                    });
+                    words.push(WordTiming::plain(
+                        (t0.clamp(seg_start, seg_end) * 1000.0).round() / 1000.0,
+                        (t1.max(t0).clamp(seg_start, seg_end) * 1000.0).round() / 1000.0,
+                        ch.to_string(),
+                    ));
                 }
             }
             cur_s = t1;

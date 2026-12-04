@@ -11,6 +11,7 @@ import { chapterAt, generateAiChapters, loadChapters, useChapters } from "../lib
 import { clock } from "../lib/format";
 import { useT } from "../lib/i18n";
 import { useJobs } from "../lib/jobs";
+import { Popover } from "./Popover";
 
 export function ChapterPopover({
   ep,
@@ -27,81 +28,92 @@ export function ChapterPopover({
   const transcript = useJobs((s) => s.transcripts[ep.id]);
   const zh = useJobs((s) => s.translations[ep.id]?.items);
   const [open, setOpen] = useState(false);
-  const boxRef = useRef<HTMLDivElement>(null);
+  const btnRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     void loadChapters(ep);
   }, [ep.id, ep.notes]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  useEffect(() => {
-    if (!open) return;
-    const away = (e: PointerEvent) => {
-      if (!boxRef.current?.contains(e.target as Node)) setOpen(false);
-    };
-    document.addEventListener("pointerdown", away);
-    return () => document.removeEventListener("pointerdown", away);
-  }, [open]);
 
   const current = chapterAt(chapters, time);
   const hasSegs = (transcript?.segments.length ?? 0) > 0;
   if (!chapters?.length && !hasSegs) return null;
 
   return (
-    <div className="media-pop-wrap" ref={boxRef}>
+    <div className="media-pop-wrap">
       <button
+        ref={btnRef}
         type="button"
         className={`icon-btn chapter-btn${chapters?.length ? " has-ch" : ""}`}
         title={current ? `${t("章节")}：${current.title}` : t("章节目录")}
         aria-label={t("章节目录")}
+        aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
       >
         <ListTree size={15} />
       </button>
-      {open && (
-        <div className="media-pop chapter-pop">
-          <div className="pop-head">
-            <span className="pop-label">{t("章节目录")}</span>
-            {hasSegs && !chapters?.length && (
+      <Popover
+        anchorRef={btnRef}
+        open={open}
+        onClose={() => setOpen(false)}
+        prefer="up"
+        align="end"
+        className="media-pop chapter-pop"
+      >
+        <div className="pop-head">
+          <span className="pop-label">{t("章节目录")}</span>
+          {hasSegs && chapters?.length ? (
+            <button
+              type="button"
+              className="link-btn small"
+              disabled={loading}
+              onClick={() => void generateAiChapters(ep, transcript!.segments, zh)}
+            >
+              {loading ? <Loader2 size={11} className="spin" /> : <Sparkles size={11} />}
+              {t("重新划分")}
+            </button>
+          ) : null}
+        </div>
+        {chapters?.length ? (
+          <div className="chapter-list">
+            {chapters.map((ch, idx) => {
+              const active = current?.time === ch.time;
+              return (
+                <button
+                  key={`${ch.time}-${idx}`}
+                  type="button"
+                  className={active ? "on" : ""}
+                  onClick={() => {
+                    onSeek(ch.time);
+                    setOpen(false);
+                  }}
+                >
+                  <span className="num small muted">{clock(ch.time)}</span>
+                  <span className="clamp1" style={{ flex: 1 }}>
+                    {ch.title}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="chapter-empty">
+            <p className="muted small">
+              {loading ? t("AI 正在划分章节…") : t("这期简介里没有时间戳，可直接让 AI 基于字幕划分章节目录。")}
+            </p>
+            {hasSegs && (
               <button
                 type="button"
-                className="link-btn small"
+                className="btn primary sm"
                 disabled={loading}
                 onClick={() => void generateAiChapters(ep, transcript!.segments, zh)}
               >
-                {loading ? <Loader2 size={11} className="spin" /> : <Sparkles size={11} />}
-                {t("AI 生成")}
+                {loading ? <Loader2 size={12} className="spin" /> : <Sparkles size={12} />}
+                {loading ? t("正在划分…") : t("AI 生成章节")}
               </button>
             )}
           </div>
-          {chapters?.length ? (
-            <div className="chapter-list">
-              {chapters.map((ch, idx) => {
-                const active = current?.time === ch.time;
-                return (
-                  <button
-                    key={`${ch.time}-${idx}`}
-                    type="button"
-                    className={active ? "on" : ""}
-                    onClick={() => {
-                      onSeek(ch.time);
-                      setOpen(false);
-                    }}
-                  >
-                    <span className="num small muted">{clock(ch.time)}</span>
-                    <span className="clamp1" style={{ flex: 1 }}>
-                      {ch.title}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          ) : (
-            <p className="muted small" style={{ padding: "6px 8px" }}>
-              {loading ? t("AI 正在划分章节…") : t("简介里没有时间戳，可点右上角由 AI 自动划分。")}
-            </p>
-          )}
-        </div>
-      )}
+        )}
+      </Popover>
     </div>
   );
 }

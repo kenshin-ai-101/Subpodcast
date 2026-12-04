@@ -7,6 +7,8 @@
 import { useMemo, useState } from "react";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { errText, type Episode, type Segment } from "../lib/api";
+import { writeClipboardText } from "../lib/clipboard";
+import { buildSubtitlePdfHtml, savePdfDocument } from "../lib/exportPdf";
 import {
   buildCues,
   FORMATS,
@@ -15,7 +17,7 @@ import {
   type ExportFormat,
   type ExportMode,
 } from "../lib/exportTranscript";
-import { useT } from "../lib/i18n";
+import { resolveLocale, useT } from "../lib/i18n";
 import { useStore } from "../store";
 import { LearnModal } from "./LearnModal";
 import { Seg } from "./ReadingSettings";
@@ -82,9 +84,38 @@ export function SubtitleExport({
 
   const missing = foreign && content !== "original" ? segments.length - translated : 0;
 
+  const copyText = async () => {
+    const body = renderTranscript({
+      format: format === "pdf" ? "txt" : format,
+      episode,
+      cues,
+      sourceLabel,
+    });
+    try {
+      await writeClipboardText(body);
+      notify(t("已复制字幕"));
+    } catch {
+      notify(t("复制失败"));
+    }
+  };
+
   const save = async () => {
     setBusy(true);
     try {
+      if (format === "pdf") {
+        const lang = resolveLocale(useStore.getState().settings.uiLang);
+        const html = buildSubtitlePdfHtml({ episode, cues, sourceLabel, lang });
+        const path = await savePdfDocument(episode.title, html, episode.title);
+        if (path) {
+          try {
+            localStorage.setItem(LAST_KEY, JSON.stringify({ format, content }));
+          } catch {
+            /* ignore */
+          }
+          onClose();
+        }
+        return;
+      }
       const path = await runTranscriptExport({
         format,
         episode,
@@ -117,6 +148,9 @@ export function SubtitleExport({
         <>
           <button type="button" className="btn ghost sm" onClick={onClose}>
             {t("取消")}
+          </button>
+          <button type="button" className="btn ghost sm" disabled={!segments.length} onClick={() => void copyText()}>
+            {t("复制")}
           </button>
           <button type="button" className="btn primary sm" disabled={busy || !segments.length} onClick={() => void save()}>
             {busy ? t("导出中…") : t("导出…")}

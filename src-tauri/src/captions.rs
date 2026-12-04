@@ -646,11 +646,11 @@ fn parse_vtt_inline_words(raw: &str, cue_start: f64, cue_end: f64) -> Option<Vec
         for (k, tok) in toks.into_iter().enumerate() {
             let ws = s + (e - s) * (k as f64 / n);
             let we = s + (e - s) * ((k + 1) as f64 / n);
-            words.push(WordTiming {
-                s: (ws * 1000.0).round() / 1000.0,
-                e: (we.max(ws) * 1000.0).round() / 1000.0,
-                w: tok.to_string(),
-            });
+            words.push(WordTiming::plain(
+                (ws * 1000.0).round() / 1000.0,
+                (we.max(ws) * 1000.0).round() / 1000.0,
+                tok.to_string(),
+            ));
         }
     }
     (!words.is_empty()).then_some(words)
@@ -770,11 +770,11 @@ fn parse_youtube(body: &str) -> Vec<Segment> {
                             .map(|n| n.0)
                             .unwrap_or(end)
                             .max(ws);
-                        list.push(WordTiming {
-                            s: (ws * 1000.0).round() / 1000.0,
-                            e: (we * 1000.0).round() / 1000.0,
-                            w: raw_words[i].1.clone(),
-                        });
+                        list.push(WordTiming::plain(
+                            (ws * 1000.0).round() / 1000.0,
+                            (we * 1000.0).round() / 1000.0,
+                            raw_words[i].1.clone(),
+                        ));
                     }
                     Some(list)
                 } else {
@@ -841,11 +841,11 @@ fn parse_youtube(body: &str) -> Vec<Segment> {
                     for i in 0..raw_w.len() {
                         let ws = raw_w[i].0.max(s);
                         let we = raw_w.get(i + 1).map(|n| n.0).unwrap_or(end).max(ws);
-                        list.push(WordTiming {
-                            s: (ws * 1000.0).round() / 1000.0,
-                            e: (we * 1000.0).round() / 1000.0,
-                            w: raw_w[i].1.clone(),
-                        });
+                        list.push(WordTiming::plain(
+                            (ws * 1000.0).round() / 1000.0,
+                            (we * 1000.0).round() / 1000.0,
+                            raw_w[i].1.clone(),
+                        ));
                     }
                     Some(list)
                 } else {

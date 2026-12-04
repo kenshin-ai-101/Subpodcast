@@ -9,7 +9,7 @@ import { clock, date } from "./format";
 import { tNow } from "./i18n";
 
 export type ExportMode = "bilingual" | "translation" | "original";
-export type ExportFormat = "srt" | "vtt" | "ass" | "lrc" | "txt" | "md";
+export type ExportFormat = "srt" | "vtt" | "ass" | "lrc" | "txt" | "md" | "pdf";
 
 export const FORMATS: { id: ExportFormat; name: string; ext: string }[] = [
   { id: "srt", name: "SRT", ext: "srt" },
@@ -18,6 +18,7 @@ export const FORMATS: { id: ExportFormat; name: string; ext: string }[] = [
   { id: "lrc", name: "LRC", ext: "lrc" },
   { id: "txt", name: "TXT", ext: "txt" },
   { id: "md", name: "Markdown", ext: "md" },
+  { id: "pdf", name: "PDF", ext: "pdf" },
 ];
 
 export type Cue = {
@@ -168,7 +169,8 @@ export function renderTranscript(input: {
         .filter((c) => cueLines(c).length)
         .map((c) => `[${clock(c.start)}] ${cueLines(c).join("\n")}`)
         .join("\n\n")}\n`;
-    case "md": {
+    case "md":
+    case "pdf": {
       const out: string[] = [`# ${ep.title}`, ""];
       if (ep.showTitle) out.push(`${tNow("节目")}：${ep.showTitle}`);
       if (ep.published) out.push(`${tNow("日期")}：${date(ep.published)}`);

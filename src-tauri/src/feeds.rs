@@ -108,11 +108,19 @@ pub async fn resolve(input: &str) -> Result<Resolved> {
         return Ok(attach_curated_videos(expand_thin_catalog(r, raw, "").await).await);
     }
 
-    if let Some(id) = apple_id(raw) {
-        match itunes_feed_url(&id).await {
-            Ok(feed) => return fetch_rss(&feed, "podcast").await,
+    if let Some((id, cc_hint)) = apple_id_and_country(raw) {
+        match itunes_feed_url(&id, cc_hint.as_deref()).await {
+            Ok(feed) => match fetch_rss(&feed, "podcast").await {
+                Ok(r) => return Ok(r),
+                Err(err) => {
+                    if let Some(cat) = itunes_episode_catalog_by_id(&id, cc_hint.as_deref()).await {
+                        return Ok(attach_all_video_twins(cat).await);
+                    }
+                    return Err(err);
+                }
+            },
             Err(err) => {
-                if let Some(cat) = itunes_episode_catalog_by_id(&id).await {
+                if let Some(cat) = itunes_episode_catalog_by_id(&id, cc_hint.as_deref()).await {
                     return Ok(attach_all_video_twins(cat).await);
                 }
                 return Err(err);
@@ -145,13 +153,18 @@ fn normalize_exact_title(s: &str) -> String {
         .to_lowercase()
 }
 
-/// Level 4 兜底：按精确归一标题在 Apple CN / US 查找播客。
-async fn find_show_by_exact_title(title: &str) -> Result<Resolved> {
+/// Level 4 兜底：按精确归一标题在 Apple CN / US 查找最多 3 个候选开放源并依次尝试解析。
+async fn find_show_by_exact_title(title: &str, skip_url: &str) -> Result<Resolved> {
     let want = normalize_exact_title(title);
     if want.is_empty() {
         return Err(anyhow!("标题为空"));
     }
     let q = urlencoding::encode(title.trim());
+    let mut tried: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if !skip_url.trim().is_empty() {
+        tried.insert(skip_url.trim().to_ascii_lowercase());
+    }
+    let mut attempts = 0usize;
     for cc in ["CN", "US"] {
         let url = format!(
             "https://itunes.apple.com/search?media=podcast&entity=podcast&limit=10&country={cc}&term={q}"
@@ -168,28 +181,42 @@ async fn find_show_by_exact_title(title: &str) -> Result<Resolved> {
             continue;
         };
         for item in v["results"].as_array().into_iter().flatten() {
+            if attempts >= 3 {
+                break;
+            }
             let name = item["collectionName"].as_str().unwrap_or("");
             if normalize_exact_title(name) != want {
                 continue;
             }
             if let Some(feed) = item["feedUrl"].as_str().filter(|s| !s.is_empty()) {
-                if let Ok(Ok(r)) = tokio::time::timeout(
-                    std::time::Duration::from_secs(15),
-                    resolve(feed),
-                )
-                .await
-                {
-                    return Ok(r);
+                let k = feed.trim().to_ascii_lowercase();
+                if tried.insert(k) {
+                    attempts += 1;
+                    if let Ok(Ok(r)) = tokio::time::timeout(
+                        std::time::Duration::from_secs(15),
+                        resolve(feed),
+                    )
+                    .await
+                    {
+                        return Ok(r);
+                    }
                 }
             }
-            if let Some(cid) = item["collectionId"].as_i64() {
-                if let Ok(Some(r)) = tokio::time::timeout(
-                    std::time::Duration::from_secs(15),
-                    itunes_episode_catalog_by_id(&cid.to_string()),
-                )
-                .await
-                {
-                    return Ok(attach_all_video_twins(r).await);
+            if attempts < 3 {
+                if let Some(cid) = item["collectionId"].as_i64() {
+                    let cid_str = cid.to_string();
+                    let k = format!("apple:{cid_str}");
+                    if tried.insert(k) {
+                        attempts += 1;
+                        if let Ok(Some(r)) = tokio::time::timeout(
+                            std::time::Duration::from_secs(15),
+                            itunes_episode_catalog_by_id(&cid_str, Some(cc)),
+                        )
+                        .await
+                        {
+                            return Ok(attach_all_video_twins(r).await);
+                        }
+                    }
                 }
             }
         }
@@ -197,7 +224,7 @@ async fn find_show_by_exact_title(title: &str) -> Result<Resolved> {
     Err(anyhow!("未在 Apple 目录找到同名节目「{title}」"))
 }
 
-/// OPML 四级兜底解析：L1/L2 主链接（20s）→ L3 htmlUrl（15s）→ L4 精确标题查 Apple 目录。
+/// OPML 四级兜底解析：L1/L2 主链接（20s）→ L3 htmlUrl（15s）→ L4 精确标题查 Apple 目录（最多 3 个候选）。
 pub async fn resolve_with_fallback(
     input: &str,
     html_url: Option<&str>,
@@ -214,7 +241,7 @@ pub async fn resolve_with_fallback(
         }
     }
     if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
-        if let Ok(r) = find_show_by_exact_title(t).await {
+        if let Ok(r) = find_show_by_exact_title(t, input).await {
             return Ok(r);
         }
     }
@@ -268,9 +295,23 @@ pub async fn search_podcasts(term: &str, country: &str) -> Result<Vec<Show>> {
     Ok(out)
 }
 
-async fn search_apple_podcasts(term: &str, country: &str) -> Result<Vec<Show>> {
+/// 记录 Apple collectionId 命中的有效商店区（避免后续 lookup 反复试探）。
+static APPLE_ID_COUNTRY: once_cell::sync::Lazy<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+    once_cell::sync::Lazy::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn remember_apple_country(id: &str, cc: &str) {
+    if let Ok(mut map) = APPLE_ID_COUNTRY.lock() {
+        map.insert(id.to_string(), cc.to_ascii_lowercase());
+    }
+}
+
+fn cached_apple_country(id: &str) -> Option<String> {
+    APPLE_ID_COUNTRY.lock().ok()?.get(id).cloned()
+}
+
+async fn search_apple_storefront(term: &str, cc: &str) -> Result<Vec<(Option<i64>, Show)>> {
     let q = urlencoding::encode(term);
-    let cc = if country.is_empty() { "US" } else { country };
+    let cc_low = cc.to_ascii_lowercase();
     let url = format!(
         "https://itunes.apple.com/search?media=podcast&entity=podcast&limit=25&country={cc}&term={q}"
     );
@@ -278,37 +319,89 @@ async fn search_apple_podcasts(term: &str, country: &str) -> Result<Vec<Show>> {
     let v: serde_json::Value = serde_json::from_str(&body)?;
     let mut out = Vec::new();
     for item in v["results"].as_array().into_iter().flatten() {
+        let cid = item["collectionId"].as_i64();
+        if let Some(id) = cid {
+            remember_apple_country(&id.to_string(), &cc_low);
+        }
         let feed = item["feedUrl"]
             .as_str()
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .or_else(|| {
-                item["collectionId"]
-                    .as_i64()
-                    .map(|cid| format!("https://podcasts.apple.com/podcast/id{cid}"))
+                cid.map(|id| format!("https://podcasts.apple.com/{cc_low}/podcast/id{id}"))
             });
         let Some(feed) = feed else {
             continue;
         };
         let kind = if is_xyzfm(&feed) { "xiaoyuzhou" } else { "podcast" };
-        out.push(Show {
-            id: short_hash(&feed, 16),
-            kind: kind.into(),
-            title: item["collectionName"].as_str().unwrap_or("Untitled").into(),
-            author: item["artistName"].as_str().map(str::to_string),
-            cover: item["artworkUrl600"]
-                .as_str()
-                .or(item["artworkUrl100"].as_str())
-                .map(str::to_string),
-            feed_url: feed,
-            link: item["collectionViewUrl"].as_str().map(str::to_string),
-            description: None,
-            updated_at: now_ms(),
-            episode_count: 0,
-            new_count: 0,
-        });
+        out.push((
+            cid,
+            Show {
+                id: short_hash(&feed, 16),
+                kind: kind.into(),
+                title: item["collectionName"].as_str().unwrap_or("Untitled").into(),
+                author: item["artistName"].as_str().map(str::to_string),
+                cover: item["artworkUrl600"]
+                    .as_str()
+                    .or(item["artworkUrl100"].as_str())
+                    .map(str::to_string),
+                feed_url: feed,
+                link: item["collectionViewUrl"].as_str().map(str::to_string),
+                description: None,
+                updated_at: now_ms(),
+                episode_count: 0,
+                new_count: 0,
+            },
+        ));
     }
     Ok(out)
+}
+
+/// 双区（主区 + 补区 CN/US）并发检索 Apple Podcasts 并按 collectionId / feedUrl 去重合并，解决国区播客搜得到订不了。
+async fn search_apple_podcasts(term: &str, country: &str) -> Result<Vec<Show>> {
+    let primary = if country.is_empty() { "US" } else { country };
+    let secondary = if primary.eq_ignore_ascii_case("CN") {
+        "US"
+    } else {
+        "CN"
+    };
+    let (r1, r2) = tokio::join!(
+        search_apple_storefront(term, primary),
+        search_apple_storefront(term, secondary),
+    );
+    let mut seen_cid = std::collections::HashSet::new();
+    let mut seen_feed = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let mut push_all = |items: Vec<(Option<i64>, Show)>| {
+        for (cid, show) in items {
+            if let Some(id) = cid {
+                if !seen_cid.insert(id) {
+                    continue;
+                }
+            }
+            let fk = show.feed_url.trim().to_ascii_lowercase();
+            if !seen_feed.insert(fk) {
+                continue;
+            }
+            out.push(show);
+        }
+    };
+    match (r1, r2) {
+        (Ok(a), Ok(b)) => {
+            push_all(a);
+            push_all(b);
+            Ok(out)
+        }
+        (Ok(a), Err(_)) => {
+            push_all(a);
+            Ok(out)
+        }
+        (Err(_), Ok(b)) => {
+            push_all(b);
+            Ok(out)
+        }
+        (Err(e), Err(_)) => Err(e),
+    }
 }
 
 /// YouTube 频道搜索页（频道筛选）里读 ytInitialData，最多 3 条。
@@ -607,12 +700,12 @@ async fn fetch_rss(feed_url: &str, kind_hint: &str) -> Result<Resolved> {
         if let Some(pid) = preferred_xyz_pid(&xml) {
             return xiaoyuzhou_show(&pid).await;
         }
-        if let Some(aid) = Regex::new(r#"podcasts\.apple\.com/[^\s"'<>]*?id(\d{6,})"#)
+        if let Some((aid, cc)) = Regex::new(r#"podcasts\.apple\.com/(?:([a-zA-Z]{2})/)?[^\s"'<>]*?id(\d{6,})"#)
             .ok()
             .and_then(|re| re.captures(&xml))
-            .map(|c| c[1].to_string())
+            .map(|c| (c[2].to_string(), c.get(1).map(|m| m.as_str().to_ascii_lowercase())))
         {
-            if let Ok(feed) = itunes_feed_url(&aid).await {
+            if let Ok(feed) = itunes_feed_url(&aid, cc.as_deref()).await {
                 if feed != actual_url {
                     return Box::pin(fetch_rss(&feed, "podcast")).await;
                 }
@@ -1758,10 +1851,69 @@ pub fn rebind_episodes(eps: &mut [Episode], show_id: &str) {
     }
 }
 
-async fn itunes_feed_url(id: &str) -> Result<String> {
-    let url = format!("https://itunes.apple.com/lookup?id={id}&entity=podcast");
-    let body = net::get_text(&url).await?;
-    let v: serde_json::Value = serde_json::from_str(&body)?;
+/// 跨商店区探测 Apple lookup：依次尝试提示区 / 缓存区 / us / cn / hk / tw / jp / gb，连续 2 次网络异常即熔断。
+async fn fetch_apple_lookup_in(
+    id: &str,
+    entity: &str,
+    limit: Option<usize>,
+    country_hint: Option<&str>,
+) -> Result<(serde_json::Value, String)> {
+    let mut regions: Vec<String> = Vec::with_capacity(8);
+    let mut push_cc = |cc: &str| {
+        let low = cc.trim().to_ascii_lowercase();
+        if low.len() == 2 && low.chars().all(|c| c.is_ascii_alphabetic()) && !regions.contains(&low)
+        {
+            regions.push(low);
+        }
+    };
+    if let Some(h) = country_hint {
+        push_cc(h);
+    }
+    if let Some(c) = cached_apple_country(id) {
+        push_cc(&c);
+    }
+    for cc in ["us", "cn", "hk", "tw", "jp", "gb"] {
+        push_cc(cc);
+    }
+    let mut net_errs = 0usize;
+    let mut last_err = anyhow!("Apple Podcasts 未返回此节目");
+    for cc in regions {
+        let url = match limit {
+            Some(lim) => format!(
+                "https://itunes.apple.com/lookup?id={id}&entity={entity}&limit={lim}&country={cc}"
+            ),
+            None => format!("https://itunes.apple.com/lookup?id={id}&entity={entity}&country={cc}"),
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(10), net::get_text(&url)).await {
+            Ok(Ok(body)) => {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                    if v["results"].as_array().is_some_and(|a| !a.is_empty()) {
+                        remember_apple_country(id, &cc);
+                        return Ok((v, cc));
+                    }
+                }
+            }
+            Ok(Err(e)) => {
+                last_err = e;
+                net_errs += 1;
+                if net_errs >= 2 {
+                    break;
+                }
+            }
+            Err(_) => {
+                last_err = anyhow!("Apple 目录查询超时");
+                net_errs += 1;
+                if net_errs >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+async fn itunes_feed_url(id: &str, country_hint: Option<&str>) -> Result<String> {
+    let (v, _) = fetch_apple_lookup_in(id, "podcast", None, country_hint).await?;
     v["results"]
         .as_array()
         .and_then(|a| a.first())
@@ -1771,18 +1923,18 @@ async fn itunes_feed_url(id: &str) -> Result<String> {
         .ok_or_else(|| anyhow!("找不到 Apple Podcasts 的 RSS"))
 }
 
-/// 当 Apple lookup 不提供 feedUrl 时，直接通过 collectionId 拉取 Apple 单集目录（最多 200 期）。
-async fn itunes_episode_catalog_by_id(cid: &str) -> Option<Resolved> {
-    let url = format!("https://itunes.apple.com/lookup?id={cid}&entity=podcastEpisode&limit=200");
-    let body = net::get_text(&url).await.ok()?;
-    let v: serde_json::Value = serde_json::from_str(&body).ok()?;
+/// 当 Apple lookup 不提供 feedUrl 时，直接通过 collectionId 跨区拉取 Apple 单集目录（最多 200 期）。
+async fn itunes_episode_catalog_by_id(cid: &str, country_hint: Option<&str>) -> Option<Resolved> {
+    let (v, cc) = fetch_apple_lookup_in(cid, "podcastEpisode", Some(200), country_hint)
+        .await
+        .ok()?;
     let results = v["results"].as_array()?;
     let head = results.first()?;
     let feed = head["feedUrl"]
         .as_str()
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| format!("https://podcasts.apple.com/podcast/id{cid}"));
+        .unwrap_or_else(|| format!("https://podcasts.apple.com/{cc}/podcast/id{cid}"));
     let show_title = head["collectionName"].as_str().unwrap_or("Apple 播客").to_string();
     let author = head["artistName"].as_str().map(str::to_string);
     let cover = head["artworkUrl600"]
@@ -2071,6 +2223,17 @@ async fn youtube_channel_id(input: &str) -> Result<String> {
         .find(&html)
         .map(|m| m.as_str().to_string())
         .ok_or_else(|| anyhow!("无法解析 YouTube 频道 ID"))
+}
+
+fn apple_id_and_country(s: &str) -> Option<(String, Option<String>)> {
+    let id = apple_id(s)?;
+    static APPLE_CC_RE: once_cell::sync::Lazy<Regex> = once_cell::sync::Lazy::new(|| {
+        Regex::new(r"(?i)(?:podcasts|itunes)\.apple\.com/([a-z]{2})/podcast/").expect("apple cc regex")
+    });
+    let cc = APPLE_CC_RE
+        .captures(s)
+        .map(|c| c[1].to_ascii_lowercase());
+    Some((id, cc))
 }
 
 fn apple_id(s: &str) -> Option<String> {

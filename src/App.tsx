@@ -78,6 +78,12 @@ export default function App() {
       // 预热 iframe API，视频首点少等一轮脚本
       void loadYouTube().catch(() => {});
       window.setTimeout(() => void remindReview(), 4000);
+      // 启动 30 秒后如开启「时间轴精对齐」且缺模型，静默触发后台下载（已存在则立即返回）
+      window.setTimeout(() => {
+        if (useStore.getState().settings.asrAlign !== false) {
+          void api.alignerEnsure().catch(() => {});
+        }
+      }, 30_000);
       stopSync = startAutoSync();
       stopRefine = startRefineWatcher();
     });
@@ -245,6 +251,13 @@ export default function App() {
         const next = order[((idx >= 0 ? idx : 0) + 1) % order.length]!;
         e.preventDefault();
         void st.saveSettings({ subtitleMode: next });
+        return;
+      }
+      if (hit("toggleStamps")) {
+        e.preventDefault();
+        const next = st.settings.readStamps === "hide" ? "show" : "hide";
+        void st.saveSettings({ readStamps: next });
+        st.notify(next === "hide" ? tNow("已隐藏文中时间戳（按住 ⌥ 可临时查看）") : tNow("已显示文中时间戳"));
         return;
       }
       if (hit("subBigger")) {

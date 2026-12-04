@@ -75,7 +75,9 @@ import { ReadAloudSettings } from "./ReadAloud";
 import { SubtitleExport } from "./SubtitleExport";
 import { openVideoClipDialog } from "./VideoClipDialog";
 import { YouTubeAccount } from "./YouTubeAccount";
-import { useRefine } from "../lib/refineJob";
+import { pauseRefine, resumeRefine, useRefine } from "../lib/refineJob";
+import { useLiveTrack } from "../lib/liveTranslate";
+import { usePlaceholders } from "../lib/machinePlaceholder";
 import { hasCloudAsrKey } from "../lib/settings";
 
 type Mode = "bilingual" | "translation" | "original";
@@ -646,8 +648,11 @@ function NoTranscript({
     );
   }
 
+  const liveTrack = useLiveTrack((s) => s.byEp[ep.id]);
+  const livePlaceholders = usePlaceholders((s) => s.byEp[ep.id]);
   if (asrRunning || (asrProgress && asrProgress.stage !== "done" && asrProgress.stage !== "error")) {
-    const live = asrProgress?.live ?? [];
+    const live = liveTrack?.segments.length ? liveTrack.segments : (asrProgress?.live ?? []);
+    const liveItems = liveTrack?.items;
     const visibleLive = live.length > 200 ? live.slice(-200) : live;
     const omittedCount = live.length - visibleLive.length;
     const pct = Math.round((asrProgress?.progress ?? 0) * 100);
@@ -679,29 +684,38 @@ function NoTranscript({
               {t("已折叠前 {count} 句，识别完成后显示全部", { count: omittedCount })}
             </div>
           )}
-          {visibleLive.map((s, i) => (
-            <div
-              className="line live"
-              key={`${s.start}-${omittedCount + i}`}
-              role="button"
-              tabIndex={0}
-              onClick={() => current?.id === ep.id && player?.seek(s.start)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") {
-                  e.preventDefault();
-                  current?.id === ep.id && player?.seek(s.start);
-                }
-              }}
-            >
-              <span className="line-time">{clock(s.start)}</span>
-              <div className="line-text">
-                <p className="orig">
-                  {s.text}
-                  {i === visibleLive.length - 1 && <span className="live-caret" aria-hidden />}
-                </p>
+          {visibleLive.map((s, i) => {
+            const absIdx = omittedCount + i;
+            const liveZh = liveItems?.[absIdx];
+            const phZh = !liveZh ? livePlaceholders?.[absIdx] : undefined;
+            const shownZh = liveZh ?? phZh;
+            return (
+              <div
+                className="line live"
+                key={`${s.start}-${absIdx}`}
+                role="button"
+                tabIndex={0}
+                onClick={() => current?.id === ep.id && player?.seek(s.start)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    current?.id === ep.id && player?.seek(s.start);
+                  }
+                }}
+              >
+                <span className="line-time">{clock(s.start)}</span>
+                <div className="line-text">
+                  {shownZh && (
+                    <div className={`zh${!liveZh && phZh ? " machine" : ""}`}>{shownZh}</div>
+                  )}
+                  <p className="orig">
+                    {s.text}
+                    {i === visibleLive.length - 1 && <span className="live-caret" aria-hidden />}
+                  </p>
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
           {!live.length && (
             <AsrProgressView
               stage={asrProgress?.stage}
@@ -1339,6 +1353,7 @@ function PanelMenu({
 
 export function TranscriptPane({ episode }: { episode: Episode }) {
   const refine = useRefine((r) => r[episode.id]);
+  const placeholders = usePlaceholders((s) => s.byEp[episode.id]);
   const t = useT();
   const { subtitleMode, subtitleOrder, learnOn, learnCard, learnPauseCard, clipTools } = useStore(
     useShallow((s) => ({
@@ -1915,8 +1930,24 @@ export function TranscriptPane({ episode }: { episode: Episode }) {
       ) : null}
       {aligning && hasMedia && <AlignBar onClose={() => setAligning(false)} />}
       {translation?.running && <div className="translate-bar">{t("正在翻译成中文…")}</div>}
-      {!translation?.running && refine?.phase === "running" && refine.total > 0 && (
-        <div className="translate-bar">{t("边听边精修 {done}/{total}", { done: refine.done, total: refine.total })}</div>
+      {!translation?.running && (refine?.phase === "running" || refine?.phase === "paused") && refine.total > 0 && (
+        <div className="translate-bar">
+          <span>
+            {refine.phase === "paused"
+              ? t("精修已暂停 {done}/{total}", { done: refine.done, total: refine.total })
+              : t("边听边精修 {done}/{total}", { done: refine.done, total: refine.total })}
+          </span>
+          <span className="spacer" />
+          {refine.phase === "paused" ? (
+            <button type="button" className="link-btn small" onClick={() => resumeRefine(episode.id)}>
+              {t("继续")}
+            </button>
+          ) : (
+            <button type="button" className="link-btn small" onClick={() => pauseRefine(episode.id)}>
+              {t("暂停")}
+            </button>
+          )}
+        </div>
       )}
       {translation?.error &&
         (() => {
@@ -1973,6 +2004,7 @@ export function TranscriptPane({ episode }: { episode: Episode }) {
             const i = displayIndices[pos]!;
             const s = segs[i]!;
             const zh = translation?.items?.[i];
+            const phZh = !zh ? placeholders?.[i] : undefined;
             const pending = foreign && !!translation?.running;
             const showZh = foreign && lineMode !== "original";
             // 外语节目切到「中文」模式时只显示中文，不显示英文原文（即使开启了学英语标词）
@@ -2001,6 +2033,10 @@ export function TranscriptPane({ episode }: { episode: Episode }) {
                   ) : (
                     zh
                   )}
+                </div>
+              ) : phZh ? (
+                <div key="zh" className="zh machine" title={t("机翻临时占位，AI 译文到达后自动替换")}>
+                  {phZh}
                 </div>
               ) : pending ? (
                 <span key="zh" className="skeleton" />

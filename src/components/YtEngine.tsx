@@ -308,7 +308,7 @@ export function YtEngine() {
         clock.setPlaying(isPlaying);
         const raw = p.getCurrentTime();
         const smooth = clock.sample(raw);
-        track(ep, smooth, p.getDuration());
+        track(ep, smooth, p.getDuration(), handleRef.current);
         noteListening(ep, isPlaying);
         if (isPlaying && ep.videoId) trackWatchForAutoCache(ep.videoId, dtSec);
       } catch {
@@ -335,7 +335,7 @@ export function YtEngine() {
       const isPlaying = !el.paused && !el.ended;
       clock.setPlaying(isPlaying);
       const smooth = clock.sample(el.currentTime);
-      track(ep, smooth, el.duration || undefined);
+      track(ep, smooth, el.duration || undefined, handleRef.current);
       noteListening(ep, isPlaying);
       if (isPlaying && ep.videoId && !shell) trackWatchForAutoCache(ep.videoId, dtSec);
     };
@@ -1005,7 +1005,7 @@ export function YtEngine() {
         el.currentTime = target;
       }
       clockRef.current.reset(el.currentTime);
-      track(ep, el.currentTime, el.duration);
+      track(ep, el.currentTime, el.duration, handleRef.current);
       if (wantPlayRef.current || useStore.getState().playWhenReady === ep.id || useStore.getState().playing) {
         wantPlayRef.current = true;
         useStore.getState().set({ playWhenReady: null });

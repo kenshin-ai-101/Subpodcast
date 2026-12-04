@@ -25,12 +25,22 @@ export function youtubeChannelKey(u: string): string | null {
   return tail ? `UC${tail}` : null;
 }
 
+export function applePodcastId(u: string): string | null {
+  const s = u.trim();
+  if (/^\d{6,}$/.test(s)) return s;
+  if (!/(?:podcasts|itunes)\.apple\.com/i.test(s)) return null;
+  const m = s.match(/id(\d{6,})/i);
+  return m ? m[1]! : null;
+}
+
 export function canonicalFeedKey(u: string): string {
   const s = u.trim();
   const xyz = xiaoyuzhouPid(s);
   if (xyz) return `xyz:${xyz}`;
   const yt = youtubeChannelKey(s);
   if (yt) return `yt:${yt}`;
+  const apple = applePodcastId(s);
+  if (apple) return `apple:${apple}`;
   return s
     .replace(/^(?:feeds?|podcasts?|pcast|itpc):\/\/(?:https?:\/\/)?/i, "")
     .replace(/^https?:\/\//i, "")

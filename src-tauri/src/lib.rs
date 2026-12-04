@@ -8,6 +8,7 @@ mod agents;
 mod align;
 mod anki;
 pub mod asr;
+mod asr_context;
 mod captions;
 pub mod cli_install;
 mod clip;
@@ -26,6 +27,7 @@ mod model;
 mod net;
 mod netcheck;
 mod offline;
+mod pdf;
 mod qiaomu;
 mod secrets;
 mod shadow;
@@ -1216,6 +1218,114 @@ async fn share_guide(
     .map_err(e)
 }
 
+/// 查别人分享的 AI 精读长文；命中后写入 blob article + article-from=shared。
+#[tauri::command]
+async fn shared_article(
+    state: State<'_, AppState>,
+    episode_id: String,
+    lang: Option<String>,
+) -> Res<Option<String>> {
+    let ep = {
+        let conn = state.db.lock().map_err(e)?;
+        db::get_episode(&conn, &episode_id)
+            .map_err(e)?
+            .ok_or_else(|| "单集不存在".to_string())?
+    };
+    let Some(text) = shared::lookup_article(&shared::keys(&ep), lang.as_deref().unwrap_or("")).await
+    else {
+        return Ok(None);
+    };
+    let conn = state.db.lock().map_err(e)?;
+    let _ = db::set_blob(&conn, &episode_id, "article", &text);
+    let _ = db::set_blob(&conn, &episode_id, "article-from", "shared");
+    Ok(Some(text))
+}
+
+/// 匿名上传本机 AI 精读长文（受 shareTranscripts 约束）；同时清掉 article-from。
+#[tauri::command]
+async fn share_article(
+    state: State<'_, AppState>,
+    episode_id: String,
+    text: String,
+    model: String,
+    lang: Option<String>,
+) -> Res<String> {
+    let (ep, on, install) = {
+        let conn = state.db.lock().map_err(e)?;
+        let ep = db::get_episode(&conn, &episode_id)
+            .map_err(e)?
+            .ok_or_else(|| "单集不存在".to_string())?;
+        let on = share_on(&conn);
+        let _ = db::set_blob(&conn, &episode_id, "article-from", "");
+        (ep, on, install_id(&conn))
+    };
+    let keys = shared::keys(&ep);
+    if !on || keys.is_empty() || text.trim().is_empty() {
+        return Ok("skipped".into());
+    }
+    shared::upload_article(
+        &keys,
+        &ep.title,
+        ep.show_title.as_deref().unwrap_or(""),
+        lang.as_deref().unwrap_or("zh-CN"),
+        &model,
+        &text,
+        install,
+    )
+    .await
+    .map_err(e)
+}
+
+/// 查别人分享的 AI 章节列表；前端命中后自行写入 ai-chapters 缓存。
+#[tauri::command]
+async fn shared_chapters(
+    state: State<'_, AppState>,
+    episode_id: String,
+    lang: Option<String>,
+) -> Res<Option<Vec<shared::SharedChapter>>> {
+    let ep = {
+        let conn = state.db.lock().map_err(e)?;
+        db::get_episode(&conn, &episode_id)
+            .map_err(e)?
+            .ok_or_else(|| "单集不存在".to_string())?
+    };
+    Ok(shared::lookup_chapters(&shared::keys(&ep), lang.as_deref().unwrap_or("")).await)
+}
+
+/// 匿名上传本机 AI 生成的章节列表（受 shareTranscripts 约束）。
+#[tauri::command]
+async fn share_chapters(
+    state: State<'_, AppState>,
+    episode_id: String,
+    chapters: Vec<shared::SharedChapter>,
+    model: String,
+    lang: Option<String>,
+) -> Res<String> {
+    let (ep, on, install) = {
+        let conn = state.db.lock().map_err(e)?;
+        let ep = db::get_episode(&conn, &episode_id)
+            .map_err(e)?
+            .ok_or_else(|| "单集不存在".to_string())?;
+        let on = share_on(&conn);
+        (ep, on, install_id(&conn))
+    };
+    let keys = shared::keys(&ep);
+    if !on || keys.is_empty() || chapters.is_empty() {
+        return Ok("skipped".into());
+    }
+    shared::upload_chapters(
+        &keys,
+        &ep.title,
+        ep.show_title.as_deref().unwrap_or(""),
+        lang.as_deref().unwrap_or("zh-CN"),
+        &model,
+        &chapters,
+        install,
+    )
+    .await
+    .map_err(e)
+}
+
 /// 豆包 TTS：返回 base64 WAV（至多 1000 字）。
 #[tauri::command]
 async fn tts_speak(text: String, voice: String, resource: Option<String>) -> Res<String> {
@@ -1287,13 +1397,15 @@ fn local_tts_delete(state: State<'_, AppState>, id: String) -> Res<()> {
     local_tts::delete(&state.data, &id).map_err(e)
 }
 
-/// 匿名上传已完成的中文机翻（仅 ASR/共享来源；受 shareTranscripts 约束）。
+/// 匿名上传已完成的中文机翻或精修译文（仅 ASR/共享来源；受 shareTranscripts 约束）。
 #[tauri::command]
 async fn share_translation(
     state: State<'_, AppState>,
     episode_id: String,
     engine: String,
     model: String,
+    tier: Option<String>,
+    prompt_version: Option<u32>,
 ) -> Res<String> {
     let (ep, t, items, made_by, on, install) = {
         let conn = state.db.lock().map_err(e)?;
@@ -1356,7 +1468,15 @@ async fn share_translation(
         translation: Some(("zh-CN".to_string(), items)),
         audio: load_audio_ref(&state, &episode_id),
     };
-    shared::upload_with(&keys, meta, &t.segments, &engine, &model)
+    shared::upload_with_tier(
+        &keys,
+        meta,
+        &t.segments,
+        &engine,
+        &model,
+        tier.as_deref(),
+        prompt_version,
+    )
         .await
         .map_err(e)
 }
@@ -2043,11 +2163,11 @@ async fn transcribe_cloud_chunk(
             let text = w["word"].as_str()?.trim().to_string();
             let s = (offset_sec + w["start"].as_f64()?).max(offset_sec);
             let e = (offset_sec + w["end"].as_f64()?).max(s).min(chunk_end + 0.5);
-            (!text.is_empty()).then_some(model::WordTiming {
-                s: (s * 1000.0).round() / 1000.0,
-                e: (e * 1000.0).round() / 1000.0,
-                w: text,
-            })
+            (!text.is_empty()).then_some(model::WordTiming::plain(
+                (s * 1000.0).round() / 1000.0,
+                (e * 1000.0).round() / 1000.0,
+                text,
+            ))
         })
         .collect();
 
@@ -2688,6 +2808,31 @@ fn save_text(path: String, text: String) -> Res<()> {
     std::fs::write(p, text).map_err(e)
 }
 
+/// 将独立无脚本 HTML 文档通过本机 WebView 渲染并原子落盘为 A4 PDF。
+#[tauri::command]
+async fn export_pdf(
+    app: AppHandle,
+    path: String,
+    html: String,
+    title: Option<String>,
+) -> Res<()> {
+    let p = std::path::PathBuf::from(&path);
+    let ext_ok = p
+        .extension()
+        .and_then(|x| x.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"));
+    let hidden = p
+        .file_name()
+        .and_then(|x| x.to_str())
+        .is_some_and(|n| n.starts_with('.'));
+    if !ext_ok || hidden {
+        return Err("仅支持导出 .pdf 文件".into());
+    }
+    pdf::render_html_to_pdf(&app, p, title.unwrap_or_else(|| "Subpodcast".into()), html)
+        .await
+        .map_err(e)
+}
+
 /// 高光切片：FFmpeg 是否就绪、能否硬编。
 #[tauri::command(async)]
 fn video_clip_env(state: State<'_, AppState>) -> videoclip::FfmpegStatus {
@@ -2894,6 +3039,19 @@ async fn retranscribe_clip(
                     .await
                     .map_err(e)?
                     .map_err(e)?;
+                let clip_hints = episode_id.as_deref().and_then(|eid| {
+                    let conn = state.db.lock().ok()?;
+                    let ep = db::get_episode(&conn, eid).ok()??;
+                    let ep_ctx = db::get_blob(&conn, &ep.id, "ctx").ok().flatten();
+                    let show_ctx = db::get_blob(&conn, &format!("show:{}", ep.show_id), "show-ctx")
+                        .ok()
+                        .flatten();
+                    Some(asr_context::build_hints(
+                        &ep,
+                        ep_ctx.as_deref(),
+                        show_ctx.as_deref(),
+                    ))
+                });
                 let app_ev = app.clone();
                 let jid = job_id.clone();
                 asr::run_crispasr_stream(
@@ -2903,6 +3061,7 @@ async fn retranscribe_clip(
                     lang,
                     &work,
                     silero.as_deref(),
+                    clip_hints.as_ref(),
                     cancel.clone(),
                     move |ev| {
                         if let asr::WorkerEvent::Progress(p) = ev {
@@ -3745,9 +3904,8 @@ async fn align_audio(
 
     let has_fp = aref.as_ref().is_some_and(|a| a.fp.is_some() || a.has_fp);
     let probe_model = resolve_probe_model(&state.data, model.as_deref());
-    // 无声纹时：只要本机已有任一 ASR 模型且存在字幕，自动开启探针对齐（不再强制点手动按钮）
-    let can_auto_probe = !has_fp && probe_model.is_some() && transcript_opt.is_some();
-    if !has_fp && !force && !can_auto_probe {
+    // 播放中不再自动启动无声纹的本机 ASR 探针，避免打断起播与占用 CPU；仅用户主动触发（force）才跑探针
+    if !has_fp && !force {
         return reply_none("unknown");
     }
 
@@ -4291,6 +4449,9 @@ async fn download_asr_model(
         );
     })
     .await;
+    if result.is_ok() && id.to_ascii_lowercase().starts_with("qwen") && wordalign::enabled() {
+        wordalign::start_download(data, mirror);
+    }
     result.map_err(e)
 }
 
@@ -4392,6 +4553,16 @@ async fn local_transcribe(app: AppHandle, state: State<'_, AppState>, req: Local
             if samples.is_empty() {
                 return Err("音频解码为空".into());
             }
+            let ep_hints = {
+                let conn = state.db.lock().ok();
+                let ep_ctx = conn
+                    .as_deref()
+                    .and_then(|c| db::get_blob(c, &ep.id, "ctx").ok().flatten());
+                let show_ctx = conn
+                    .as_deref()
+                    .and_then(|c| db::get_blob(c, &format!("show:{}", ep.show_id), "show-ctx").ok().flatten());
+                asr_context::build_hints(&ep, ep_ctx.as_deref(), show_ctx.as_deref())
+            };
             emit_asr("transcribe", 0.14, Some("识别中…"));
             let mut last_pct = 0.14f64;
             let segs = asr::run_crispasr_stream(
@@ -4401,6 +4572,7 @@ async fn local_transcribe(app: AppHandle, state: State<'_, AppState>, req: Local
                 &language,
                 &work,
                 silero.as_deref(),
+                Some(&ep_hints),
                 cancel.clone(),
                 |ev| match ev {
                     asr::WorkerEvent::Progress(p) => {
@@ -4637,6 +4809,10 @@ pub fn run() {
             shared_exists,
             shared_guide,
             share_guide,
+            shared_article,
+            share_article,
+            shared_chapters,
+            share_chapters,
             share_translation,
             share_polished,
             tts_speak,
@@ -4697,6 +4873,7 @@ pub fn run() {
             open_mic_settings,
             export_anki,
             save_text,
+            export_pdf,
             video_clip_env,
             video_clip_warm,
             video_clip_prepare,

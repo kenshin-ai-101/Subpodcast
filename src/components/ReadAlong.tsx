@@ -4,7 +4,7 @@
  * [POS]: DeepRead 顶栏与正文；进度跟 TTS，不跟播客时钟
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { useShallow } from "zustand/react/shallow";
 import {
   ChevronDown,
@@ -31,6 +31,42 @@ import { isKeyError } from "../lib/tts";
 import { useStore } from "../store";
 import { RatePicker } from "./RatePicker";
 import { ReadAloudSettings } from "./ReadAloud";
+import { Tooltip } from "./Tooltip";
+
+/** 2px 细线字数加权朗读进度条，贴在 `.deep-head` 底部。 */
+export function ReadAlongProgress({ owner, sentences }: { owner: string; sentences: string[] }) {
+  const { active, index, spoken, state } = useReadAlong(
+    useShallow((s) => ({
+      active: s.owner === owner,
+      index: s.index,
+      spoken: s.spoken,
+      state: s.state,
+    })),
+  );
+  const { prefix, totalChars } = useMemo(() => {
+    const p: number[] = [0];
+    let acc = 0;
+    for (const s of sentences) {
+      acc += Math.max(1, s.length);
+      p.push(acc);
+    }
+    return { prefix: p, totalChars: acc };
+  }, [sentences]);
+
+  if (!active || totalChars <= 0) return null;
+  const doneChars =
+    state === "ended"
+      ? totalChars
+      : (prefix[Math.min(index, sentences.length)] ?? 0) +
+        Math.min(spoken, sentences[index]?.length ?? 0);
+  const pct = Math.max(0, Math.min(100, (doneChars / totalChars) * 100));
+
+  return (
+    <div className="ra-progress" aria-hidden>
+      <div className="ra-progress-fill" style={{ width: `${pct.toFixed(2)}%` }} />
+    </div>
+  );
+}
 
 /** 顶栏控制：`owner` 标识文章，`sentences` 为已标记句列表。 */
 export function ReadAlongControls({ owner, sentences }: { owner: string; sentences: string[] }) {
@@ -61,95 +97,95 @@ export function ReadAlongControls({ owner, sentences }: { owner: string; sentenc
     <div className="read-aloud read-along" ref={box}>
       {!active ? (
         <>
-          <button
-            type="button"
-            className="btn sm"
-            disabled={!total}
-            title={t("朗读全文，点任意一句可从那里读")}
-            onClick={() => startReading(owner, sentences, resume)}
-          >
-            <Volume2 size={13} /> {resume ? t("继续朗读") : t("朗读")}
-          </button>
-          {resume > 0 && (
+          <Tooltip label={t("朗读全文，点任意一句可从那里读")}>
             <button
               type="button"
-              className="icon-btn sm"
-              title={t("从头读")}
-              aria-label={t("从头读")}
-              onClick={() => startReading(owner, sentences, 0)}
+              className="btn sm"
+              disabled={!total}
+              onClick={() => startReading(owner, sentences, resume)}
             >
-              <RotateCcw size={13} />
+              <Volume2 size={13} /> {resume ? t("继续朗读") : t("朗读")}
             </button>
+          </Tooltip>
+          {resume > 0 && (
+            <Tooltip label={t("从头读")}>
+              <button
+                type="button"
+                className="icon-btn sm"
+                aria-label={t("从头读")}
+                onClick={() => startReading(owner, sentences, 0)}
+              >
+                <RotateCcw size={13} />
+              </button>
+            </Tooltip>
           )}
         </>
       ) : (
         <div className="ra-bar" role="group" aria-label={t("朗读控制")}>
-          <button
-            type="button"
-            className="icon-btn sm ra-skip"
-            title={t("上一句")}
-            aria-label={t("上一句")}
-            disabled={index <= 0}
-            onClick={() => seekReading(index - 1)}
-          >
-            <SkipBack size={13} />
-          </button>
-          <button
-            type="button"
-            className={`ra-play ${busy ? "busy" : ""}`}
-            title={state === "ended" ? t("重新朗读") : playing ? t("暂停") : t("继续")}
-            aria-label={state === "ended" ? t("重新朗读") : playing ? t("暂停") : t("继续")}
-            onClick={toggleReading}
-          >
-            {busy ? (
-              <Loader2 size={14} className="spin" />
-            ) : state === "ended" ? (
-              <RotateCcw size={13} />
-            ) : playing ? (
-              <Pause size={13} fill="currentColor" />
-            ) : (
-              <Play size={13} fill="currentColor" />
-            )}
-          </button>
-          <button
-            type="button"
-            className="icon-btn sm ra-skip"
-            title={t("下一句")}
-            aria-label={t("下一句")}
-            disabled={index >= total - 1}
-            onClick={() => seekReading(index + 1)}
-          >
-            <SkipForward size={13} />
-          </button>
-          <span className="ra-pos num" aria-live="polite">
-            {state === "ended"
-              ? t("读完了")
-              : busy && index === 0
-                ? t("正在准备…")
-                : `${index + 1} / ${total}`}
-          </span>
-          <button
-            type="button"
-            className="icon-btn sm"
-            title={t("停止朗读")}
-            aria-label={t("停止朗读")}
-            onClick={stopReading}
-          >
-            <X size={13} />
-          </button>
+          <Tooltip label={t("上一句")}>
+            <button
+              type="button"
+              className="icon-btn sm ra-skip"
+              aria-label={t("上一句")}
+              disabled={index <= 0}
+              onClick={() => seekReading(index - 1)}
+            >
+              <SkipBack size={13} />
+            </button>
+          </Tooltip>
+          <Tooltip label={state === "ended" ? t("重新朗读") : playing ? t("暂停") : t("继续")}>
+            <button
+              type="button"
+              className={`ra-play ${busy ? "busy" : ""}`}
+              aria-label={state === "ended" ? t("重新朗读") : playing ? t("暂停") : t("继续")}
+              onClick={toggleReading}
+            >
+              {busy ? (
+                <Loader2 size={14} className="spin" />
+              ) : state === "ended" ? (
+                <RotateCcw size={13} />
+              ) : playing ? (
+                <Pause size={13} fill="currentColor" />
+              ) : (
+                <Play size={13} fill="currentColor" />
+              )}
+            </button>
+          </Tooltip>
+          <Tooltip label={t("下一句")}>
+            <button
+              type="button"
+              className="icon-btn sm ra-skip"
+              aria-label={t("下一句")}
+              disabled={index >= total - 1}
+              onClick={() => seekReading(index + 1)}
+            >
+              <SkipForward size={13} />
+            </button>
+          </Tooltip>
+          <Tooltip label={t("停止朗读")}>
+            <button
+              type="button"
+              className="icon-btn sm"
+              aria-label={t("停止朗读")}
+              onClick={stopReading}
+            >
+              <X size={13} />
+            </button>
+          </Tooltip>
         </div>
       )}
       <RatePicker />
-      <button
-        type="button"
-        className="icon-btn sm"
-        aria-label={t("朗读设置")}
-        title={t("朗读设置")}
-        aria-expanded={open}
-        onClick={() => setOpen(!open)}
-      >
-        <ChevronDown size={13} />
-      </button>
+      <Tooltip label={t("朗读设置")} disabled={open}>
+        <button
+          type="button"
+          className="icon-btn sm"
+          aria-label={t("朗读设置")}
+          aria-expanded={open}
+          onClick={() => setOpen(!open)}
+        >
+          <ChevronDown size={13} />
+        </button>
+      </Tooltip>
       {open && <ReadAloudSettings anchorRef={box} onClose={() => setOpen(false)} />}
     </div>
   );
@@ -253,7 +289,7 @@ export function useReadAlongPage(owner: string, article: RefObject<HTMLElement |
   const onClick = (e: React.MouseEvent): boolean => {
     if (!active) return false;
     const el = e.target as HTMLElement;
-    if (el.closest("a, [data-t]")) return false;
+    if (el.closest("a, button, [data-t]")) return false;
     if (!window.getSelection()?.isCollapsed) return false;
     const s = el.closest<HTMLElement>(".ra-s");
     if (!s) return false;

@@ -196,6 +196,20 @@ pub fn split_audio_chunks_progressive(
     target_secs: f64,
     max_secs: f64,
 ) -> Vec<AudioChunk> {
+    split_audio_chunks_tiered(
+        samples,
+        rate,
+        &[(first_target_secs, first_max_secs), (target_secs, max_secs)],
+    )
+}
+
+/// 多档渐进分块：第 `k` 块使用 `tiers[k.min(tiers.len() - 1)]` 的 `(target_secs, max_secs)`，
+/// 兼顾首字极速出字与长音频减半子进程重启次数。
+pub fn split_audio_chunks_tiered(
+    samples: &[f32],
+    rate: usize,
+    tiers: &[(f64, f64)],
+) -> Vec<AudioChunk> {
     let rate = rate.max(1);
     let total_secs = samples.len() as f64 / rate as f64;
     if samples.is_empty() {
@@ -210,6 +224,7 @@ pub fn split_audio_chunks_progressive(
             end_sec: total_secs,
         }];
     }
+    let fallback_tier = tiers.last().copied().unwrap_or((120.0, 150.0));
 
     // 1) 将连续语音聚合成岛，内部间隔 <= 4.0s 视为同一岛，> 4.0s 长静音直接跳过
     const SKIP_SILENCE_FRAMES: usize = 400; // 4.0s
@@ -242,7 +257,6 @@ pub fn split_audio_chunks_progressive(
 
     let hop = (rate * VAD_HOP_MS / 1000).max(1);
     let mut out = Vec::new();
-    let mut is_first = true;
 
     for (raw_s, raw_e) in islands {
         let island_s = raw_s.saturating_sub(PAD_FRAMES);
@@ -250,11 +264,9 @@ pub fn split_audio_chunks_progressive(
         let mut cursor = island_s;
 
         while cursor < island_e {
-            let (tgt, mx) = if is_first {
-                (first_target_secs.max(10.0), first_max_secs.max(first_target_secs + 5.0))
-            } else {
-                (target_secs.max(15.0), max_secs.max(target_secs + 5.0))
-            };
+            let (raw_t, raw_m) = tiers.get(out.len()).copied().unwrap_or(fallback_tier);
+            let tgt = raw_t.max(10.0);
+            let mx = raw_m.max(tgt + 5.0);
             let target_f = (tgt / m.hop_secs).round() as usize;
             let max_f = (mx / m.hop_secs).round() as usize;
 
@@ -268,7 +280,6 @@ pub fn split_audio_chunks_progressive(
                         start_sec: s_samp as f64 / rate as f64,
                         end_sec: e_samp as f64 / rate as f64,
                     });
-                    is_first = false;
                 }
                 break;
             }
@@ -297,7 +308,6 @@ pub fn split_audio_chunks_progressive(
                     start_sec: s_samp as f64 / rate as f64,
                     end_sec: e_samp as f64 / rate as f64,
                 });
-                is_first = false;
             }
             cursor = cut;
         }
@@ -616,11 +626,11 @@ pub fn align_sentences_to_audio(
                 } else {
                     f_to_sec(wf).clamp(ws, e_sec)
                 };
-                list.push(WordTiming {
-                    s: (ws * 1000.0).round() / 1000.0,
-                    e: (we.max(ws) * 1000.0).round() / 1000.0,
-                    w: tok,
-                });
+                list.push(WordTiming::plain(
+                    (ws * 1000.0).round() / 1000.0,
+                    (we.max(ws) * 1000.0).round() / 1000.0,
+                    tok,
+                ));
                 prev_t = we.max(ws);
             }
             Some(list)

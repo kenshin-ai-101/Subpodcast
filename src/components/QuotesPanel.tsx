@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import type { Episode } from "../lib/api";
 import { writeClipboardText } from "../lib/clipboard";
+import { exportQuotesPdf } from "../lib/exportPdf";
 import { clock } from "../lib/format";
 import { useT } from "../lib/i18n";
 import { useJobs } from "../lib/jobs";
@@ -26,6 +27,7 @@ import { seekEpisode } from "../lib/playback";
 import { loadQuotes, runQuotesMining, stopQuotesMining, useQuotes, type AiQuote } from "../lib/quotes";
 import { episodeAttribution } from "../lib/sourceLinks";
 import { useStore } from "../store";
+import { CopyTextButton, ExportPdfButton } from "./ArticleActions";
 import { openQuotePosterDialog } from "./QuotePosterDialog";
 
 export function QuotesPanel({ episode }: { episode: Episode }) {
@@ -131,6 +133,25 @@ export function QuotesPanel({ episode }: { episode: Episode }) {
       <div className="quotes-head">
         <span className="muted small">{t("共 {n} 条精选金句", { n: bundle.quotes.length })}</span>
         <span className="spacer" />
+        <CopyTextButton
+          label={t("复制全部")}
+          toast={t("已复制全部金句")}
+          getText={() =>
+            bundle.quotes
+              .map((q) =>
+                [
+                  `[${clock(q.start)}]${q.speaker ? ` ${q.speaker}` : ""}`,
+                  q.zh ? `“${q.zh}”` : "",
+                  `“${q.text}”`,
+                  q.insight ? `${t("点评")}：${q.insight}` : "",
+                ]
+                  .filter(Boolean)
+                  .join("\n"),
+              )
+              .join("\n\n")
+          }
+        />
+        <ExportPdfButton onExport={() => exportQuotesPdf(episode, bundle.quotes)} />
         <button type="button" className="link-btn" onClick={startMining}>
           <RefreshCw size={12} /> {t("重新挖掘")}
         </button>

@@ -141,12 +141,12 @@ export interface Settings {
   /** AI 问答与导读连续缩放倍率（0.85 ~ 1.4）；未设时回退 chatSize。 */
   chatScale?: number;
   audioNextLine?: boolean;
+  /** 精读 / 导读正文中时间戳显示策略："show" | "hide"（隐藏时按住 Alt/⌥ 临时查看）。 */
+  readStamps?: "show" | "hide";
   /** 有 TimeMap 时自动跳过仅播放文件有的空隙（多半是广告）。 */
   skipAds?: boolean;
   /** Web Audio 人声增强（高通 + 人声频段提升 + 动态压缩）。 */
   voiceBoost?: boolean;
-  /** Web Audio 自动跳过长停顿静音（加速掠过 >450ms 低能段）。 */
-  trimSilence?: boolean;
   /** 观看满 10 分钟后后台自动缓存高清视频到本地。 */
   autoVideoCache?: boolean;
   /** 视频缓存上限（GB，与高光切片共享配额；0 表示不限）。 */
@@ -182,6 +182,8 @@ export interface Settings {
   shareTranscriptsAsked?: boolean;
   /** 启动时是否已提示过「让 AI 助手调用声译」（对齐 SubCast agentsOffered）。 */
   agentsOffered?: boolean;
+  /** AI 相关配置最后一次主动修改时间（ms），供跨设备同步精确判定 LWW。 */
+  aiConfigUpdatedAt?: number;
   /** 当前使用的朗读引擎。 */
   ttsEngine: string;
   ttsServices: Record<string, TtsService>;
@@ -550,7 +552,6 @@ export const DEFAULTS: Settings = {
   audioNextLine: false,
   skipAds: false,
   voiceBoost: false,
-  trimSilence: false,
   autoVideoCache: true,
   videoCacheLimitGb: 20,
   videoCacheQuality: 1080,

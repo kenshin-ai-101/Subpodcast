@@ -46,23 +46,32 @@ export function splitSentences(text: string): [number, number][] {
 }
 
 /** 可读块；若块内还有同类块，交给子块处理。 */
-const BLOCKS = "p, h2, h3, h4, li, blockquote, figcaption";
+const BLOCKS = "p, h1, h2, h3, h4, li, blockquote, figcaption";
+const SKIP_SELECTOR = "button, [data-t], .stamp, .stamp-range, code, pre, .ed-masthead, .aw-live-foot";
 
-/**
- * 给文章可读块中的每个句子包上 `<span class="ra-s" data-s="N">`。
- * 跨越链接/加粗的句子会拆成多个同 N 的 span；跳过 [data-t] / code / pre。
- */
-export function markSentences(html: string): { html: string; sentences: string[] } {
-  const doc = new DOMParser().parseFromString(`<div>${html}</div>`, "text/html");
-  const root = doc.body.firstElementChild;
-  if (!root) return { html: "", sentences: [] };
+/** 在真实 DOM 容器上幂等地标记句级 `<span class="ra-s" data-s="N">`，供 React 渲染的 AI 长文与导读使用。 */
+export function markElementSentences(root: HTMLElement): string[] {
+  // 先展开旧标记，保证内容更新后仍幂等无嵌套
+  for (const old of Array.from(root.querySelectorAll<HTMLElement>("span.ra-s"))) {
+    const parent = old.parentNode;
+    if (!parent) continue;
+    while (old.firstChild) parent.insertBefore(old.firstChild, old);
+    parent.removeChild(old);
+  }
+  root.normalize();
+
+  const doc = root.ownerDocument;
   const sentences: string[] = [];
-  const blocks = Array.from(root.querySelectorAll(BLOCKS)).filter((b) => !b.querySelector(BLOCKS));
+  const blocks = Array.from(root.querySelectorAll(BLOCKS)).filter(
+    (b) => !b.closest(SKIP_SELECTOR) && !b.querySelector(BLOCKS),
+  );
   for (const block of blocks) {
     const nodes: Text[] = [];
     const walker = doc.createTreeWalker(block, NodeFilter.SHOW_TEXT, {
       acceptNode: (n) =>
-        n.parentElement?.closest("[data-t], code, pre") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
+        n.parentElement?.closest(SKIP_SELECTOR)
+          ? NodeFilter.FILTER_REJECT
+          : NodeFilter.FILTER_ACCEPT,
     });
     for (let n = walker.nextNode(); n; n = walker.nextNode()) nodes.push(n as Text);
     const text = nodes.map((n) => n.data).join("");
@@ -94,6 +103,18 @@ export function markSentences(html: string): { html: string; sentences: string[]
       node.replaceWith(...parts);
     }
   }
+  return sentences;
+}
+
+/**
+ * 给文章可读块中的每个句子包上 `<span class="ra-s" data-s="N">`。
+ * 跨越链接/加粗的句子会拆成多个同 N 的 span；跳过 button / [data-t] / .stamp / code / pre。
+ */
+export function markSentences(html: string): { html: string; sentences: string[] } {
+  const doc = new DOMParser().parseFromString(`<div>${html}</div>`, "text/html");
+  const root = doc.body.firstElementChild as HTMLElement | null;
+  if (!root) return { html: "", sentences: [] };
+  const sentences = markElementSentences(root);
   return { html: root.innerHTML, sentences };
 }
 

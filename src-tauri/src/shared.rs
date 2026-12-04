@@ -148,11 +148,22 @@ pub async fn existing(lists: &[Vec<String>]) -> Vec<bool> {
 }
 
 #[derive(Serialize)]
+struct UploadSegment<'a> {
+    start: f64,
+    end: f64,
+    text: &'a str,
+}
+
+#[derive(Serialize)]
 struct UploadTranslation {
     lang: String,
     engine: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tier: Option<String>,
+    #[serde(rename = "promptVersion", skip_serializing_if = "Option::is_none")]
+    prompt_version: Option<u32>,
     items: Vec<Option<String>>,
 }
 
@@ -182,11 +193,22 @@ struct Upload<'a> {
     source: &'a str,
     model: &'a str,
     language: &'a str,
-    segments: &'a [Segment],
+    segments: Vec<UploadSegment<'a>>,
     translation: Option<UploadTranslation>,
     client: ClientInfo,
     #[serde(skip_serializing_if = "Option::is_none")]
     audio: Option<UploadAudio<'a>>,
+}
+
+fn slim_segments(segments: &[Segment]) -> Vec<UploadSegment<'_>> {
+    segments
+        .iter()
+        .map(|s| UploadSegment {
+            start: s.start,
+            end: s.end,
+            text: &s.text,
+        })
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -213,7 +235,19 @@ pub async fn upload_with(
     engine: &str,
     tr_model: &str,
 ) -> anyhow::Result<String> {
-    let body = Upload {
+    upload_with_tier(keys, meta, segments, engine, tr_model, None, None).await
+}
+
+pub async fn upload_with_tier(
+    keys: &[String],
+    meta: UploadMeta,
+    segments: &[Segment],
+    engine: &str,
+    tr_model: &str,
+    tier: Option<&str>,
+    prompt_version: Option<u32>,
+) -> anyhow::Result<String> {
+    let make_body = |with_tier: bool| Upload {
         keys,
         title: &meta.title,
         show: &meta.show,
@@ -221,17 +255,23 @@ pub async fn upload_with(
         source: &meta.source,
         model: &meta.model,
         language: &meta.language,
-        segments,
-        translation: meta.translation.map(|(lang, items)| UploadTranslation {
-            lang,
+        segments: slim_segments(segments),
+        translation: meta.translation.as_ref().map(|(lang, items)| UploadTranslation {
+            lang: lang.clone(),
             engine: engine.into(),
             model: tr_model.into(),
-            items,
+            tier: if with_tier {
+                tier.map(str::to_string)
+            } else {
+                None
+            },
+            prompt_version: if with_tier { prompt_version } else { None },
+            items: items.clone(),
         }),
         client: ClientInfo {
             app: "subpodcast",
             version: env!("CARGO_PKG_VERSION"),
-            install: meta.install,
+            install: meta.install.clone(),
         },
         audio: meta.audio.as_ref().and_then(|a| {
             Some(UploadAudio {
@@ -243,12 +283,28 @@ pub async fn upload_with(
             })
         }),
     };
+    let had_extra = tier.is_some() || prompt_version.is_some();
     let resp = net::client()
         .post(API)
-        .json(&body)
+        .json(&make_body(had_extra))
         .timeout(Duration::from_secs(30))
         .send()
         .await?;
+    let resp = if resp.status().as_u16() == 400 && had_extra {
+        let err_text = resp.text().await.unwrap_or_default();
+        if err_text.to_ascii_lowercase().contains("unknown") {
+            net::client()
+                .post(API)
+                .json(&make_body(false))
+                .timeout(Duration::from_secs(30))
+                .send()
+                .await?
+        } else {
+            anyhow::bail!("shared transcripts: HTTP 400 ({err_text})");
+        }
+    } else {
+        resp
+    };
     if !resp.status().is_success() {
         anyhow::bail!("shared transcripts: HTTP {}", resp.status());
     }
@@ -354,9 +410,166 @@ pub async fn upload_guide(
     Ok(v["action"].as_str().unwrap_or("").to_string())
 }
 
+const ARTICLES: &str = "https://subcast.qiaomu.ai/api/v1/articles";
+const CHAPTERS: &str = "https://subcast.qiaomu.ai/api/v1/chapters";
+
+/// 查别人分享的精读长文（Markdown）；网络失败静默为 None。
+pub async fn lookup_article(keys: &[String], lang: &str) -> Option<String> {
+    if keys.is_empty() {
+        return None;
+    }
+    let mut qs = keys
+        .iter()
+        .map(|k| format!("key={}", urlencoding::encode(k)))
+        .collect::<Vec<_>>()
+        .join("&");
+    if !lang.is_empty() {
+        qs.push_str(&format!("&lang={}", urlencoding::encode(lang)));
+    }
+    let resp = net::client()
+        .get(format!("{ARTICLES}?{qs}"))
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    #[derive(Deserialize)]
+    struct Hit {
+        text: String,
+    }
+    let hit: Hit = resp.json().await.ok()?;
+    (!hit.text.trim().is_empty()).then_some(hit.text)
+}
+
+/// 匿名上传本机生成的 AI 精读长文。
+pub async fn upload_article(
+    keys: &[String],
+    title: &str,
+    show: &str,
+    lang: &str,
+    model: &str,
+    text: &str,
+    install: String,
+) -> anyhow::Result<String> {
+    let body = serde_json::json!({
+        "keys": keys,
+        "title": title,
+        "show": show,
+        "lang": lang,
+        "model": model,
+        "text": text,
+        "client": {
+            "app": "subpodcast",
+            "version": env!("CARGO_PKG_VERSION"),
+            "install": install,
+        }
+    });
+    let resp = net::client()
+        .post(ARTICLES)
+        .json(&body)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        anyhow::bail!("shared articles: HTTP {}", resp.status());
+    }
+    let v: serde_json::Value = resp.json().await?;
+    Ok(v["action"].as_str().unwrap_or("").to_string())
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SharedChapter {
+    pub title: String,
+    pub start: f64,
+}
+
+/// 查别人分享的 AI 章节列表；网络失败静默为 None。
+pub async fn lookup_chapters(keys: &[String], lang: &str) -> Option<Vec<SharedChapter>> {
+    if keys.is_empty() {
+        return None;
+    }
+    let mut qs = keys
+        .iter()
+        .map(|k| format!("key={}", urlencoding::encode(k)))
+        .collect::<Vec<_>>()
+        .join("&");
+    if !lang.is_empty() {
+        qs.push_str(&format!("&lang={}", urlencoding::encode(lang)));
+    }
+    let resp = net::client()
+        .get(format!("{CHAPTERS}?{qs}"))
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    #[derive(Deserialize)]
+    struct Hit {
+        chapters: Vec<SharedChapter>,
+    }
+    let hit: Hit = resp.json().await.ok()?;
+    (!hit.chapters.is_empty()).then_some(hit.chapters)
+}
+
+/// 匿名上传本机生成的 AI 章节列表。
+pub async fn upload_chapters(
+    keys: &[String],
+    title: &str,
+    show: &str,
+    lang: &str,
+    model: &str,
+    chapters: &[SharedChapter],
+    install: String,
+) -> anyhow::Result<String> {
+    let body = serde_json::json!({
+        "keys": keys,
+        "title": title,
+        "show": show,
+        "lang": lang,
+        "model": model,
+        "chapters": chapters,
+        "client": {
+            "app": "subpodcast",
+            "version": env!("CARGO_PKG_VERSION"),
+            "install": install,
+        }
+    });
+    let resp = net::client()
+        .post(CHAPTERS)
+        .json(&body)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        anyhow::bail!("shared chapters: HTTP {}", resp.status());
+    }
+    let v: serde_json::Value = resp.json().await?;
+    Ok(v["action"].as_str().unwrap_or("").to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_segments_strip_words_and_speaker() {
+        let segs = vec![Segment {
+            start: 1.0,
+            end: 3.5,
+            text: "Hello world".into(),
+            words: Some(vec![crate::model::WordTiming::plain(1.0, 1.5, "Hello".into())]),
+            speaker: Some("Host".into()),
+        }];
+        let json = serde_json::to_value(slim_segments(&segs)).unwrap();
+        let row = json[0].as_object().unwrap();
+        assert_eq!(row.len(), 3);
+        assert!(row.contains_key("start") && row.contains_key("end") && row.contains_key("text"));
+        assert!(!row.contains_key("words") && !row.contains_key("speaker"));
+    }
 
     #[test]
     fn episode_keys() {

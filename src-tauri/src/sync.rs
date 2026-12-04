@@ -88,6 +88,21 @@ pub struct SyncConfig {
     pub ai_config_sig: String,
     #[serde(default)]
     pub ai_config_at: i64,
+    /// 本机 API Key 指纹账本（仅存 SHA-256 哈希，不存明文密钥），用于检测轮换与 90 天删除墓碑
+    #[serde(default)]
+    pub key_ledger_local: HashMap<String, LocalKeyRecord>,
+}
+
+/// 本机已观测 API Key 的摘要记录（绝不落盘明文）。
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalKeyRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<i64>,
 }
 
 fn yes() -> bool {
@@ -119,6 +134,7 @@ impl Default for SyncConfig {
             auto_sync: true,
             ai_config_sig: String::new(),
             ai_config_at: 0,
+            key_ledger_local: HashMap::new(),
         }
     }
 }
@@ -720,6 +736,21 @@ pub struct SyncProgress {
     pub watched_override: Option<String>,
 }
 
+/// API Key 账本条目（带更新时间与 90 天删除墓碑，支持轮换与删除传播）。
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncKeyEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<i64>,
+}
+
+const KEY_TOMBSTONE_MS: i64 = 90 * 24 * 60 * 60 * 1000;
+
+/// 跨设备同步快照。
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncSnapshot {
@@ -738,14 +769,17 @@ pub struct SyncSnapshot {
     /// 稳定单集键（yt:视频 id / guid）→ 内容种类 → 数据
     #[serde(default)]
     pub episode_content: HashMap<String, HashMap<String, String>>,
-    /// AI 模型配置（不含 Key）与其最后变更时间
+    /// AI 模型配置（不含 Key，且已剥离仅限本机的 provider）与其最后变更时间
     #[serde(default)]
     pub ai_config: serde_json::Value,
     #[serde(default)]
     pub ai_config_at: i64,
-    /// 账号 → API Key（仅当开启「同步 API Key」的设备上传）
+    /// 兼容旧快照的纯键值对 API Key
     #[serde(default)]
     pub api_keys: HashMap<String, String>,
+    /// 带时间戳与墓碑的 API Key 账本（支持轮换与跨设备删除）
+    #[serde(default)]
+    pub api_key_ledger: HashMap<String, SyncKeyEntry>,
 }
 
 impl Default for SyncSnapshot {
@@ -762,6 +796,7 @@ impl Default for SyncSnapshot {
             ai_config: serde_json::Value::Null,
             ai_config_at: 0,
             api_keys: HashMap::new(),
+            api_key_ledger: HashMap::new(),
         }
     }
 }
@@ -777,22 +812,76 @@ const AI_KEYS: [&str; 23] = [
     "refineThinking", "refineModel", "reviewModel", "thinkingMode", "asrEngine",
 ];
 
+/// 判断是否为仅限本机生效的 AI 服务商（ollama / lmstudio / CLI 代理 / localhost 地址），不随跨设备同步外发。
+fn is_local_only_provider(id: &str, val: &serde_json::Value) -> bool {
+    let low = id.to_ascii_lowercase();
+    if low == "ollama" || low == "lmstudio" || low.starts_with("agent-") {
+        return true;
+    }
+    if val.get("protocol").and_then(|v| v.as_str()) == Some("cli") {
+        return true;
+    }
+    if val.get("group").and_then(|v| v.as_str()) == Some("local") {
+        return true;
+    }
+    if let Some(url) = val.get("baseUrl").and_then(|v| v.as_str()) {
+        let u = url.to_ascii_lowercase();
+        if u.contains("://localhost") || u.contains("://127.0.0.1") || u.contains("://[::1]") || u.contains("://0.0.0.0") {
+            return true;
+        }
+    }
+    false
+}
+
 fn pick_ai_config(app: &serde_json::Value) -> serde_json::Value {
     let mut m = serde_json::Map::new();
     for k in AI_KEYS {
-        if let Some(v) = app.get(k) {
-            m.insert(k.to_string(), v.clone());
+        let Some(v) = app.get(k) else { continue };
+        if k == "providers" {
+            if let Some(obj) = v.as_object() {
+                let mut filtered = serde_json::Map::new();
+                for (pid, pval) in obj {
+                    if !is_local_only_provider(pid, pval) {
+                        filtered.insert(pid.clone(), pval.clone());
+                    }
+                }
+                m.insert(k.to_string(), serde_json::Value::Object(filtered));
+                continue;
+            }
         }
+        // 若全局默认或槽位指向本机服务商，不同步该默认槽位以免污染另一台设备
+        if (k == "defaultProvider" || k.ends_with("Provider"))
+            && v.as_str().is_some_and(|pid| {
+                app.get("providers")
+                    .and_then(|p| p.get(pid))
+                    .is_some_and(|pv| is_local_only_provider(pid, pv))
+                    || pid.starts_with("agent-")
+                    || pid == "ollama"
+                    || pid == "lmstudio"
+            })
+        {
+            continue;
+        }
+        m.insert(k.to_string(), v.clone());
     }
     serde_json::Value::Object(m)
 }
 
-/// 本机可能存有 Key 的账号：各 AI 服务商、云端识别 asr.*、朗读 tts.*。
+fn sha256_hex(input: &str) -> String {
+    hex::encode(Sha256::digest(input.as_bytes()))
+}
+
+/// 本机可能存有 Key 的账号：各非本机 AI 服务商、云端识别 asr.*、朗读 tts.*。
 fn key_accounts(app: &serde_json::Value) -> Vec<String> {
     let mut v: Vec<String> = Vec::new();
     for (section, prefix) in [("providers", ""), ("cloudAsr", "asr."), ("ttsServices", "tts.")] {
         if let Some(o) = app.get(section).and_then(|x| x.as_object()) {
-            v.extend(o.keys().map(|k| format!("{prefix}{k}")));
+            for (k, val) in o {
+                if section == "providers" && is_local_only_provider(k, val) {
+                    continue;
+                }
+                v.push(format!("{prefix}{k}"));
+            }
         }
     }
     v
@@ -983,13 +1072,52 @@ pub fn merge_snapshots(local: &SyncSnapshot, remote: &SyncSnapshot) -> SyncSnaps
         (remote.ai_config.clone(), remote.ai_config_at)
     };
 
-    // Key：并集，本机已有的为准
-    let mut api_keys = remote.api_keys.clone();
-    api_keys.extend(local.api_keys.iter().map(|(k, v)| (k.clone(), v.clone())));
+    // Key 账本合并：优先按 updated_at 取较新状态（支持轮换与 90 天删除墓碑），兼容旧快照纯 api_keys
+    let now = now_ms().max(local.updated_at).max(remote.updated_at);
+    let lift_ledger = |snap: &SyncSnapshot| -> HashMap<String, SyncKeyEntry> {
+        let mut out = snap.api_key_ledger.clone();
+        for (k, v) in &snap.api_keys {
+            if !v.trim().is_empty() && !out.contains_key(k) {
+                out.insert(
+                    k.clone(),
+                    SyncKeyEntry {
+                        value: Some(v.clone()),
+                        updated_at: snap.updated_at,
+                        deleted_at: None,
+                    },
+                );
+            }
+        }
+        out
+    };
+    let mut api_key_ledger = lift_ledger(local);
+    for (k, re) in lift_ledger(remote) {
+        match api_key_ledger.get(&k) {
+            Some(le) if le.updated_at >= re.updated_at => {}
+            _ => {
+                api_key_ledger.insert(k, re);
+            }
+        }
+    }
+    api_key_ledger.retain(|_, entry| match entry.deleted_at {
+        Some(dt) => now.saturating_sub(dt) <= KEY_TOMBSTONE_MS,
+        None => entry
+            .value
+            .as_deref()
+            .is_some_and(|v| !v.trim().is_empty()),
+    });
+    let mut api_keys = HashMap::new();
+    for (k, entry) in &api_key_ledger {
+        if entry.deleted_at.is_none() {
+            if let Some(v) = entry.value.as_deref().filter(|s| !s.trim().is_empty()) {
+                api_keys.insert(k.clone(), v.to_string());
+            }
+        }
+    }
 
     SyncSnapshot {
         version: 1,
-        updated_at: now_ms().max(local.updated_at).max(remote.updated_at),
+        updated_at: now,
         shows,
         progress,
         app_blobs,
@@ -999,6 +1127,7 @@ pub fn merge_snapshots(local: &SyncSnapshot, remote: &SyncSnapshot) -> SyncSnaps
         ai_config,
         ai_config_at,
         api_keys,
+        api_key_ledger,
     }
 }
 
@@ -1107,18 +1236,22 @@ fn export_local_snapshot(conn: &Connection, cfg: &mut SyncConfig) -> Result<Sync
         }
     }
 
-    // AI 配置：指纹变了就记一次本机变更时间
+    // AI 配置：结合前端显式记录的 aiConfigUpdatedAt 与指纹变化判断更新时间
     let app = crate::db::get_setting(conn, "app")
         .ok()
         .flatten()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .unwrap_or(serde_json::Value::Null);
+    let now = now_ms();
     let (ai_config, ai_config_at) = if cfg.sync_ai_config {
         let ai = pick_ai_config(&app);
-        let sig = hex::encode(sha2::Sha256::digest(ai.to_string().as_bytes()));
+        let sig = sha256_hex(&ai.to_string());
+        let explicit_ts = app["aiConfigUpdatedAt"].as_i64().unwrap_or(0);
         if sig != cfg.ai_config_sig {
             cfg.ai_config_sig = sig;
-            cfg.ai_config_at = now_ms();
+            cfg.ai_config_at = explicit_ts.max(now);
+        } else if explicit_ts > cfg.ai_config_at {
+            cfg.ai_config_at = explicit_ts;
         }
         (ai, cfg.ai_config_at)
     } else {
@@ -1126,19 +1259,92 @@ fn export_local_snapshot(conn: &Connection, cfg: &mut SyncConfig) -> Result<Sync
     };
 
     let mut api_keys = HashMap::new();
+    let mut api_key_ledger = HashMap::new();
     if cfg.sync_ai_config && cfg.sync_api_keys {
-        for account in key_accounts(&app) {
-            if let Ok(Some(k)) = crate::secrets::get_key(&account) {
-                if !k.trim().is_empty() {
-                    api_keys.insert(account, k);
+        let mut accounts: HashSet<String> = key_accounts(&app).into_iter().collect();
+        accounts.extend(cfg.key_ledger_local.keys().cloned());
+        let mut expired = Vec::new();
+        for account in accounts {
+            let cur = crate::secrets::get_key(&account)
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            match cur {
+                Some(val) => {
+                    let h = sha256_hex(&val);
+                    let updated_at = match cfg.key_ledger_local.get(&account) {
+                        Some(rec) if rec.deleted_at.is_none() && rec.hash.as_deref() == Some(h.as_str()) => {
+                            rec.updated_at.max(1)
+                        }
+                        _ => {
+                            cfg.key_ledger_local.insert(
+                                account.clone(),
+                                LocalKeyRecord {
+                                    hash: Some(h),
+                                    updated_at: now,
+                                    deleted_at: None,
+                                },
+                            );
+                            now
+                        }
+                    };
+                    api_keys.insert(account.clone(), val.clone());
+                    api_key_ledger.insert(
+                        account,
+                        SyncKeyEntry {
+                            value: Some(val),
+                            updated_at,
+                            deleted_at: None,
+                        },
+                    );
+                }
+                None => {
+                    if let Some(prev) = cfg.key_ledger_local.get(&account).cloned() {
+                        if prev.hash.is_some() && prev.deleted_at.is_none() {
+                            // 曾同步过但本机已清除：写入 90 天删除墓碑
+                            cfg.key_ledger_local.insert(
+                                account.clone(),
+                                LocalKeyRecord {
+                                    hash: None,
+                                    updated_at: now,
+                                    deleted_at: Some(now),
+                                },
+                            );
+                            api_key_ledger.insert(
+                                account,
+                                SyncKeyEntry {
+                                    value: None,
+                                    updated_at: now,
+                                    deleted_at: Some(now),
+                                },
+                            );
+                        } else if let Some(dt) = prev.deleted_at {
+                            if now.saturating_sub(dt) <= KEY_TOMBSTONE_MS {
+                                api_key_ledger.insert(
+                                    account,
+                                    SyncKeyEntry {
+                                        value: None,
+                                        updated_at: prev.updated_at.max(dt),
+                                        deleted_at: Some(dt),
+                                    },
+                                );
+                            } else {
+                                expired.push(account);
+                            }
+                        }
+                    }
                 }
             }
+        }
+        for k in expired {
+            cfg.key_ledger_local.remove(&k);
         }
     }
 
     Ok(SyncSnapshot {
         version: 1,
-        updated_at: now_ms(),
+        updated_at: now,
         shows,
         progress,
         app_blobs,
@@ -1148,6 +1354,7 @@ fn export_local_snapshot(conn: &Connection, cfg: &mut SyncConfig) -> Result<Sync
         ai_config,
         ai_config_at,
         api_keys,
+        api_key_ledger,
     })
 }
 
@@ -1192,7 +1399,7 @@ fn apply_merged_to_db(conn: &Connection, merged: &SyncSnapshot, cfg: &mut SyncCo
         }
     }
 
-    // 2c. 远端 AI 配置更新：写进本机设置，并把指纹对齐，免得下次被当成本机变更
+    // 2c. 远端 AI 配置更新：保留本机独占 provider（ollama/lmstudio/CLI/localhost），写入其余配置并对齐指纹
     if cfg.sync_ai_config && merged.ai_config_at > cfg.ai_config_at {
         if let Some(remote_ai) = merged.ai_config.as_object() {
             let mut app_obj = crate::db::get_setting(conn, "app")
@@ -1202,22 +1409,70 @@ fn apply_merged_to_db(conn: &Connection, merged: &SyncSnapshot, cfg: &mut SyncCo
                 .and_then(|v| v.as_object().cloned())
                 .unwrap_or_default();
             for (k, v) in remote_ai {
-                app_obj.insert(k.clone(), v.clone());
+                if k == "providers" {
+                    let mut next_providers = v.as_object().cloned().unwrap_or_default();
+                    if let Some(local_providers) = app_obj.get("providers").and_then(|x| x.as_object()) {
+                        for (pid, pval) in local_providers {
+                            if is_local_only_provider(pid, pval) {
+                                next_providers.insert(pid.clone(), pval.clone());
+                            }
+                        }
+                    }
+                    app_obj.insert(k.clone(), serde_json::Value::Object(next_providers));
+                } else {
+                    app_obj.insert(k.clone(), v.clone());
+                }
             }
+            app_obj.insert("aiConfigUpdatedAt".into(), serde_json::json!(merged.ai_config_at));
             let app = serde_json::Value::Object(app_obj);
             if let Ok(raw) = serde_json::to_string(&app) {
                 let _ = crate::db::set_setting(conn, "app", &raw);
             }
-            cfg.ai_config_sig = hex::encode(sha2::Sha256::digest(pick_ai_config(&app).to_string().as_bytes()));
+            cfg.ai_config_sig = sha256_hex(&pick_ai_config(&app).to_string());
             cfg.ai_config_at = merged.ai_config_at;
         }
     }
 
-    // 2d. API Key：只补本机缺的
+    // 2d. API Key 账本应用：支持轮换覆盖与 90 天删除墓碑，同时兼容旧快照 api_keys
     if cfg.sync_ai_config && cfg.sync_api_keys {
-        for (account, key) in &merged.api_keys {
-            if !crate::secrets::has_key(account) && !key.trim().is_empty() {
-                let _ = crate::secrets::set_key(account, key);
+        if !merged.api_key_ledger.is_empty() {
+            for (account, entry) in &merged.api_key_ledger {
+                let local_ts = cfg
+                    .key_ledger_local
+                    .get(account)
+                    .map(|r| r.updated_at)
+                    .unwrap_or(0);
+                if let Some(dt) = entry.deleted_at {
+                    if entry.updated_at > local_ts {
+                        let _ = crate::secrets::set_key(account, "");
+                        cfg.key_ledger_local.insert(
+                            account.clone(),
+                            LocalKeyRecord {
+                                hash: None,
+                                updated_at: entry.updated_at,
+                                deleted_at: Some(dt),
+                            },
+                        );
+                    }
+                } else if let Some(val) = entry.value.as_deref().filter(|s| !s.trim().is_empty()) {
+                    if !crate::secrets::has_key(account) || entry.updated_at > local_ts {
+                        let _ = crate::secrets::set_key(account, val);
+                        cfg.key_ledger_local.insert(
+                            account.clone(),
+                            LocalKeyRecord {
+                                hash: Some(sha256_hex(val)),
+                                updated_at: entry.updated_at,
+                                deleted_at: None,
+                            },
+                        );
+                    }
+                }
+            }
+        } else {
+            for (account, key) in &merged.api_keys {
+                if !crate::secrets::has_key(account) && !key.trim().is_empty() {
+                    let _ = crate::secrets::set_key(account, key);
+                }
             }
         }
     }
@@ -1508,10 +1763,11 @@ async fn sync_one(db: &Mutex<Connection>, backend: &str) -> Result<SyncReport> {
         apply_merged_to_db(&conn, &merged, &mut cfg)?
     };
 
-    // 本机关掉了「同步 API Key」：上传时把 Key 一并撤下，云端不再留存
+    // 本机关掉了「同步 API Key」：上传时把 Key 与账本一并撤下，云端不再留存
     let mut upload = merged.clone();
     if !(cfg.sync_ai_config && cfg.sync_api_keys) {
         upload.api_keys.clear();
+        upload.api_key_ledger.clear();
     }
     write_remote_snapshot(&cfg, backend, &upload).await.map_err(|err| {
         cfg.last_error = Some(err.to_string());
@@ -1723,5 +1979,60 @@ mod tests {
         });
         assert!(!should_block_empty_overwrite(&empty, Some(&remote), "icloud"));
         assert!(!local_is_empty(&remote));
+    }
+
+    #[test]
+    fn ai_config_strips_local_only_providers_and_ledger_handles_rotation_and_tombstone() {
+        let app = serde_json::json!({
+            "providers": {
+                "ollama": { "baseUrl": "http://localhost:11434/v1", "group": "local" },
+                "agent-claude": { "protocol": "cli", "group": "agent" },
+                "custom-local": { "baseUrl": "http://127.0.0.1:8080/v1" },
+                "deepseek": { "baseUrl": "https://api.deepseek.com/v1", "group": "cloud" }
+            },
+            "defaultProvider": "ollama",
+            "translateProvider": "deepseek"
+        });
+        let picked = pick_ai_config(&app);
+        let providers = picked["providers"].as_object().unwrap();
+        assert!(providers.contains_key("deepseek"));
+        assert!(!providers.contains_key("ollama"));
+        assert!(!providers.contains_key("agent-claude"));
+        assert!(!providers.contains_key("custom-local"));
+        assert!(picked.get("defaultProvider").is_none());
+        assert_eq!(picked["translateProvider"], "deepseek");
+
+        let now = now_ms();
+        let mut local = SyncSnapshot { updated_at: now - 10_000, ..Default::default() };
+        local.api_key_ledger.insert(
+            "deepseek".into(),
+            SyncKeyEntry { value: Some("old-key".into()), updated_at: now - 5_000, deleted_at: None },
+        );
+        local.api_key_ledger.insert(
+            "openai".into(),
+            SyncKeyEntry { value: Some("stale-openai".into()), updated_at: now - 8_000, deleted_at: None },
+        );
+        let mut remote = SyncSnapshot { updated_at: now, ..Default::default() };
+        remote.api_key_ledger.insert(
+            "deepseek".into(),
+            SyncKeyEntry { value: Some("rotated-key".into()), updated_at: now - 1_000, deleted_at: None },
+        );
+        remote.api_key_ledger.insert(
+            "openai".into(),
+            SyncKeyEntry { value: None, updated_at: now - 1_000, deleted_at: Some(now - 1_000) },
+        );
+        remote.api_key_ledger.insert(
+            "expired".into(),
+            SyncKeyEntry {
+                value: None,
+                updated_at: now - KEY_TOMBSTONE_MS - 1_000,
+                deleted_at: Some(now - KEY_TOMBSTONE_MS - 1_000),
+            },
+        );
+        let merged = merge_snapshots(&local, &remote);
+        assert_eq!(merged.api_keys.get("deepseek").map(String::as_str), Some("rotated-key"));
+        assert!(!merged.api_keys.contains_key("openai"));
+        assert!(merged.api_key_ledger["openai"].deleted_at.is_some());
+        assert!(!merged.api_key_ledger.contains_key("expired"));
     }
 }

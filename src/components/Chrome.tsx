@@ -415,10 +415,10 @@ export function TopBar() {
     }, 300);
   }, [q, link]);
 
-  const subscribe = async (input: string) => {
+  const subscribe = async (input: string, title?: string) => {
     setAdding(input);
     try {
-      const show = await api.addSubscription(input);
+      const show = await api.addSubscription(input, undefined, title);
       setQ("");
       setOpen(false);
       setResults(null);
@@ -434,7 +434,7 @@ export function TopBar() {
 
   const submit = () => {
     if (link) void subscribe(q.trim());
-    else if (results?.[0]) void subscribe(results[0].feedUrl);
+    else if (results?.[0]) void subscribe(results[0].feedUrl, results[0].title);
   };
 
   return (
@@ -476,7 +476,7 @@ export function TopBar() {
               </p>
             ) : (
               results.map((r) => {
-                const done = shows.some((s) => s.feedUrl === r.feedUrl);
+                const done = shows.some((s) => sameFeed(s.feedUrl, r.feedUrl));
                 return (
                   <div key={r.feedUrl} className="drop-row" onMouseDown={(e) => e.preventDefault()}>
                     {r.cover ? <img src={r.cover} alt="" /> : <div className="cover-fallback">{r.title.slice(0, 1)}</div>}
@@ -487,7 +487,7 @@ export function TopBar() {
                     {done ? (
                       <span className="muted small">{t("已订阅")}</span>
                     ) : (
-                      <button className="btn sm" onClick={() => void subscribe(r.feedUrl)} disabled={adding != null}>
+                      <button className="btn sm" onClick={() => void subscribe(r.feedUrl, r.title)} disabled={adding != null}>
                         {adding === r.feedUrl ? <Loader2 size={13} className="spin" /> : <Plus size={13} />} {t("订阅")}
                       </button>
                     )}

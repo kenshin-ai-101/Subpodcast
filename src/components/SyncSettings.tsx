@@ -242,7 +242,7 @@ export function SyncSettings() {
       <div className="sync-head">
         <p className="setup-title">{t("跨设备同步")}</p>
         <p className="muted small">
-          {t("同步订阅节目、收听进度、个人笔记、收藏、待播队列、生词本与基础偏好；API Key、登录凭证与本地媒体缓存永不上传。")}
+          {t("同步订阅节目、收听进度、个人笔记、收藏、待播队列、生词本与基础偏好；可在下方按需开启同步 AI 模型配置与端到端加密 API Key，本地媒体缓存永不上传。")}
         </p>
       </div>
 

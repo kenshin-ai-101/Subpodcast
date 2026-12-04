@@ -18,19 +18,22 @@ import {
 } from "lucide-react";
 import DOMPurify from "dompurify";
 import { api, errText, type Episode } from "../lib/api";
+import { FIDELITY_RULES, withShowNotes } from "../lib/ai";
 import { buildTranscriptContext } from "../lib/episodeContext";
 import { exportMarkdownFile } from "../lib/exportMd";
-import { parseClock } from "../lib/format";
+import { exportArticleHtmlPdf, exportMarkdownPdf } from "../lib/exportPdf";
+import { parseClock, plainText } from "../lib/format";
 import { resolveLocale, tNow, useT } from "../lib/i18n";
 import { llmReady, useJobs } from "../lib/jobs";
 import { resolveTaskModel, resolveTaskProvider } from "../lib/modelResolve";
 import { seekEpisode } from "../lib/playback";
 import { useReadAlong } from "../lib/readAlong";
 import { openExternalUrl } from "../lib/safeUrl";
-import { markSentences } from "../lib/sentences";
+import { markElementSentences, markSentences } from "../lib/sentences";
 import { useStore } from "../store";
+import { CopyTextButton, ExportPdfButton } from "./ArticleActions";
 import { Markdown } from "./Markdown";
-import { ReadAlongControls, useReadAlongPage } from "./ReadAlong";
+import { ReadAlongControls, ReadAlongProgress, useReadAlongPage } from "./ReadAlong";
 import { ReadPrefsButton, readPrefsStyle, useReadPrefs } from "./ReadPrefs";
 
 const ALLOWED_TAGS = [
@@ -96,20 +99,39 @@ function ArticlePanel({ ep }: { ep: Episode }) {
   const [generating, setGenerating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [needsSetup, setNeedsSetup] = useState(false);
+  const [sentences, setSentences] = useState<string[]>([]);
   const jobIdRef = useRef<string | null>(null);
+  const bodyRef = useRef<HTMLElement>(null);
+  const owner = `article:${ep.id}`;
+  const reading = useReadAlongPage(owner, bodyRef);
+  const readingHere = useReadAlong((s) => s.owner === owner);
+
+  useEffect(() => {
+    if (generating || !md || !bodyRef.current) {
+      setSentences([]);
+      return;
+    }
+    setSentences(markElementSentences(bodyRef.current));
+  }, [generating, md, ep.id]);
 
   useEffect(() => {
     let live = true;
     setMd(undefined);
     setError(null);
-    void api
-      .getBlob(ep.id, "article")
-      .then((raw) => {
-        if (live) setMd(raw ?? null);
-      })
-      .catch(() => {
+    void (async () => {
+      try {
+        const raw = await api.getBlob(ep.id, "article");
+        if (raw) {
+          if (live) setMd(raw);
+          return;
+        }
+        const loc = resolveLocale(useStore.getState().settings.uiLang);
+        const shared = await api.sharedArticle(ep.id, loc).catch(() => null);
+        if (live) setMd(shared ?? null);
+      } catch {
         if (live) setMd(null);
-      });
+      }
+    })();
     return () => {
       live = false;
     };
@@ -141,7 +163,10 @@ function ArticlePanel({ ep }: { ep: Episode }) {
       }
       const loc = resolveLocale(settings.uiLang);
       const outLang = loc === "en" ? "English" : loc === "zh-TW" ? "繁體中文" : "简体中文";
-      const context = buildTranscriptContext(segs, zh, provider.group === "local" ? 12_000 : 32_000);
+      const context = withShowNotes(
+        buildTranscriptContext(segs, zh, provider.group === "local" ? 12_000 : 32_000),
+        ep.notes,
+      );
       const system = `你是顶级商业与科技深度访谈特稿主编。请把下面这期播客完整改写成一篇可读性极强、脉络清晰的深度长文（不是流水账摘要，也不是机械逐句翻译）。
 节目：${ep.showTitle || ""}
 本期：${ep.title}
@@ -151,6 +176,7 @@ function ArticlePanel({ ep }: { ep: Episode }) {
 2. 用 4–6 个有力量的小标题（##）串联核心论点、具体数字、案例与反常识判断，适当保留精彩原话引用（>）。
 3. 关键论点后附上可跳转时间戳，格式严格为 [mm:ss]。
 4. 结尾给出一节「给听众的 3 条可带走启发」。
+${FIDELITY_RULES}
 仅输出 Markdown 正文。`;
 
       const jobId = `article-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -180,6 +206,9 @@ function ArticlePanel({ ep }: { ep: Episode }) {
       if (finalMd) {
         setMd(finalMd);
         await api.setBlob(ep.id, "article", finalMd).catch(() => {});
+        if (settings.shareTranscripts) {
+          void api.shareArticle(ep.id, finalMd, model, loc).catch(() => {});
+        }
       }
     } catch (e) {
       const msg = errText(e);
@@ -234,18 +263,34 @@ function ArticlePanel({ ep }: { ep: Episode }) {
 
   return (
     <div className={`deep-read tint-${prefs.tint}`}>
-      <div className="deep-head">
+      <div className={`deep-head ${readingHere ? "ra-on" : ""}`}>
         <span className="deep-badge">
           <Sparkles size={13} /> <span className="deep-badge-text">{t("AI 精读长文")}</span>
         </span>
         <span className="spacer" />
         <ReadPrefsButton />
+        {!generating && sentences.length > 0 && (
+          <ReadAlongControls owner={owner} sentences={sentences} />
+        )}
         {generating ? (
           <button type="button" className="btn ghost sm" onClick={stop}>
             <Square size={11} fill="currentColor" /> {t("停止")}
           </button>
         ) : (
           <>
+            <CopyTextButton
+              getText={() => md || ""}
+              label={t("复制全文")}
+              toast={t("已复制全文")}
+            />
+            <ExportPdfButton
+              onExport={() =>
+                exportMarkdownPdf(`${ep.title}-${t("精读")}`, md || "", {
+                  title: ep.title,
+                  kicker: ep.showTitle || t("AI 精读长文"),
+                })
+              }
+            />
             <button
               type="button"
               className="icon-btn"
@@ -264,11 +309,20 @@ function ArticlePanel({ ep }: { ep: Episode }) {
             </button>
           </>
         )}
+        <ReadAlongProgress owner={owner} sentences={sentences} />
       </div>
       {error && <p className="error-text" style={{ padding: "0 16px" }}>{error}</p>}
-      <article className="deep-body" style={readPrefsStyle(prefs)}>
-        <Markdown text={md || ""} onSeek={(sec) => seekEpisode(ep, sec)} />
+      <article
+        ref={bodyRef}
+        className="deep-body"
+        style={readPrefsStyle(prefs)}
+        onClick={(e) => {
+          reading.onClick(e);
+        }}
+      >
+        <Markdown editorial text={md || ""} onSeek={(sec) => seekEpisode(ep, sec)} />
       </article>
+      {reading.backToReading}
     </div>
   );
 }
@@ -351,6 +405,15 @@ export function DeepRead({
           )}
           <span className="spacer" />
           <ReadPrefsButton />
+          <CopyTextButton getText={() => officialDoc} label={t("复制全文")} toast={t("已复制全文")} />
+          <ExportPdfButton
+            onExport={() =>
+              exportMarkdownPdf(`${ep.title}-${t("精校稿")}`, officialDoc, {
+                title: ep.title,
+                kicker: ep.showTitle || t("官方精校稿"),
+              })
+            }
+          />
           <button
             type="button"
             className="icon-btn"
@@ -386,11 +449,25 @@ export function DeepRead({
         <span className="spacer" />
         <ReadPrefsButton />
         <ReadAlongControls owner={owner} sentences={marked.sentences} />
+        <CopyTextButton
+          getText={() => plainText(html, 200_000)}
+          label={t("复制全文")}
+          toast={t("已复制全文")}
+        />
+        <ExportPdfButton
+          onExport={() =>
+            exportArticleHtmlPdf(`${ep.title}-${t("精读")}`, html, {
+              title: ep.title,
+              kicker: ep.showTitle || t("乔木精读"),
+            })
+          }
+        />
         {ep.link && (
           <button type="button" className="icon-btn" title={t("在网页中打开")} onClick={() => void openExternalUrl(ep.link!)}>
             <ExternalLink size={14} />
           </button>
         )}
+        <ReadAlongProgress owner={owner} sentences={marked.sentences} />
       </div>
       <article
         ref={article}

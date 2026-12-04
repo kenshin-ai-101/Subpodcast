@@ -249,7 +249,37 @@ export const useStore = create<State>((set, get) => ({
     set({ shows: await api.listShows() });
   },
   async saveSettings(patch, debounced) {
-    const settings = { ...get().settings, ...patch };
+    const AI_SYNC_FIELDS = new Set([
+      "providers",
+      "modelSlots",
+      "defaultProvider",
+      "defaultModel",
+      "chatProvider",
+      "chatModel",
+      "articleProvider",
+      "articleModel",
+      "guideProvider",
+      "guideModel",
+      "chaptersProvider",
+      "chaptersModel",
+      "translateProvider",
+      "translateModel",
+      "translateMode",
+      "translateQuality",
+      "refine",
+      "refineConcurrency",
+      "refineThinking",
+      "refineModel",
+      "reviewModel",
+      "thinkingMode",
+      "asrEngine",
+    ]);
+    const touchedAi = Object.keys(patch).some((k) => AI_SYNC_FIELDS.has(k));
+    const settings = {
+      ...get().settings,
+      ...patch,
+      ...(touchedAi ? { aiConfigUpdatedAt: Date.now() } : {}),
+    };
     const next: Partial<State> = { settings };
     if (patch.playbackRate != null) next.rate = patch.playbackRate;
     set(next);

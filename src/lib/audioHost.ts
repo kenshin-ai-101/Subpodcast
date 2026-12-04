@@ -73,19 +73,21 @@ interface DspGraph {
   hp: BiquadFilterNode;
   peak: BiquadFilterNode;
   comp: DynamicsCompressorNode;
-  analyser: AnalyserNode;
-  buf: Float32Array<ArrayBuffer>;
-  silenceTimer: number;
-  silenceSince: number;
-  spedUp: boolean;
 }
 let dsp: DspGraph | null = null;
 
 const isLoopbackSrc = (src: string) => /^http:\/\/127\.0\.0\.1:\d+\//i.test(src);
 
 function dspWanted() {
-  const s = useStore.getState().settings;
-  return Boolean(s.voiceBoost || s.trimSilence);
+  return Boolean(useStore.getState().settings.voiceBoost);
+}
+
+/** 读媒体元素当前实时字幕时钟（优先于 store 节流快照），防止重载切源时倒退重播尾词。 */
+function liveSubTime(a: HTMLAudioElement, id: string, fallback: number): number {
+  if (a.readyState > 0 && Number.isFinite(a.currentTime) && a.currentTime > 0) {
+    return toContent(currentMap(id), a.currentTime).at;
+  }
+  return useStore.getState().time || fallback || 0;
 }
 
 function shouldProxyRemote(remoteUrl: string, id: string): boolean {
@@ -127,21 +129,7 @@ function assignSrc(a: HTMLAudioElement, src: string) {
   boundSrc = src;
 }
 
-function stopSilenceMonitor() {
-  if (!dsp) return;
-  if (dsp.silenceTimer) {
-    window.clearInterval(dsp.silenceTimer);
-    dsp.silenceTimer = 0;
-  }
-  dsp.silenceSince = 0;
-  if (dsp.spedUp && el) {
-    dsp.spedUp = false;
-    el.playbackRate = useStore.getState().rate;
-  }
-}
-
 function teardownDsp(recreateEl = false) {
-  stopSilenceMonitor();
   if (dsp) {
     const g = dsp;
     dsp = null;
@@ -150,7 +138,6 @@ function teardownDsp(recreateEl = false) {
       g.hp.disconnect();
       g.peak.disconnect();
       g.comp.disconnect();
-      g.analyser.disconnect();
       void g.ctx.close();
     } catch {
       /* ignore */
@@ -164,21 +151,18 @@ function teardownDsp(recreateEl = false) {
 
 function applyDspRouting() {
   const a = el;
-  const { voiceBoost, trimSilence } = useStore.getState().settings;
-  const active = Boolean(voiceBoost || trimSilence);
+  const active = Boolean(useStore.getState().settings.voiceBoost);
   if (!a || !boundSrc) return;
   // 只有 loopback/CORS 安全的源才挂 Web Audio，避免污染跨域直连音频导致静音
   const corsSafe = isLoopbackSrc(boundSrc);
 
   if (!active || !corsSafe) {
     if (dsp && dsp.el === a) {
-      stopSilenceMonitor();
       try {
         dsp.src.disconnect();
         dsp.hp.disconnect();
         dsp.peak.disconnect();
         dsp.comp.disconnect();
-        dsp.analyser.disconnect();
         dsp.src.connect(dsp.ctx.destination);
       } catch {
         /* ignore */
@@ -209,21 +193,7 @@ function applyDspRouting() {
       comp.ratio.value = 3.5;
       comp.attack.value = 0.005;
       comp.release.value = 0.15;
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 1024;
-      dsp = {
-        el: a,
-        ctx,
-        src,
-        hp,
-        peak,
-        comp,
-        analyser,
-        buf: new Float32Array(new ArrayBuffer(analyser.fftSize * 4)),
-        silenceTimer: 0,
-        silenceSince: 0,
-        spedUp: false,
-      };
+      dsp = { el: a, ctx, src, hp, peak, comp };
     }
 
     if (dsp.ctx.state === "suspended") void dsp.ctx.resume().catch(() => {});
@@ -231,56 +201,17 @@ function applyDspRouting() {
     dsp.hp.disconnect();
     dsp.peak.disconnect();
     dsp.comp.disconnect();
-    dsp.analyser.disconnect();
 
-    let node: AudioNode = dsp.src;
-    if (voiceBoost) {
-      node.connect(dsp.hp);
-      dsp.hp.connect(dsp.peak);
-      dsp.peak.connect(dsp.comp);
-      node = dsp.comp;
-    }
-    if (trimSilence) {
-      node.connect(dsp.analyser);
-      dsp.analyser.connect(dsp.ctx.destination);
-      if (!dsp.silenceTimer) {
-        const graph = dsp;
-        graph.silenceTimer = window.setInterval(() => {
-          if (!el || el.paused || el.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) {
-            graph.silenceSince = 0;
-            return;
-          }
-          graph.analyser.getFloatTimeDomainData(graph.buf);
-          let sum = 0;
-          for (let i = 0; i < graph.buf.length; i++) sum += graph.buf[i]! * graph.buf[i]!;
-          const rms = Math.sqrt(sum / graph.buf.length);
-          const baseRate = useStore.getState().rate || 1;
-          const now = Date.now();
-          if (rms < 0.012) {
-            if (!graph.silenceSince) graph.silenceSince = now;
-            if (!graph.spedUp && now - graph.silenceSince >= 450) {
-              graph.spedUp = true;
-              el.playbackRate = Math.min(2.5, baseRate * 1.45);
-            }
-          } else if (rms >= 0.016) {
-            graph.silenceSince = 0;
-            if (graph.spedUp) {
-              graph.spedUp = false;
-              el.playbackRate = baseRate;
-            }
-          }
-        }, 80);
-      }
-    } else {
-      stopSilenceMonitor();
-      node.connect(dsp.ctx.destination);
-    }
+    dsp.src.connect(dsp.hp);
+    dsp.hp.connect(dsp.peak);
+    dsp.peak.connect(dsp.comp);
+    dsp.comp.connect(dsp.ctx.destination);
   } catch {
     /* Web Audio 不可用时静默直通 */
   }
 }
 
-/** 设置页/播放栏切换人声增强或跳过静音时调用：必要时无缝切到 loopback 代理以启用 CORS DSP。 */
+/** 设置页/播放栏切换人声增强时调用：必要时无缝切到 loopback 代理以启用 CORS DSP。 */
 export function syncAudioDsp() {
   const cur = useStore.getState().current;
   if (!el || !cur || epId !== cur.id) return;
@@ -331,11 +262,7 @@ async function upgradeCurrentToLoopback(ep: Episode, resume: boolean) {
     if (hadPending && wanted() && el.paused) playNow(el);
     return;
   }
-  const subAt =
-    useStore.getState().time ||
-    toContent(currentMap(ep.id), el.currentTime).at ||
-    ep.progress ||
-    0;
+  const subAt = liveSubTime(el, ep.id, ep.progress || 0);
   notePlayRoute(playLogId, route);
   assignSrc(el, url);
   pendingSeek = subAt > 0.5 ? { sub: subAt } : null;
@@ -494,7 +421,7 @@ async function recoverRemoteError(a: HTMLAudioElement, cur: Episode) {
         useStore.getState().set({ current: { ...cur, audioUrl: fresh.audioUrl } });
         const nextUrl = await api.audioStream(fresh.audioUrl).catch(() => remoteAudioSrc(fresh));
         if (nextUrl && epId === id) {
-          const subAt = useStore.getState().time || cur.progress || 0;
+          const subAt = liveSubTime(a, id, cur.progress || 0);
           notePlayRoute(playLogId, "refreshed-proxy");
           assignSrc(a, nextUrl);
           pendingSeek = subAt > 0.5 ? { sub: subAt } : null;
@@ -516,7 +443,8 @@ function adoptLocalIfReady() {
   const a = el;
   const cur = useStore.getState().current;
   if (!a || !cur || epId !== cur.id) return;
-  if (!isSaved(cur.id)) return;
+  const off = useOffline.getState();
+  if (!off.saved[cur.id] && !off.cached[cur.id]) return;
   if (fellBackRemoteFor === cur.id) return;
   if (dspWanted()) {
     void upgradeCurrentToLoopback(cur, false);
@@ -525,7 +453,7 @@ function adoptLocalIfReady() {
   const next = audioSrc(cur);
   if (!next || (boundSrc && sameSrc(boundSrc, next))) return;
 
-  const subAt = useStore.getState().time || toContent(currentMap(cur.id), a.currentTime).at || 0;
+  const subAt = liveSubTime(a, cur.id, cur.progress || 0);
   assignSrc(a, next);
   pendingSeek = subAt > 0.5 ? { sub: subAt } : null;
 }
@@ -541,7 +469,7 @@ function sampleClock(a: HTMLAudioElement) {
   const cur = useStore.getState().current;
   if (!cur || epId !== cur.id) return;
   if (a.readyState === 0 || pendingSeek != null) return;
-  const gapEnd = track(cur, a.currentTime, a.duration);
+  const gapEnd = track(cur, a.currentTime, a.duration, handle);
   noteListening(cur, !a.paused);
   const st = useStore.getState();
   if (gapEnd && st.settings.skipAds && !a.paused && st.align?.status !== "working") {
@@ -714,7 +642,6 @@ function bindHandle(a: HTMLAudioElement, id: string) {
     setRate(r) {
       useStore.getState().set({ rate: r });
       void useStore.getState().saveSettings({ playbackRate: r }, true);
-      if (dsp) dsp.spedUp = false;
       a.playbackRate = r;
     },
   };
@@ -739,15 +666,15 @@ registerAudioAlignBridge({
     if (alignedPath) {
       if (!isSaved(id)) noteCachedAudio(id, alignedPath, localBytes);
       const fileUrl = convertFileSrc(alignedPath);
-      if (boundSrc && !sameSrc(boundSrc, fileUrl) && fellBackRemoteFor !== id) {
-        const wasPlaying = !a.paused || wantPlay;
-        const subAt = st.time || 0;
+      const isPlayingNow = !a.paused || wantPlay;
+      // 播放过程中绝不强行重载音频源（防止顿挫重播），仅在暂停时静默切到本地缓存
+      if (!isPlayingNow && boundSrc && !sameSrc(boundSrc, fileUrl) && fellBackRemoteFor !== id) {
+        const subAt = liveSubTime(a, id, st.current.progress || 0);
         pendingSeek = subAt > 0.5 ? { sub: subAt } : null;
         if (dspWanted()) {
-          void upgradeCurrentToLoopback(st.current, wasPlaying);
+          void upgradeCurrentToLoopback(st.current, false);
         } else {
           assignSrc(a, fileUrl);
-          if (wasPlaying) playNow(a);
         }
         return;
       }
@@ -948,7 +875,6 @@ export function releaseAudioHost() {
     teardownDsp(true);
     return;
   }
-  stopSilenceMonitor();
   if (el) {
     mutedSrcSwap = true;
     try {

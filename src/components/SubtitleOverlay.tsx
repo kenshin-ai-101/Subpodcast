@@ -6,7 +6,8 @@
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
-import { useJobs } from "../lib/jobs";
+import { recognizing, useCueTrack } from "../lib/cueTrack";
+import { useT } from "../lib/i18n";
 import { pieceAt } from "../lib/pieces";
 import { activeIndex } from "../lib/playback";
 import { updateSubLift } from "../lib/reading";
@@ -21,6 +22,7 @@ function SubtitleLine({
   episodeId: string;
   interactive: boolean;
 }) {
+  const t = useT();
   const { mode, origFirst } = useStore(
     useShallow((s) => ({
       mode: s.settings.subtitleMode,
@@ -28,12 +30,8 @@ function SubtitleLine({
     })),
   );
   const readIndex = useSubtitleRead((s) => (s.episodeId === episodeId ? s.lineIndex : null));
-  const { transcript, items } = useJobs(
-    useShallow((s) => ({
-      transcript: s.transcripts[episodeId],
-      items: s.translations[episodeId]?.items,
-    })),
-  );
+  const track = useCueTrack(episodeId);
+  const { segments: segs, items, placeholders, live: isLiveTrack, heard } = track;
   const dragState = useRef<{
     startY: number;
     baseLift: number;
@@ -45,42 +43,60 @@ function SubtitleLine({
 
   useEffect(() => () => window.clearTimeout(tapTimer.current), []);
 
-  const segs = transcript?.segments;
-  const starts = useMemo(() => segs?.map((x) => x.start) ?? [], [segs]);
+  const starts = useMemo(() => segs.map((x) => x.start), [segs]);
 
   // 仅订阅当前展示的文本，避免同句同片内因 time tick 重复渲染
   const cue = useStore(
     useShallow((s) => {
-      if (!segs?.length || !starts.length) return { i: -1, orig: "", zh: "" };
+      const clockSec = s.current?.id === episodeId ? (s.scrubTime ?? s.time) : 0;
+      const isRec = recognizing({ live: isLiveTrack, heard }, clockSec);
+      if (!segs.length || !starts.length) return { i: -1, orig: "", zh: "", machine: false, isRec };
       if (readIndex != null && s.scrubTime == null) {
         const seg = segs[readIndex];
-        if (!seg) return { i: -1, orig: "", zh: "" };
+        if (!seg) return { i: -1, orig: "", zh: "", machine: false, isRec: false };
+        const realZh = items?.[readIndex];
+        const ph = !realZh ? placeholders?.[readIndex] : undefined;
         return {
           i: readIndex,
           orig: seg.text,
-          zh: items?.[readIndex] ?? "",
+          zh: realZh ?? ph ?? "",
+          machine: Boolean(!realZh && ph),
+          isRec: false,
         };
       }
-      const t = s.current?.id === episodeId ? (s.scrubTime ?? s.time) : 0;
-      const i = activeIndex(starts, t);
-      if (i < 0) return { i: -1, orig: "", zh: "" };
+      const i = activeIndex(starts, clockSec);
+      if (i < 0) return { i: -1, orig: "", zh: "", machine: false, isRec };
       const seg = segs[i];
-      if (!seg || t > seg.end + 1.5) return { i: -1, orig: "", zh: "" };
+      if (!seg || clockSec > seg.end + 1.5) return { i: -1, orig: "", zh: "", machine: false, isRec };
       const progress = Math.min(
         1,
-        Math.max(0, (t - seg.start) / Math.max(0.5, seg.end - seg.start)),
+        Math.max(0, (clockSec - seg.start) / Math.max(0.5, seg.end - seg.start)),
       );
       const cjk = /[\u4e00-\u9fff]/.test(seg.text);
-      const zhRaw = items?.[i];
+      const realZh = items?.[i];
+      const ph = !realZh ? placeholders?.[i] : undefined;
+      const zhRaw = realZh ?? ph;
       return {
         i,
         orig: pieceAt(seg.text, cjk, progress),
         zh: zhRaw ? pieceAt(zhRaw, true, progress) : "",
+        machine: Boolean(!realZh && ph),
+        isRec: false,
       };
     }),
   );
 
-  if (mode === "off" || cue.i < 0) return null;
+  if (mode === "off") return null;
+  if (cue.i < 0) {
+    if (!cue.isRec) return null;
+    return (
+      <div className="subtitle-overlay" aria-hidden={!interactive || undefined}>
+        <div className="sub-box sub-recognizing">
+          <p className="sub-zh machine">{t("识别中…")}</p>
+        </div>
+      </div>
+    );
+  }
 
   const showZh = Boolean(cue.zh && mode !== "original");
   // 「中文」模式若当前句尚未译出，临时回退原文，译出后自动切换为纯中文
@@ -145,11 +161,11 @@ function SubtitleLine({
         {origFirst ? (
           <>
             {showOrig && <p className="sub-orig">{cue.orig}</p>}
-            {showZh && <p className="sub-zh">{cue.zh}</p>}
+            {showZh && <p className={`sub-zh${cue.machine ? " machine" : ""}`}>{cue.zh}</p>}
           </>
         ) : (
           <>
-            {showZh && <p className="sub-zh">{cue.zh}</p>}
+            {showZh && <p className={`sub-zh${cue.machine ? " machine" : ""}`}>{cue.zh}</p>}
             {showOrig && <p className="sub-orig">{cue.orig}</p>}
           </>
         )}
@@ -165,8 +181,8 @@ export function SubtitleOverlay({
   episodeId: string;
   interactive?: boolean;
 }) {
-  const hasTranscript = useJobs((s) => Boolean(s.transcripts[episodeId]?.segments.length));
-  if (!hasTranscript) return null;
+  const track = useCueTrack(episodeId);
+  if (!track.segments.length && !track.live) return null;
   return (
     <>
       <SubtitleLine episodeId={episodeId} interactive={interactive} />

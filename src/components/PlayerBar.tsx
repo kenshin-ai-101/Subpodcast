@@ -7,6 +7,7 @@
 import { skipBackOf, skipForwardOf } from "../lib/settings";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
+import { recognizing, useCueTrack } from "../lib/cueTrack";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Check,
@@ -30,7 +31,6 @@ import {
 import type { Episode, Segment, WordTiming } from "../lib/api";
 import { clock } from "../lib/format";
 import { useT } from "../lib/i18n";
-import { useJobs } from "../lib/jobs";
 import { releaseAudioHost, takeAudioEngine } from "../lib/audioHost";
 import { initialAudioOnly, preferAudio } from "../lib/media";
 import { audioSrc, cacheVideoNow, useOffline } from "../lib/offline";
@@ -139,12 +139,18 @@ function AudioSubtitles({
   episodeId,
   segs,
   items,
+  placeholders,
+  liveTrack,
+  heard,
   mode,
   progressFallback,
 }: {
   episodeId: string;
   segs: Segment[];
   items?: (string | null | undefined)[];
+  placeholders?: Record<number, string>;
+  liveTrack?: boolean;
+  heard?: number;
   mode: string;
   progressFallback: number;
 }) {
@@ -159,17 +165,18 @@ function AudioSubtitles({
   const starts = useMemo(() => segs.map((x) => x.start), [segs]);
   const pos = useStore(
     useShallow((s) => {
-      if (!segs.length) return { i: -1, k: 0 };
-      if (readIndex != null && s.scrubTime == null) return { i: readIndex, k: 0 };
       const clockSec = s.current?.id === episodeId ? (s.scrubTime ?? s.time) : progressFallback;
+      const isRec = recognizing({ live: Boolean(liveTrack), heard: heard ?? 0 }, clockSec);
+      if (!segs.length) return { i: -1, k: 0, isRec };
+      if (readIndex != null && s.scrubTime == null) return { i: readIndex, k: 0, isRec: false };
       const i = Math.max(0, activeIndex(starts, clockSec));
       const seg = segs[i];
-      if (!seg) return { i: -1, k: 0 };
+      if (!seg || (isRec && clockSec > seg.end + 1.5)) return { i: -1, k: 0, isRec };
       const progress = Math.min(
         1,
         Math.max(0, (clockSec - seg.start) / Math.max(0.5, seg.end - seg.start)),
       );
-      return { i, k: pieceIndex(pieces(seg.text, isCjk(seg.text)), progress) };
+      return { i, k: pieceIndex(pieces(seg.text, isCjk(seg.text)), progress), isRec: false };
     }),
   );
 
@@ -190,20 +197,36 @@ function AudioSubtitles({
       </div>
     );
   }
-  if (mode === "off" || !segs.length || pos.i < 0) return null;
+  if (mode === "off") return null;
+  if (pos.i < 0) {
+    if (!pos.isRec) return null;
+    return (
+      <div className="asub" aria-live="off">
+        <div className="asub-line now">
+          <p className="sub-zh machine">{t("识别中…")}</p>
+        </div>
+      </div>
+    );
+  }
   const { i, k } = pos;
   const seg = segs[i]!;
   const origPs = pieces(seg.text, isCjk(seg.text));
-  const zh = items?.[i];
+  const realZh = items?.[i];
+  const phZh = !realZh ? placeholders?.[i] : undefined;
+  const zh = realZh ?? phZh;
+  const zhIsMachine = Boolean(!realZh && phZh);
   const zhPs = zh ? pieces(zh, true) : [];
   const kz = zhPs.length
     ? Math.min(zhPs.length - 1, Math.floor((k / origPs.length) * zhPs.length + 1e-9))
     : 0;
   const nextSeg = segs[i + 1];
-  const nextZh = items?.[i + 1];
+  const nextRealZh = items?.[i + 1];
+  const nextPhZh = !nextRealZh ? placeholders?.[i + 1] : undefined;
+  const nextZh = nextRealZh ?? nextPhZh;
+  const nextZhIsMachine = Boolean(!nextRealZh && nextPhZh);
   const nowLine =
     readIndex != null
-      ? { orig: seg.text, zh: zh ?? undefined }
+      ? { orig: seg.text, zh: zh ?? undefined, machine: zhIsMachine }
       : {
           orig: origPs[k]!,
           zh: zhPs.length
@@ -211,11 +234,12 @@ function AudioSubtitles({
               ? zhPs[k]
               : zhPs[kz]
             : undefined,
+          machine: zhIsMachine,
         };
   const nextLine =
     readIndex != null
       ? nextSeg
-        ? { orig: nextSeg.text, zh: nextZh ?? undefined }
+        ? { orig: nextSeg.text, zh: nextZh ?? undefined, machine: nextZhIsMachine }
         : null
       : k + 1 < origPs.length
         ? {
@@ -227,23 +251,29 @@ function AudioSubtitles({
                   ? zhPs[kz + 1]
                   : undefined
               : undefined,
+            machine: zhIsMachine,
           }
         : nextSeg
           ? {
               orig: pieces(nextSeg.text, isCjk(nextSeg.text))[0]!,
               zh: nextZh ? pieces(nextZh, true)[0] : undefined,
+              machine: nextZhIsMachine,
             }
           : null;
 
   const line = (
-    l: { orig: string; zh?: string | null; words?: WordTiming[] | null },
+    l: { orig: string; zh?: string | null; machine?: boolean; words?: WordTiming[] | null },
     role: "now" | "next",
     key: string,
   ) => {
     const showZh = Boolean(l.zh && mode !== "original");
     const showOrig = mode !== "translation" || !l.zh;
     if (!showZh && !showOrig) return null;
-    const zhEl = showZh ? <p key="zh" className="sub-zh">{l.zh}</p> : null;
+    const zhEl = showZh ? (
+      <p key="zh" className={`sub-zh${l.machine ? " machine" : ""}`}>
+        {l.zh}
+      </p>
+    ) : null;
     const origEl = showOrig ? (
       <p key="orig" className="sub-orig">
         {role === "now" && l.words?.length && readIndex == null ? (
@@ -512,10 +542,9 @@ function VolumeControl() {
 
 function DspControl() {
   const t = useT();
-  const { voiceBoost, trimSilence, saveSettings } = useStore(
+  const { voiceBoost, saveSettings } = useStore(
     useShallow((s) => ({
       voiceBoost: !!s.settings.voiceBoost,
-      trimSilence: !!s.settings.trimSilence,
       saveSettings: s.saveSettings,
     })),
   );
@@ -531,13 +560,12 @@ function DspControl() {
     return () => document.removeEventListener("pointerdown", onDown);
   }, [open]);
 
-  const anyOn = voiceBoost || trimSilence;
   return (
     <div className="media-pop-wrap" ref={box}>
       <button
         type="button"
-        className={`icon-btn dsp-btn${anyOn ? " on" : ""}`}
-        title={t("音效增强（人声增强 / 跳过静音）")}
+        className={`icon-btn dsp-btn${voiceBoost ? " on" : ""}`}
+        title={t("人声增强")}
         aria-label={t("音效增强")}
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
@@ -555,15 +583,6 @@ function DspControl() {
           >
             <span>{t("人声增强")}</span>
             {voiceBoost && <Check size={13} />}
-          </button>
-          <button
-            type="button"
-            role="menuitemcheckbox"
-            aria-checked={trimSilence}
-            onClick={() => void saveSettings({ trimSilence: !trimSilence })}
-          >
-            <span>{t("跳过静音停顿")}</span>
-            {trimSilence && <Check size={13} />}
           </button>
         </div>
       )}
@@ -856,8 +875,9 @@ export function PlayerBar({ episode }: { episode: Episode }) {
   const [drag, setDrag] = useState<number | null>(null);
   const dragRef = useRef<number | null>(null);
   const [idle, setIdle] = useState(false);
-  const transcript = useJobs((s) => s.transcripts[episode.id]);
-  const items = useJobs((s) => s.translations[episode.id]?.items);
+  const cueTrack = useCueTrack(episode.id);
+  const segs = cueTrack.segments;
+  const items = cueTrack.items;
   const mode = useStore((s) => s.settings.subtitleMode);
   const saved = useOffline((s) => s.saved[source.id]);
   const ytError = useYtUi((s) => s.error);
@@ -1045,7 +1065,7 @@ export function PlayerBar({ episode }: { episode: Episode }) {
     if (why) s.notify(why);
   };
 
-  const segs = transcript?.segments ?? [];
+  // segs 已由 useCueTrack 统一提供（含流式识别中实时段）
 
   return (
     <>
@@ -1215,12 +1235,15 @@ export function PlayerBar({ episode }: { episode: Episode }) {
               )}
             </span>
           </button>
-          {segs.length > 0 && (
+          {(segs.length > 0 || cueTrack.live) && (
             <div className="audio-sub">
               <AudioSubtitles
                 episodeId={source.id}
                 segs={segs}
                 items={items}
+                placeholders={cueTrack.placeholders}
+                liveTrack={cueTrack.live}
+                heard={cueTrack.heard}
                 mode={mode}
                 progressFallback={source.progress || 0}
               />

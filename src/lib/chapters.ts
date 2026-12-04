@@ -112,6 +112,23 @@ export async function loadChapters(ep: Episode): Promise<Chapter[]> {
       /* ignore */
     }
   }
+  // 社区共享章节回退（不阻塞主流程，命中后写入本地缓存）
+  const loc = resolveLocale(useStore.getState().settings.uiLang);
+  const shared = await api.sharedChapters(ep.id, loc).catch(() => null);
+  if (shared?.length) {
+    const mapped: Chapter[] = shared
+      .map((c) => ({ time: Math.round(c.start), title: c.title }))
+      .filter((c) => Number.isFinite(c.time) && c.time >= 0 && !!c.title)
+      .sort((a, b) => a.time - b.time);
+    if (mapped.length) {
+      await api.setBlob(ep.id, "ai-chapters", JSON.stringify(mapped)).catch(() => {});
+      useChapters.setState((s) => ({
+        byEp: { ...s.byEp, [ep.id]: mapped },
+        source: { ...s.source, [ep.id]: "ai" },
+      }));
+      return mapped;
+    }
+  }
   useChapters.setState((s) => ({ byEp: { ...s.byEp, [ep.id]: [] } }));
   return [];
 }
@@ -180,6 +197,16 @@ export async function generateAiChapters(
         byEp: { ...s.byEp, [ep.id]: chapters },
         source: { ...s.source, [ep.id]: "ai" },
       }));
+      if (settings.shareTranscripts) {
+        void api
+          .shareChapters(
+            ep.id,
+            chapters.map((c) => ({ title: c.title, start: c.time })),
+            model,
+            loc,
+          )
+          .catch(() => {});
+      }
       useStore.getState().notify(tNow("已生成 {n} 个章节", { n: chapters.length }));
     } else {
       useStore.getState().notify(tNow("未提取出有效章节"));

@@ -50,6 +50,84 @@ pub enum Source {
     Url(String),
 }
 
+/// 音频地址不支持 HTTP Range 时抛出，调用方回落到本地 `audio-cache/` 整集缓存一次后再裁剪。
+#[derive(Debug)]
+struct RangeUnavailable(Option<u16>);
+
+impl std::fmt::Display for RangeUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(code) => write!(f, "这个音频地址不支持分段读取（{code}）"),
+            None => write!(f, "这个音频地址不支持分段读取"),
+        }
+    }
+}
+
+impl std::error::Error for RangeUnavailable {}
+
+/// 将不支持 Range 的远程音频按集加锁下载一次到 `audio-cache/`，后续同集例句全部本地直切。
+async fn cache_full_audio(data: &Path, episode_id: &str, url: &str) -> Result<PathBuf> {
+    if let Some(hit) = crate::offline::find_cached(data, episode_id) {
+        return Ok(PathBuf::from(hit.path));
+    }
+    let lock = {
+        static DL_LOCKS: once_cell::sync::Lazy<
+            std::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+        > = once_cell::sync::Lazy::new(|| std::sync::Mutex::new(HashMap::new()));
+        let mut map = DL_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(episode_id.to_string())
+            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    let _guard = lock.lock().await;
+    if let Some(hit) = crate::offline::find_cached(data, episode_id) {
+        return Ok(PathBuf::from(hit.path));
+    }
+    let dir = crate::offline::cache_dir(data);
+    std::fs::create_dir_all(&dir)?;
+    let ext = url_ext(url).unwrap_or_else(|| "mp3".into());
+    let part = dir.join(format!("{episode_id}.{}.part", uuid::Uuid::new_v4().simple()));
+    let resp = crate::net::client()
+        .get(url)
+        .timeout(std::time::Duration::from_secs(180))
+        .send()
+        .await
+        .context("下载音频失败")?;
+    if !resp.status().is_success() {
+        bail!("音频地址返回 {}", resp.status().as_u16());
+    }
+    let mut file = tokio::fs::File::create(&part).await?;
+    let mut stream = resp.bytes_stream();
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    while let Some(chunk) = stream.next().await {
+        let bytes = match chunk {
+            Ok(b) => b,
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&part).await;
+                return Err(err).context("下载音频中断");
+            }
+        };
+        if let Err(err) = file.write_all(&bytes).await {
+            let _ = tokio::fs::remove_file(&part).await;
+            return Err(err.into());
+        }
+    }
+    file.flush().await?;
+    drop(file);
+    let saved = crate::offline::commit_cached(data, episode_id, &part, &ext)?;
+    Ok(PathBuf::from(saved.path))
+}
+
+fn extract_from_file(path: &Path, start: f64, end: f64) -> Result<Vec<f32>> {
+    let hint = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_string);
+    let file = std::fs::File::open(path)?;
+    extract(Box::new(file), hint.as_deref(), start, end)
+}
+
 /// 已有则直接返回；否则截取并原子写入。
 pub async fn make(
     data: &Path,
@@ -67,24 +145,37 @@ pub async fn make(
     }
     std::fs::create_dir_all(clips_dir(data))?;
     let handle = tokio::runtime::Handle::current();
-    let pcm = tokio::task::spawn_blocking(move || -> Result<Vec<f32>> {
-        match source {
-            Source::File(path) => {
-                let hint = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(str::to_string);
-                let file = std::fs::File::open(&path)?;
-                extract(Box::new(file), hint.as_deref(), start, end)
-            }
-            Source::Url(url) => {
-                let hint = url_ext(&url);
-                let ranged = RangeReader::connect(handle, url)?;
+    // 远程源优先复用已落盘的 audio-cache；若 Range 不可用再兜底整集缓存一次后本地直切
+    let resolved = match source {
+        Source::File(path) => Source::File(path),
+        Source::Url(url) => match crate::offline::find_cached(data, episode_id) {
+            Some(hit) => Source::File(PathBuf::from(hit.path)),
+            None => Source::Url(url),
+        },
+    };
+    let pcm = match resolved {
+        Source::File(path) => {
+            tokio::task::spawn_blocking(move || extract_from_file(&path, start, end)).await??
+        }
+        Source::Url(url) => {
+            let url_try = url.clone();
+            let res = tokio::task::spawn_blocking(move || -> Result<Vec<f32>> {
+                let hint = url_ext(&url_try);
+                let ranged = RangeReader::connect(handle, url_try)?;
                 extract(Box::new(ranged), hint.as_deref(), start, end)
+            })
+            .await?;
+            match res {
+                Ok(pcm) => pcm,
+                Err(err) if err.downcast_ref::<RangeUnavailable>().is_some() => {
+                    let cached = cache_full_audio(data, episode_id, &url).await?;
+                    tokio::task::spawn_blocking(move || extract_from_file(&cached, start, end))
+                        .await??
+                }
+                Err(err) => return Err(err),
             }
         }
-    })
-    .await??;
+    };
 
     // 至少约 0.1s，过短视为截空。
     if pcm.len() < (SAMPLE_RATE as usize) / 10 {
@@ -360,7 +451,7 @@ impl RangeReader {
             cache: HashMap::new(),
         };
         let (bytes, total, landed) = me.pull(0, RANGE_CHUNK - 1)?;
-        me.len = total.ok_or_else(|| anyhow!("这个音频地址不支持分段读取"))?;
+        me.len = total.ok_or_else(|| anyhow::Error::new(RangeUnavailable(None)))?;
         me.url = landed;
         me.cache.insert(0, bytes);
         Ok(me)
@@ -396,7 +487,13 @@ impl RangeReader {
                     Ok(r) if r.status().is_server_error() || r.status().as_u16() == 429 => {
                         last = Some(anyhow!("音频地址返回 {}", r.status().as_u16()));
                     }
-                    Ok(r) => bail!("这个音频地址不支持分段读取（{}）", r.status().as_u16()),
+                    Ok(r) => {
+                        let code = r.status().as_u16();
+                        if matches!(code, 200 | 405 | 416) {
+                            return Err(anyhow::Error::new(RangeUnavailable(Some(code))));
+                        }
+                        bail!("音频地址返回 {code}");
+                    }
                     Err(err) => last = Some(err.into()),
                 }
             }

@@ -9,14 +9,18 @@ import { useShallow } from "zustand/react/shallow";
 import { Loader2, RefreshCw } from "lucide-react";
 import type { Episode } from "../lib/api";
 import { shortModel } from "../lib/ai";
+import { exportMarkdownPdf } from "../lib/exportPdf";
 import { ensureGuide, runGuide, stopGuide, useGuides } from "../lib/guides";
 import { createManualClip, rangeFromClock } from "../lib/highlights";
 import { useT } from "../lib/i18n";
 import { llmReady, useJobs } from "../lib/jobs";
+import { useReadAlong } from "../lib/readAlong";
+import { markElementSentences } from "../lib/sentences";
 import { seekSoon, useStore } from "../store";
+import { CopyTextButton, ExportPdfButton } from "./ArticleActions";
 import { PageArt, PlugArt } from "./Illustrations";
 import { Markdown } from "./Markdown";
-import { ReadAloud } from "./ReadAloud";
+import { ReadAlongControls, ReadAlongProgress, useReadAlongPage } from "./ReadAlong";
 import { openVideoClipDialog } from "./VideoClipDialog";
 import { resolveTaskModel, resolveTaskProvider } from "../lib/modelResolve";
 
@@ -74,17 +78,6 @@ function useSeek(ep: Episode) {
   }, []);
 }
 
-/** Markdown → 朗读文本：去掉链接、时间戳、标题与强调记号。 */
-function plainText(md: string) {
-  return md
-    .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
-    .replace(/\[?\b\d{1,2}(:\d{2}){1,2}\]?/g, "")
-    .replace(/^#+\s*|[*_`>]+/gm, "")
-    .replace(/^\s*[-+]\s+/gm, "")
-    .replace(/\n{2,}/g, "\n")
-    .trim();
-}
-
 export function SummaryPane({ episode }: { episode: Episode }) {
   const t = useT();
   const transcript = useJobs((s) => s.transcripts[episode.id]);
@@ -93,6 +86,11 @@ export function SummaryPane({ episode }: { episode: Episode }) {
   const settings = useStore((s) => s.settings);
   const provider = resolveTaskProvider(settings, "guide");
   const [skipConnect, setSkipConnect] = useState(false);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const [sentences, setSentences] = useState<string[]>([]);
+  const owner = `guide:${episode.id}`;
+  const reading = useReadAlongPage(owner, bodyRef);
+  const readingHere = useReadAlong((s) => s.owner === owner);
   const job = useGuides(
     useShallow((s) => {
       const j = s[episode.id];
@@ -118,6 +116,14 @@ export function SummaryPane({ episode }: { episode: Episode }) {
   const text = job.streaming ?? job.summary;
   const busy = job.streaming != null;
   const ready = !!transcript?.segments.length;
+
+  useEffect(() => {
+    if (busy || !text || !bodyRef.current) {
+      setSentences([]);
+      return;
+    }
+    setSentences(markElementSentences(bodyRef.current));
+  }, [busy, text, episode.id]);
   const clipRange = (start: number, end?: number) => {
     if (!episode.videoId || !transcript?.segments.length) {
       useStore.getState().notify(episode.videoId ? t("需要先有字幕才能剪视频") : t("只有 YouTube 单集才能剪视频"));
@@ -196,23 +202,49 @@ export function SummaryPane({ episode }: { episode: Episode }) {
   }
 
   return (
-    <div className="summary-pane">
-      <Markdown text={text} onSeek={seek} onClip={clipRange} />
-      {!busy && (
-        <div className="summary-foot">
+    <div className={`summary-pane${readingHere ? " ra-on" : ""}`}>
+      {!busy && sentences.length > 0 && (
+        <div className={`deep-head summary-head${readingHere ? " ra-on" : ""}`}>
           <span className="muted small">
             {job.shared
               ? t("来自共享导读，没有花你的额度")
               : provider
                 ? `${provider.name} · ${shortModel(resolveTaskModel(settings, "guide", provider))}`
-                : ""}
+                : t("内容导读")}
           </span>
-          <ReadAloud text={() => plainText(text)} />
-          <button type="button" className="btn ghost sm" onClick={() => void runGuide(episode)}>
-            <RefreshCw size={13} /> {t("重新生成")}
+          <span className="spacer" />
+          <ReadAlongControls owner={owner} sentences={sentences} />
+          <CopyTextButton getText={() => text} label={t("复制导读")} toast={t("已复制导读")} />
+          <ExportPdfButton
+            onExport={() =>
+              exportMarkdownPdf(`${episode.title}-${t("导读")}`, text, {
+                title: episode.title,
+                kicker: episode.showTitle || t("内容导读"),
+              })
+            }
+          />
+          <button
+            type="button"
+            className="icon-btn"
+            title={t("重新生成")}
+            aria-label={t("重新生成")}
+            onClick={() => void runGuide(episode)}
+          >
+            <RefreshCw size={13} />
           </button>
+          <ReadAlongProgress owner={owner} sentences={sentences} />
         </div>
       )}
+      <div
+        ref={bodyRef}
+        className="summary-body"
+        onClick={(e) => {
+          reading.onClick(e);
+        }}
+      >
+        <Markdown text={text} onSeek={seek} onClip={clipRange} />
+      </div>
+      {reading.backToReading}
       {job.error && <p className="error-text">{job.error}</p>}
     </div>
   );

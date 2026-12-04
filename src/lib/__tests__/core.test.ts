@@ -166,8 +166,8 @@ describe("safeUrl.isSafeHttpUrl", () => {
 });
 
 describe("shortcuts registry", () => {
-  it("exposes all 24 actions and detects conflicts and reserved combos", () => {
-    expect(ACTIONS.length).toBe(24);
+  it("exposes all 25 actions and detects conflicts and reserved combos", () => {
+    expect(ACTIONS.length).toBe(25);
     const m = keymap({ playPause: ["P"] });
     expect(m.playPause).toEqual(["P"]);
     expect(checkCombo("Mod+Q", "playPause").reserved).toBe(true);

@@ -21,12 +21,11 @@ import { useStore } from "../store";
 
 /** 常驻哨兵：current 走音频时确保 host 已 prepare、同步 DSP 并触发字幕自动对齐；失活则停掉。 */
 export function AudioEngine() {
-  const { current, audioOnly, voiceBoost, trimSilence } = useStore(
+  const { current, audioOnly, voiceBoost } = useStore(
     useShallow((s) => ({
       current: s.current,
       audioOnly: s.audioOnly,
       voiceBoost: !!s.settings.voiceBoost,
-      trimSilence: !!s.settings.trimSilence,
     })),
   );
   const savedPath = useOffline((s) =>
@@ -50,7 +49,7 @@ export function AudioEngine() {
 
   useEffect(() => {
     if (active && current) syncAudioDsp();
-  }, [active, current?.id, voiceBoost, trimSilence]);
+  }, [active, current?.id, voiceBoost]);
 
   useEffect(() => {
     if (active && current && hasSubtitles) {

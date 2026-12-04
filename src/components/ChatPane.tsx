@@ -21,11 +21,13 @@ import {
   type ArchivedChat,
 } from "../lib/chats";
 import { createManualClip, rangeFromClock } from "../lib/highlights";
+import { exportChatPdf } from "../lib/exportPdf";
 import { useT } from "../lib/i18n";
 import { useJobs } from "../lib/jobs";
 import { seekEpisode } from "../lib/playback";
 import { quickPrompts } from "../lib/settings";
 import { useStore } from "../store";
+import { CopyTextButton, ExportPdfButton } from "./ArticleActions";
 import { ChatPrefsDialog, ModelPicker, PromptMenu, useFixedUpMenu } from "./ChatTools";
 import { Markdown } from "./Markdown";
 import { openVideoClipDialog } from "./VideoClipDialog";
@@ -363,9 +365,26 @@ export function ChatPane({ episode }: { episode: Episode }) {
             )}
           </div>
           {messages.length > 0 && !busy && (
-            <button type="button" className="btn ghost sm" title={t("开始新对话")} onClick={newChat}>
-              <SquarePen size={14} /> {t("新对话")}
-            </button>
+            <>
+              <CopyTextButton
+                label={t("复制当前对话")}
+                toast={t("已复制当前对话")}
+                getText={() =>
+                  [
+                    `# ${episode.title}`,
+                    ...messages.map((m) =>
+                      m.role === "user"
+                        ? `### ${t("提问")}\n\n${m.content}`
+                        : `### ${m.model ? `AI (${m.model})` : "AI"}\n\n${m.content}`,
+                    ),
+                  ].join("\n\n")
+                }
+              />
+              <ExportPdfButton onExport={() => exportChatPdf(episode, messages)} />
+              <button type="button" className="btn ghost sm" title={t("开始新对话")} onClick={newChat}>
+                <SquarePen size={14} /> {t("新对话")}
+              </button>
+            </>
           )}
           {busy ? (
             <button type="button" className="send" title={t("停止")} onClick={() => stopChat(episode.id)}>

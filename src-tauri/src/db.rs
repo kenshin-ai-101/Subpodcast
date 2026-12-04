@@ -493,7 +493,7 @@ fn episode_from(r: &rusqlite::Row) -> rusqlite::Result<Episode> {
     })
 }
 
-const EP_COLS: &str = "e.id,e.show_id,e.guid,e.title,e.published,e.duration,e.audio_url,e.video_id,e.link,e.cover,e.notes,e.transcript_url,e.transcript_type,e.deep,e.progress,
+const EP_COLS: &str = "e.id,e.show_id,e.guid,e.title,e.published,e.duration,e.audio_url,e.video_id,e.link,COALESCE(NULLIF(e.cover,''), s.cover),e.notes,e.transcript_url,e.transcript_type,e.deep,e.progress,
     EXISTS(SELECT 1 FROM transcripts t WHERE t.episode_id=e.id),
     COALESCE(s.title, (SELECT json_extract(b.data, '$.title') FROM blobs b WHERE b.episode_id=e.show_id AND b.kind='show-json')),
     e.watched_override";

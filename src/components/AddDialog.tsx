@@ -100,12 +100,12 @@ export function AddDialog() {
 
   if (!addOpen) return null;
 
-  const add = async (value: string) => {
+  const add = async (value: string, title?: string) => {
     setError(null);
     setAdding(value);
     setBusy(true);
     try {
-      const show = await api.addSubscription(value);
+      const show = await api.addSubscription(value, undefined, title);
       close();
       await reloadShows();
       notify(t("已订阅「{title}」", { title: show.title }));
@@ -230,7 +230,7 @@ export function AddDialog() {
                           <button
                             type="button"
                             className="btn sm"
-                            onClick={() => void add(r.feedUrl)}
+                            onClick={() => void add(r.feedUrl, r.title)}
                             disabled={adding != null}
                           >
                             {adding === r.feedUrl ? <Loader2 size={13} className="spin" /> : <Plus size={13} />}{" "}

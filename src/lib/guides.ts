@@ -118,7 +118,7 @@ export async function runGuide(ep: Episode) {
       messages: [
         {
           role: "system",
-          content: qaSystem(ep.title, ep.showTitle ?? "", context),
+          content: qaSystem(ep.title, ep.showTitle ?? "", context, undefined, ep.notes),
         },
         { role: "user", content: summaryPrompt(length ?? undefined) },
       ],

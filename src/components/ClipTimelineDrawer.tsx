@@ -5,6 +5,7 @@
  * [PROTOCOL]: 变更时更新此头部，然后检查 src/CLAUDE.md
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useShallow } from "zustand/react/shallow";
 import {
   Maximize2,
@@ -82,7 +83,8 @@ export function ClipTimelineDrawer({ ep }: { ep: Episode }) {
   const trackRef = useRef<HTMLDivElement>(null);
   const miniRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<DragMode | null>(null);
-  const [hoverSeg, setHoverSeg] = useState<{ idx: number; x: number } | null>(null);
+  const [hoverSeg, setHoverSeg] = useState<{ idx: number; cx: number; top: number } | null>(null);
+  const [showTipOrig, setShowTipOrig] = useState(false);
 
   const visible = open && episodeId === ep.id;
 
@@ -550,11 +552,11 @@ export function ClipTimelineDrawer({ ep }: { ep: Episode }) {
                   className="clip-sub-chip"
                   style={{ left: `${l}%`, width: `${w}%` }}
                   onMouseEnter={(e) => {
-                    const parent = trackRef.current?.getBoundingClientRect();
                     const rect = e.currentTarget.getBoundingClientRect();
                     setHoverSeg({
                       idx: s.idx,
-                      x: parent ? rect.left - parent.left + rect.width / 2 : 0,
+                      cx: rect.left + rect.width / 2,
+                      top: rect.top,
                     });
                   }}
                   onPointerDown={(e) => {
@@ -572,16 +574,47 @@ export function ClipTimelineDrawer({ ep }: { ep: Episode }) {
           <div className="clip-playhead" style={{ left: `${pct(curTime)}%` }} />
         )}
 
-        {hoverSeg != null && segments[hoverSeg.idx] && (
-          <div
-            className="clip-sub-tip"
-            style={{ left: `${Math.max(100, Math.min((trackRef.current?.clientWidth ?? 400) - 100, hoverSeg.x))}px` }}
-          >
-            <span className="num small muted">{clock(segments[hoverSeg.idx].start)}</span>
-            {zh?.[hoverSeg.idx] && <p className="clip-tip-zh">{zh[hoverSeg.idx]}</p>}
-            <p className="clip-tip-orig">{segments[hoverSeg.idx].text}</p>
-          </div>
-        )}
+        {hoverSeg != null &&
+          segments[hoverSeg.idx] &&
+          typeof document !== "undefined" &&
+          createPortal(
+            <div
+              className="clip-sub-tip portal-sub-tip"
+              style={{
+                position: "fixed",
+                left: `${Math.max(150, Math.min(window.innerWidth - 150, hoverSeg.cx))}px`,
+                top: `${Math.max(12, hoverSeg.top - 8)}px`,
+                transform: "translate(-50%, -100%)",
+              }}
+              onMouseEnter={() => setHoverSeg(hoverSeg)}
+              onMouseLeave={() => setHoverSeg(null)}
+            >
+              <div className="clip-tip-head">
+                <span className="num small muted">{clock(segments[hoverSeg.idx].start)}</span>
+                {zh?.[hoverSeg.idx] && (
+                  <button
+                    type="button"
+                    className="link-btn small"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setShowTipOrig((v) => !v);
+                    }}
+                  >
+                    {showTipOrig ? t("隐原文") : t("看原文")}
+                  </button>
+                )}
+              </div>
+              {zh?.[hoverSeg.idx] ? (
+                <>
+                  <p className="clip-tip-zh">{zh[hoverSeg.idx]}</p>
+                  {showTipOrig && <p className="clip-tip-orig">{segments[hoverSeg.idx].text}</p>}
+                </>
+              ) : (
+                <p className="clip-tip-orig">{segments[hoverSeg.idx].text}</p>
+              )}
+            </div>,
+            document.body,
+          )}
       </div>
     </section>
   );
