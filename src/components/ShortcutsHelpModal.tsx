@@ -6,7 +6,9 @@
  */
 import { useEffect } from "react";
 import { Keyboard, X } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { useT } from "../lib/i18n";
+import { skipBackOf, skipForwardOf } from "../lib/settings";
 import { ACTIONS, keymap, prettyCombo, useKeysHelp } from "../lib/shortcuts";
 import { useStore } from "../store";
 
@@ -14,6 +16,7 @@ export function ShortcutsHelpModal() {
   const t = useT();
   const open = useKeysHelp((s) => s.open);
   const custom = useStore((s) => s.settings.shortcuts);
+  const skip = useStore(useShallow((s) => ({ skipBack: s.settings.skipBack, skipForward: s.settings.skipForward })));
 
   useEffect(() => {
     if (!open) return;
@@ -57,7 +60,7 @@ export function ShortcutsHelpModal() {
               </div>
               {ACTIONS.filter((a) => a.group === g).map((a) => (
                 <div key={a.id} className="shortcut-row">
-                  <span className="shortcut-label">{t(a.label)}</span>
+                  <span className="shortcut-label">{a.id === "back" ? t("后退 {n} 秒", { n: skipBackOf(skip) }) : a.id === "forward" ? t("前进 {n} 秒", { n: skipForwardOf(skip) }) : t(a.label)}</span>
                   <span className="shortcut-keys">
                     {(map[a.id] ?? []).map((c) => (
                       <kbd key={c} className="kbd">
@@ -75,7 +78,7 @@ export function ShortcutsHelpModal() {
               className="btn sm"
               onClick={() => {
                 close();
-                useStore.getState().set({ settingsOpen: true, settingsSection: "general" });
+                useStore.getState().openSettings("shortcuts");
               }}
             >
               {t("自定义快捷键")}

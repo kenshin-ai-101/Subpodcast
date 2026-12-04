@@ -250,6 +250,7 @@ pub async fn channel(id: &str) -> Result<feeds::Resolved> {
                 progress: 0.0,
                 has_transcript: false,
                 show_title: Some(show.title.clone()),
+                watched_override: None,
             })
         })
         .collect();
@@ -690,6 +691,7 @@ pub async fn rss_channel(id: &str) -> Result<feeds::Resolved> {
                 progress: 0.0,
                 has_transcript: false,
                 show_title: Some(title.clone()),
+                watched_override: None,
             })
         })
         .collect();

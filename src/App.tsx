@@ -4,6 +4,7 @@
  * [POS]: 前端根组件；音/视频引擎 + MiniPlayer 常驻；mount 时挂 playWhenReady 订阅（禁模块顶层）
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
+import { skipBackOf, skipForwardOf } from "./lib/settings";
 import { Suspense, lazy, useEffect, type CSSProperties } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { savePlaybackCheckpoint, useStore } from "./store";
@@ -19,6 +20,7 @@ import { activeIndex, armPlayerIntentListener } from "./lib/playback";
 import { useQueue } from "./lib/queue";
 import { useJobs } from "./lib/jobs";
 import { comboOf, keymap, useKeysHelp } from "./lib/shortcuts";
+import { startRefineWatcher } from "./lib/refineJob";
 import { startAutoSync } from "./lib/sync";
 import { stepVolume, toggleMute } from "./lib/volume";
 import { loadYouTube } from "./lib/youtube";
@@ -68,6 +70,7 @@ export default function App() {
 
   useEffect(() => {
     let stopSync: (() => void) | undefined;
+    let stopRefine: (() => void) | undefined;
     void init().then(() => {
       loadFavorites();
       void useQueue.getState().load();
@@ -76,9 +79,11 @@ export default function App() {
       void loadYouTube().catch(() => {});
       window.setTimeout(() => void remindReview(), 4000);
       stopSync = startAutoSync();
+      stopRefine = startRefineWatcher();
     });
     return () => {
       stopSync?.();
+      stopRefine?.();
     };
   }, [init]);
 
@@ -191,7 +196,8 @@ export default function App() {
       }
       if (hit("settings")) {
         e.preventDefault();
-        st.set({ settingsOpen: !st.settingsOpen });
+        // 对齐参考端：⌘, 只负责打开（已开则保持），关闭交给 Esc / ✕
+        st.openSettings();
         return;
       }
       if (hit("keysHelp")) {
@@ -233,9 +239,10 @@ export default function App() {
         return;
       }
       if (hit("subtitleMode")) {
-        const order = ["bilingual", "translation", "original"] as const;
+        const order = ["bilingual", "translation", "original", "off"] as const;
         const cur = st.settings.subtitleMode;
-        const next = order[(order.indexOf(cur) + 1) % order.length];
+        const idx = order.indexOf(cur);
+        const next = order[((idx >= 0 ? idx : 0) + 1) % order.length]!;
         e.preventDefault();
         void st.saveSettings({ subtitleMode: next });
         return;
@@ -283,12 +290,12 @@ export default function App() {
       };
       if (hit("back")) {
         e.preventDefault();
-        seekBy(-15);
+        seekBy(-skipBackOf(st.settings));
         return;
       }
       if (hit("forward")) {
         e.preventDefault();
-        seekBy(30);
+        seekBy(skipForwardOf(st.settings));
         return;
       }
       if (hit("backShort")) {

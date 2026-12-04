@@ -1,5 +1,5 @@
 /**
- * [INPUT]: net、ytdlp、vad、videoclip::ffmpeg、model::Segment/WordTiming、symphonia、whisper-rs、CrispASR CLI
+ * [INPUT]: net、ytdlp、vad、wordalign（Qwen3 分块的真实词级对齐）、videoclip::ffmpeg、model::Segment/WordTiming、symphonia、whisper-rs、CrispASR CLI
  * [OUTPUT]: 本机模型、Silero VAD、断点续传下载、HE-AAC/FFmpeg 解码回落、隔离解码、Qwen3/Whisper 流式识别（含词级时间戳）
  * [POS]: 官方字幕之后的本机识别与音频解码引擎
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
@@ -1625,8 +1625,9 @@ pub async fn run_crispasr_stream(
             }
             combined.push_str(s.text.trim());
         }
+        // 时间轴精对齐：有对齐模型就用真实词时间，否则回落到能量估算（见 wordalign.rs）
         let aligned = if !combined.trim().is_empty() {
-            vad::align_sentences_to_audio(&combined, chunk.start_sec, chunk.end_sec, slice, 16_000)
+            crate::wordalign::time_chunk(model, work, &combined, chunk.start_sec, chunk.end_sec, slice).await
         } else {
             Vec::new()
         };

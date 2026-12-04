@@ -10,10 +10,12 @@ import { createPortal } from "react-dom";
 export function Tooltip({
   label,
   kbd,
+  disabled,
   children,
 }: {
   label: string;
   kbd?: string;
+  disabled?: boolean;
   children: ReactNode;
 }) {
   const hostRef = useRef<HTMLSpanElement>(null);
@@ -21,6 +23,7 @@ export function Tooltip({
   const timerRef = useRef<number | null>(null);
 
   const show = () => {
+    if (disabled) return;
     if (timerRef.current) window.clearTimeout(timerRef.current);
     timerRef.current = window.setTimeout(() => {
       const el = hostRef.current;
@@ -39,7 +42,13 @@ export function Tooltip({
     setPos(null);
   };
 
+  useEffect(() => {
+    if (disabled) hide();
+  }, [disabled]);
+
   useEffect(() => () => hide(), []);
+
+  if (disabled) return <>{children}</>;
 
   return (
     <span

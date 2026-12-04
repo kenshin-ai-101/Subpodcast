@@ -4,10 +4,11 @@
 成员清单
 App.tsx: 应用壳；AudioEngine + YtEngine + MiniPlayer + QueueDrawer；预热 YouTube API；启动后自动静默同步 `startAutoSync`；全局 24 项快捷键（含 `⌘⇧F` 研究、`S` 闪记、`Q` 待播队列）与 MediaSession
 main.tsx: React 挂载入口
-store.ts: Zustand；view（含 `research` / `notes`）⊥ current；localStorage 播放断点恢复；按节目记忆倍速 `showRates` 与片头跳过 `showSkips`；align/rawTime/gapEnd/scrubTime；syncFromDisk 感知外部改库
+store.ts: Zustand；view（含 `research` / `notes`）⊥ current；`openSettings(section)` 为设置唯一入口（幂等打开 + `settingsNonce` 重定位）；`manageOpen` 批量管理订阅；localStorage 播放断点恢复；按节目记忆倍速 `showRates` 与片头跳过 `showSkips`；align/rawTime/gapEnd/scrubTime；syncFromDisk 感知外部改库
+assets/providers/: 服务商品牌 SVG（LobeHub Icons，MIT，许可见 LICENSE.md）
 styles.css: 暖纸底 + 橙强调（无竖向侧条装饰）；ep-body 右栏 --panel-w；视频/时间线抽屉/悬浮球/研究工作台/跟读打分/跨设备同步样式
 lib/media.ts: preferAudio / initialAudioOnly / usesAudioEngine / usesYtEngine
-lib/audioHost.ts: 单例 Audio + Web Audio DSP（人声增强 + 自动跳长静音）+ loopback `audioStream` / `youtubeAudioStream` + 停滞重连 + 播放诊断日志；prepare 必硬停 YT
+lib/audioHost.ts: 单例 Audio + Web Audio DSP（人声增强 + 自动跳长静音）+ loopback `audioStream` / `youtubeAudioStream` + 停滞重连 + 播放诊断日志；prepare 必硬停 YT；换集 loopback 未落位时 `srcPending` 挡 play()，不续响上一集
 lib/ytHost.ts: registerYtHost / pauseYoutubeHost — stop+mute 硬停，挡 loadVideoById 迟到起播
 lib/ytKick.ts: load 投递换片（默认不播）；起播由 playSoon
 lib/playback.ts: track / flush / waiting / playSoon / activeIndex
@@ -15,11 +16,13 @@ lib/pieces.ts: 长字幕块切短句；pieceAt / timedPieces
 lib/timemap.ts: TimeMap toPlay/toContent/anchorAt；loadAlign / alignCurrent / setManualMap / registerAudioAlignBridge
 lib/mediaClock.ts: YouTube 粗采样墙钟外推 + 异步 seek 目标锁
 lib/offline.ts: 离线下载 + 对齐音频缓存（audio-cache）+ 高清视频缓存（video-cache）；audioSrc 本地→对齐缓存→loopback 远端
-lib/api.ts: 全部 121 项 Tauri invoke 类型化封装（含 `youtubeSign*` / `videoClipAnalyze` / `retranscribeClip` / `searchLibrary` / `libraryStats` / `officialTranscriptDoc` / `shadow*` / `sync*`）
+lib/api.ts: 全部 133 项 Tauri invoke 类型化封装（含 `setWatched`/`markShowWatched`/`youtubeChannelFeed` / `detectAgents`/`probeAgent`/`agentModels` / `aligner*` / `syncSetOptions`/`syncCloudWipe` / `youtubeSign*` / `videoClipAnalyze` / `retranscribeClip` / `searchLibrary` / `libraryStats`（含 `indexed` 按节目可检索计数） / `officialTranscriptDoc` / `shadow*` / `sync*`）
 lib/exportTranscript.ts: 字幕导出 SRT/WebVTT/ASS/LRC/TXT/Markdown
-lib/exportMd.ts: 笔记 / 导读 / 精读 / 问答 / 研究会话一键复制与导出 Markdown
-lib/sourceLinks.ts: 单集与时间点原片跳转链接生成（YouTube / 小宇宙 / 网页）
+lib/exportMd.ts: 单集完整 PKM Markdown（YAML Frontmatter + 导读/章节/笔记/金句/精读/双语文稿）与笔记/研究一键复制导出
+lib/sourceLinks.ts: 单集与时间点原片跳转链接生成（`episodePlatformLinks`：YouTube / 小宇宙评论 / 单集网页）
+lib/watched.ts: 单集已看/在听/未看状态唯一前端真相源（与 Rust `IS_WATCHED_SQL` 同阈值，支持手动标已看/未看与播毕自动标记）
 lib/episodeContext.ts: 统一构造单集时间戳上下文（供导读/问答/金句/AI 长文共用）
+lib/research.ts: 研究领域层——会话持久化（blob `_app`/`research-threads`，参与同步按 id 合并，兼容旧一问一答结构）+ 三段式流水线 expandTerms（LLM 双语扩词，机翻兜底）→ searchEvidence → answerWithEvidence（证据编号流式作答）+ RunHandle 可即时停止
 lib/notes.ts: 个人笔记与 `S` 键闪记 store（blob `_app`/`notes`，支持撤销删除与 Markdown 导出）
 lib/quotes.ts: 两轮 AI 深度金句挖掘（blob `quotes`）
 lib/chapters.ts: 简介时间戳解析与 AI 章节划分（blob `chapters`）
@@ -27,10 +30,10 @@ lib/sleepTimer.ts: 睡眠定时 store（分钟倒计时 / 本集播完停止）
 lib/queue.ts: 持久待播队列（blob `_app`/`queue`；兼容 `playAll`/`clearQueue`/`playNext`/`.queue`）
 lib/mediaSession.ts: 系统媒体键与锁屏元数据同步
 lib/shadowing.ts: 跟读智能停顿公式（`1.8×句长 + 2.5s`，5–30s）、自定义停顿与 LCS 逐词比对打分引擎
-lib/sync.ts: 跨设备同步 store（iCloud / WebDAV / E2EE 云同步）、同步后自动刷新订阅/笔记/队列/生词与 10 分钟静默自动同步
+lib/sync.ts: 跨设备同步 store（iCloud / WebDAV / E2EE 云同步）、同步后自动刷新订阅/笔记/队列/生词、10 分钟 + 切回窗口静默自动同步（受 autoSync 开关）、setSyncOptions / wipeCloudSyncSpace
 lib/feeds.ts: looksLikeLink / sameFeed
 lib/fuzzy.ts: fuzzyScore / filterFuzzy
-lib/settings.ts: Settings（问答/导读/翻译三路模型分工 + `thinkingMode` + `shadowScoring` + `shadowPause` + `videoCache*` + `showRates`/`showSkips`）与 7 个设置分区
+lib/settings.ts: Settings（全局默认 + 问答/精读/导读/章节/翻译五槽位，`modelSlots` 版本号驱动一次性迁移并落盘 + `thinkingMode` + `skipBack`/`skipForward` + `shadowScoring` + `shadowPause` + `videoCache*` + `showRates`/`showSkips`）、8 分区 + 直达锚点 SettingsSection、TTS 服务 note
 lib/dict.ts: 离线 ECDICT（/dict/en.json）；lookup / isNew / looksEnglish / useDict
 lib/words.ts: 生词本 FSRS（ts-fsrs）；blob learn/words
 lib/clip.ts: 句级原声 prepare/play/toggle/prefetch
@@ -38,6 +41,7 @@ lib/highlights.ts: 高光渐进式流式抽取 + `transcriptSig` 过期检测 + 
 lib/clipMark.ts: CapCut 风格时间线剪辑选段/分割/15 步撤销状态
 lib/clipSubtitleEdit.ts: 片段字幕编辑（去语气词 / AI 润色 / 批量查找替换 / 单句隐藏恢复 / 15 步撤销）
 lib/clipboard.ts: writeClipboardText
+lib/quoteActions.ts: 摘句复制（带出处）/ 翻译 / 收藏进笔记的单一真源，划词条与字幕行悬停条共用
 lib/clipLines.ts: 剪视频字幕短句切分（优先利用词级 `words` 时间戳）与 AI 标点分行
 lib/videoClipCanvas.ts: 剪视频 WYSIWYG 几何、紧包 `x` 字幕框、字号倍率/上下顺序/垂直拖拽与浅色底自动反色
 lib/videoCoverCanvas.ts: 剪视频封面模板渲染（8 款 × 多比例）
@@ -49,30 +53,47 @@ lib/layout.ts: 侧栏/右栏几何与折叠态
 lib/shortcuts.ts: 24 项可自定义快捷键（含 `research` / `snip` / `queue`）
 lib/jobs.ts: 字幕瀑布 + 401/429 分类错误恢复 + 播放头优先并发机翻 + AI 补标点 + ASR
 lib/asrModels.ts: 本机模型列表/下载/删除进度（含外部同款模型目录复用提示）
-lib/ai.ts / lib/guides.ts / lib/chats.ts / lib/llmGate.ts: AI 问答/导读/长文/金句共享链路
+lib/ai.ts / lib/guides.ts / lib/chats.ts / lib/llmGate.ts: AI 问答/导读/长文/金句共享链路（chats 含 seedChat 外部投递一问）
 lib/tts.ts / lib/sentences.ts / lib/readAlong.ts / lib/subtitleRead.ts / lib/localTts.ts: 多引擎朗读与精读跟读
-lib/listening.ts / lib/youtube.ts / lib/format.ts / lib/safeUrl.ts / lib/modelResolve.ts / lib/i18n.ts / lib/confirm.ts / lib/volume.ts / lib/library.ts / lib/picks.ts / lib/deepPicks.ts / lib/recommend.ts / lib/showLinks.ts
-components/Chrome.tsx: Sidebar（首页/发现/研究/资料库〔最近与离线/笔记/生词本/统计〕/订阅含未读数角标）/ TopBar / Toast
+lib/agents.ts: 本机 AI（Claude Code / Codex / Antigravity / Gemini / Qwen / Kimi / OpenCode）前端单一真源：AGENTS 展示信息、按实测快稳排序、useAgents、自动启用（未亲手选过模型且默认不可用时设已登录者为全局默认，记 autoPicked）、agentOf / agentProviderId（agent-<kind>）、agentUsable
+lib/refine.ts: 边听边精修纯引擎（场景分组 / 播放头起排序 / 离屏判定 / 候选安全检查 / 改写·评审·修订提示词与 refineScene）
+lib/refineJob.ts: 边听边精修外壳（App 启动挂观察器；快翻越过播放头后按场景并发精修，结果离屏再换并落盘 `zh`，已精修行记 `zh-refined`；useRefine 进度）
+lib/modelResolve.ts: 「全局默认 + 五槽位」唯一解析点（AiTask：default/chat/article/guide/chapters/translate）；槽位留空即跟随全局默认，所有 AI 调用经此取 provider 与 model
+lib/listening.ts / lib/youtube.ts / lib/format.ts（含 sizeMb）/ lib/safeUrl.ts / lib/i18n.ts / lib/confirm.ts / lib/volume.ts / lib/library.ts / lib/picks.ts / lib/deepPicks.ts / lib/recommend.ts / lib/showLinks.ts
+components/Chrome.tsx: Sidebar（首页/发现/最近与收藏/跨播客研究/资料库 五项主菜单 + 学英语开着且「侧栏显示生词本」时的生词本入口（待复习数）；订阅分组折叠 + 管理订阅/添加节目；「设置」按钮只打开不切换）/ TopBar / Toast
+components/ManageSubsDialog.tsx: 批量管理订阅对话框（按名模糊筛选、播客/YouTube 切换、勾选批量取订，保留字幕与进度；可跳设置 › 同步）
 components/LibraryShell.tsx: 资料库子页统一顶栏与汇总统计
-components/ResearchView.tsx: 跨节目研究工作台（双语扩展、筛选、检索迹、可回跳 `[E1 @ mm:ss]` 引用、会话历史、导出 MD）
-components/NotesView.tsx: 个人笔记页（搜索、批注编辑、撤销删除、跨节目问 AI、生成海报、导出 MD）
+components/ResearchView.tsx: 跨播客研究对话工作台（对齐原站单栏对话）：顶栏会话标题 + 「N 档节目 · M 期已索引」胶囊 + 历史研究弹层 + 新对话；空态 4 条示例问；复合输入框含编辑重发横幅、生效筛选胶囊、检索范围弹层（全部索引 / 仅笔记与精读 / 近 30 天 + 按节目多选）、模型选择、发送/停止
+components/ResearchTurn.tsx: 研究回合气泡——用户问（复制/编辑重发/删除）与助手答（进行中三步实时卡片 + 骨架；完成后可折叠检索迹、`[E1 @ mm:ss]` 引用胶囊、主要来源条、朗读/复制/导出/重新生成/删除 + 模型标注）
+components/NotesView.tsx: 「收藏的句子」页（搜索、收藏日期、导出 MD）；每条纯图标操作条（Tooltip 命名）：跳到这里播放 / 写感想 / 生成海报卡片 / 在单集中追问（openChatTab 只切问答 Tab、不代发）/ 复制（带出处）/ 删除
 components/QuotesPanel.tsx: 右栏第 5 Tab「金句」（两轮挖掘、一键记笔记、海报、回跳）
 components/ClipTimelineDrawer.tsx: 播放器下方停靠式 CapCut 风格多轨时间线剪辑抽屉
-components/SyncSettings.tsx: 设置 › 同步（iCloud 云盘 / WebDAV / 零注册 E2EE 二维码与恢复码配对）
-components/YouTubeAccount.tsx: 设置 › 通用 › 网络内置 YouTube WebView 登录与风控解封
+components/SyncSettings.tsx: 设置 › 订阅同步（三卡切换；云同步 / iCloud / WebDAV 各自开关可同时开启；IcloudPanel 自选目录、WebdavPanel 预设·目录·已存密码；底部五个「同步什么」开关；云同步可清空云端）
+components/YouTubeAccount.tsx: 内置 YouTube WebView 登录（设置 › 高级功能的状态行 + 字幕面板的 compact 快捷条）
 components/ChapterPopover.tsx / components/SleepTimerPopover.tsx / components/QueueDrawer.tsx / components/ReadPrefs.tsx / components/Tooltip.tsx
-components/SettingsDialog.tsx: 7 分区设置对话框（字幕 / 语音识别 / AI / 朗读 / 学英语 / 同步 / 通用；不做「关于」）
-components/ModelSettings.tsx: 问答/导读/翻译三路模型分工 + 推理思考模式
+components/SettingsDialog.tsx: 8 分区设置弹窗（字幕 / 语音识别 / AI Provider / 朗读 / 学英语 / 通用 / 订阅同步 / 高级功能；不做「关于」）；直达锚点 shortcuts / storage / network / sync / agents 自动展开并滚动
+components/ModelSettings.tsx: 设置 › AI Provider（全局默认概览 + 自动启用说明 → 本机 AI 组（前 3 + 更多）+ API 服务商列表/详情，品牌图标 → 各功能模型分配表 → 字幕翻译与精修（快速 / 边听边精修 + 并发·评审思考·精修/评审模型）→ 推理偏好）
+components/ProviderMark.tsx: 服务商 / 本机 AI 品牌标（src/assets/providers，LobeHub Icons MIT，单色标随主题），无图标回落首字母
+components/AgentDetail.tsx: 本机 AI 详情（登录态与终端登录指引、设为全局默认、模型「default」= 跟随 CLI、自报模型勾选进问答选择器、试一下、安全说明）
+components/AlignerRow.tsx: 设置 › 语音识别「时间轴精对齐」行（状态说明 / 下载中轮询 / 重试 / 开关）
+components/ProviderEditor.tsx: AI 服务商详情（Key / 设为全局默认 / 测试连接 / 高级接口 + DeepSeek 一键全切）与云端识别详情 CloudAsrEditor
+components/KeyField.tsx: Key 输入单一实现（KeyRow 已存态、KeyField 共用 Key 回落、DefaultButton 全局默认三态、CLEAR_SLOTS）
+components/StorageSettings.tsx: 设置 › 通用 › 存储空间折叠（各类缓存与清理、高光导出目录、视频缓存策略）与 CLI 安装
+components/LocalAsrSettings.tsx: 设置 › 语音识别本机模型单选列表（推荐 Qwen3 + 其他模型折叠 + 重新查找）
+components/TtsSettings.tsx: 设置 › 朗读（本地/云端引擎卡、系统增强+Melo+Kokoro 卡片网格、音色胶囊、共用 Key、语速）
+components/ShortcutSettings.tsx: 可录制快捷键表；后退/前进行内选秒数
 components/LearnPractice.tsx / components/LearnSettings.tsx: 跟读智能停顿/自定义停顿 + 原生麦克风录音与本地 ASR 逐词打分（无限重读、保留最高分）
-components/YtEngine.tsx: 原生 HLS / `hls.js`（loopback 剥离 AI 配音）/ 本地 1080p 缓存 / MP4 / iframe 梯级切换
-components/MiniPlayer.tsx: 全局可拖拽 44px 贴边封面悬浮球（SVG 进度环 + 展开面板）
-components/PlayerBar.tsx: 60fps 卡拉 OK 词级高亮字幕、章节、睡眠定时、音效增强、高清缓存、待播队列
+components/YtEngine.tsx: 原生 HLS / `hls.js`（loopback 剥离 AI 配音）/ 本地 1080p 缓存 / MP4 / iframe 梯级切换；iframe 未经 wantPlayRef 授权的 PLAYING 一律按停（冷启动恢复不自播、直连接管后不叠声）
+components/MiniPlayer.tsx: 离页迷你播放条：底角 44px 封面球（进度环 + 播放/暂停遮罩；单击播放、双击回单集）+ 悬停横向滑出单行磨砂胶囊（把手双击复位 / 标题·节目·时间·细进度条 / ±秒 / 睡眠 / 待播角标 / 固定 / 关闭）；整体拖动吸附左右边、记距底高度，默认位让开右栏
+components/PlayerBar.tsx: 60fps 卡拉 OK 词级高亮字幕、倍速滑条弹层、章节、睡眠定时、音效增强、高清缓存、待播队列
 components/DeepRead.tsx: 策展精读 + 官方精校稿切换 + 无精读时 AI 深度长文改写 + `ReadPrefs` 排版弹层
-components/TranscriptPane.tsx: 三阶段进度视图、引擎切换弹层、AI 补标点、单句书签闪记
+components/TranscriptPane.tsx: 字幕 Tab 仅「双语 / 中文」切换（原文/关闭留给画中字幕）；三阶段进度视图、边听边精修进度条、引擎切换弹层、AI 补标点、字幕行悬停图标浮条 LineTools（收藏/复制/问 AI/翻译/海报卡片）
 components/VideoClipDialog.tsx: 异步画面体检、精确时间线模式、段间转场、单片段高精度重识别、口癖清理/AI 润色/批量替换/15 步撤销
 components/HighlightViews.tsx: 渐进式流式高光卡片、字幕过期提示、双路流水线批量导出 MP4
+components/Illustrations.tsx: 随主题上色的 SVG 小品（导读/生成卡空态、研究工作台空态 `LibraryAskArt`）
 components/ChatTools.tsx: 常用/云端/本机分标签富模型选择器
 components/SelectionTools.tsx: 划词条（复制/翻译/记笔记/跨节目问 AI/海报/剪视频）
+components/LineTools.tsx: 字幕行悬停纯图标浮条（Tooltip 提示；收藏/复制/问 AI/翻译/生成海报卡片）；问 AI 经 chats.seedChat 投递本集问答 Tab
 components/EpisodeView.tsx / HomeView.tsx / RecentView.tsx / DiscoverView.tsx / ChannelView.tsx / ShowView.tsx / StatsView.tsx / WordsBook.tsx / AddDialog.tsx / ImportPanel.tsx / NetworkCheck.tsx / Markdown.tsx / QuotePosterDialog.tsx / AgentConnectDialog.tsx / SubtitleOverlay.tsx / SubtitleTune.tsx / AlignBar.tsx / ReadAlong.tsx / SummaryPane.tsx / ChatPane.tsx / ErrorBoundary.tsx / ShortcutsHelpModal.tsx
 
 [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md

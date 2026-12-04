@@ -270,7 +270,7 @@ export function AgentConnectDialogHost() {
                 disabled={state === "busy"}
                 onClick={() => {
                   close();
-                  useStore.getState().set({ settingsOpen: true, settingsSection: "agents" });
+                  useStore.getState().openSettings("agents");
                 }}
               >
                 {t("挑选")}

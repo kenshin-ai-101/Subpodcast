@@ -9,7 +9,7 @@ import { api, errText, type Episode, type Segment } from "./api";
 import { clock } from "./format";
 import { resolveLocale, tNow } from "./i18n";
 import { llmReady } from "./jobs";
-import { resolveChatModel } from "./modelResolve";
+import { resolveTaskModel, resolveTaskProvider } from "./modelResolve";
 import { useStore } from "../store";
 
 export interface AiQuote {
@@ -115,10 +115,10 @@ export async function runQuotesMining(
   }));
 
   try {
-    const ready = await llmReady("chat");
+    const ready = await llmReady("default");
     const settings = useStore.getState().settings;
-    const provider = settings.providers[settings.chatProvider];
-    const model = provider ? resolveChatModel(settings, provider) : "";
+    const provider = resolveTaskProvider(settings, "default");
+    const model = provider ? resolveTaskModel(settings, "default", provider) : "";
     if (!ready || !provider || !model) {
       throw Object.assign(new Error(tNow("请先在设置里连接 AI 模型")), { setup: true });
     }

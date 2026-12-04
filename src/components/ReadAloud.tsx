@@ -52,8 +52,8 @@ export function ReadAloudSettings({
   onClose: () => void;
 }) {
   const t = useT();
-  const { service, save, set } = useStore(useShallow((s) => ({
-    service: currentTtsService(s.settings), save: s.saveSettings, set: s.set,
+  const { service, save } = useStore(useShallow((s) => ({
+    service: currentTtsService(s.settings), save: s.saveSettings,
   })));
   const status = useLocalTts((s) => s.status);
   const systemVoices = useSystemVoices(service.id === "system");
@@ -208,7 +208,7 @@ export function ReadAloudSettings({
         <button type="button" className="link-btn small" onClick={() => {
           stopSpeaking();
           onClose();
-          set({ settingsOpen: true, settingsSection: "tts" });
+          useStore.getState().openSettings("tts");
         }}>{t("打开朗读设置")}</button>
       </div>
       {service.group === "cloud" && <p className="privacy-note">{t("朗读文字会发送到所选服务。")}</p>}

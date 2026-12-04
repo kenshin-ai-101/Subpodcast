@@ -1,5 +1,5 @@
 /**
- * [INPUT]: db / feeds / captions / qiaomu / shared / asr / translate / llm / secrets / net / offline / videoclip
+ * [INPUT]: db / feeds / captions / qiaomu / shared / asr / translate / llm / agents（本机 AI 服务商）/ secrets / net / offline / videoclip
  * [OUTPUT]: McpCtx / run_stdio_mcp / run_doctor / list_shows_json / list_episodes_json — 声译 MCP Server 与核心无头命令
  * [POS]: 供 `subpodcast-cli`（`subpodcast mcp`）调用；协议 MCP 2024-11-05 over stdio JSON-RPC 2.0，支持 progressToken 进度通知
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
@@ -629,35 +629,59 @@ async fn resolve_episode_ref(ctx: &McpCtx, reference: &str) -> Result<Episode> {
 // 配置解析（与桌面端 Settings 对齐，永不泄漏密钥）
 // ============================================================================
 
+/// 与前端 lib/modelResolve 同构：槽位留空 = 跟随全局默认（defaultProvider），旧数据退回 chatProvider。
+fn non_empty<'a>(v: &'a Value) -> Option<&'a str> {
+    v.as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn default_provider(settings: &Value) -> &str {
+    // 未迁移（无 modelSlots=1）的旧数据里 chatProvider 才是真正的默认；defaultProvider 可能是外部同步带进来的
+    let migrated = settings["modelSlots"].as_i64() == Some(1);
+    let (first, second) = if migrated { ("defaultProvider", "chatProvider") } else { ("chatProvider", "defaultProvider") };
+    non_empty(&settings[first])
+        .or_else(|| non_empty(&settings[second]))
+        .unwrap_or("deepseek")
+}
+
 fn resolve_llm_config(ctx: &McpCtx, purpose: &str) -> Result<(String, llm::LlmConfig)> {
     let settings = ctx.app_settings();
-    let provider_key = if purpose == "translate" {
-        settings["translateProvider"]
-            .as_str()
-            .or_else(|| settings["chatProvider"].as_str())
-            .unwrap_or("deepseek")
+    let (slot_provider, slot_model) = if purpose == "translate" {
+        ("translateProvider", "translateModel")
     } else {
-        settings["chatProvider"].as_str().unwrap_or("deepseek")
+        ("chatProvider", "chatModel")
     };
+    let def = default_provider(&settings);
+    let slot = non_empty(&settings[slot_provider]);
+    let provider_key = slot.unwrap_or(def);
     let providers = &settings["providers"];
     let p = &providers[provider_key];
+    // 本机 AI：不走 HTTP、不要 Key，模型可留空（跟随 CLI 自己的设置）
+    if p["protocol"].as_str() == Some("cli") {
+        let kind = crate::agents::Kind::from_provider(provider_key).ok_or_else(|| anyhow!("未知的本机 AI：{provider_key}"))?;
+        let model = non_empty(&settings[slot_model])
+            .or_else(|| slot.is_none().then(|| non_empty(&settings["defaultModel"])).flatten())
+            .or_else(|| non_empty(&p["model"]))
+            .unwrap_or("")
+            .to_string();
+        let label = format!("{} · {}", p["name"].as_str().unwrap_or(provider_key), if model.is_empty() { "默认模型" } else { &model });
+        return Ok((label, llm::LlmConfig { base_url: kind.id().into(), model, protocol: "cli".into(), api_key: String::new() }));
+    }
     let base_url = p["baseUrl"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow!("未配置 AI 模型服务（请在声译设置 › AI 中配置默认模型）"))?
         .to_string();
-    let model = if purpose == "chat" {
-        settings["chatModel"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| p["model"].as_str())
-            .unwrap_or("")
-            .to_string()
-    } else {
-        p["model"].as_str().unwrap_or("").to_string()
-    };
+    // 槽位模型 → （跟随默认时）全局默认模型 → 服务商自身模型
+    let model = non_empty(&settings[slot_model])
+        .or_else(|| {
+            (slot.is_none() && settings["modelSlots"].as_i64() == Some(1))
+                .then(|| non_empty(&settings["defaultModel"]))
+                .flatten()
+        })
+        .or_else(|| p["model"].as_str())
+        .unwrap_or("")
+        .to_string();
     if model.is_empty() {
         bail!("未配置模型名称（请在声译设置 › AI 中选择模型）");
     }
@@ -1300,7 +1324,7 @@ pub fn run_doctor(ctx: &McpCtx) -> Result<Value> {
     let settings = db::get_setting(&conn, "app")?
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .unwrap_or_else(|| json!({}));
-    let chat_provider = settings["chatProvider"].as_str().unwrap_or("deepseek");
+    let chat_provider = non_empty(&settings["chatProvider"]).unwrap_or_else(|| default_provider(&settings));
     let chat_has_key = secrets::has_key(chat_provider);
     let ffmpeg = videoclip::env_status(&ctx.data);
     let installed_asr: Vec<String> = asr::list_models(&ctx.data)
@@ -1952,6 +1976,7 @@ mod tests {
             progress: 0.0,
             has_transcript: true,
             show_title: Some("Show".into()),
+            watched_override: None,
         };
         let segs = vec![Segment::plain(1.5, 4.0, "Hello world".into())];
         let zh = vec![Some("你好世界".into())];

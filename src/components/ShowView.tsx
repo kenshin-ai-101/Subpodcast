@@ -23,14 +23,12 @@ import { groupLabel, plainText } from "../lib/format";
 import { useT } from "../lib/i18n";
 import { alreadySubscribedDeep, deepPickFor } from "../lib/deepPicks";
 import { playAll } from "../lib/queue";
+import { isWatched, useWatched, watchInfo } from "../lib/watched";
 import { useStore } from "../store";
 import { EpFeed, EpisodeRow } from "./HomeView";
 import { MonthFilter, useMonthFilter } from "./MonthFilter";
 
 type Filter = "all" | "unplayed" | "subs";
-
-/** 「未听」筛选：进度不足 5 秒视为未听（仅筛选条，不进侧栏角标）。 */
-const UNPLAYED_SEC = 5;
 
 function kindLabel(show: Show): string {
   if (show.kind === "youtube") return "YouTube 频道";
@@ -39,16 +37,16 @@ function kindLabel(show: Show): string {
   return "播客";
 }
 
-function isUnplayed(ep: Episode): boolean {
-  return ep.progress < UNPLAYED_SEC;
+function isUnplayed(ep: Episode, patch?: ReturnType<typeof useWatched.getState>["patches"][string]): boolean {
+  return watchInfo(ep, patch).status === "unseen";
 }
 
-function isFinished(ep: Episode): boolean {
-  return !!(ep.duration && ep.progress >= ep.duration * 0.97);
+function isFinished(ep: Episode, patch?: ReturnType<typeof useWatched.getState>["patches"][string]): boolean {
+  return isWatched(ep, patch);
 }
 
-function isPlayable(ep: Episode): boolean {
-  return !!(ep.audioUrl || ep.videoId) && !isFinished(ep);
+function isPlayable(ep: Episode, patch?: ReturnType<typeof useWatched.getState>["patches"][string]): boolean {
+  return !!(ep.audioUrl || ep.videoId) && !isFinished(ep, patch);
 }
 
 export function ShowView({ showId }: { showId: string }) {
@@ -112,25 +110,26 @@ export function ShowView({ showId }: { showId: string }) {
 
   const desc = useMemo(() => plainText(show?.description), [show?.description]);
 
+  const watchPatches = useWatched((s) => s.patches);
   const counts = useMemo(() => {
     if (!eps) return { all: 0, unplayed: 0, subs: 0 };
     let unplayed = 0;
     let subs = 0;
     for (const e of eps) {
-      if (isUnplayed(e)) unplayed += 1;
+      if (isUnplayed(e, watchPatches[e.id])) unplayed += 1;
       if (e.hasTranscript || e.transcriptUrl) subs += 1;
     }
     return { all: eps.length, unplayed, subs };
-  }, [eps]);
+  }, [eps, watchPatches]);
 
   const byFilter = useMemo(() => {
     if (!eps) return null;
     return eps.filter((e) => {
-      if (filter === "unplayed") return isUnplayed(e);
+      if (filter === "unplayed") return isUnplayed(e, watchPatches[e.id]);
       if (filter === "subs") return e.hasTranscript || !!e.transcriptUrl;
       return true;
     });
-  }, [eps, filter]);
+  }, [eps, filter, watchPatches]);
 
   const hits = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -146,7 +145,7 @@ export function ShowView({ showId }: { showId: string }) {
     setMonth(null);
   }, [showId, setMonth]);
   const list = hits ?? shown;
-  const playable = (shown ?? []).filter(isPlayable);
+  const playable = (shown ?? []).filter((e) => isPlayable(e, watchPatches[e.id]));
 
   if (!show) return <div className="page muted">{t("节目不存在")}</div>;
 

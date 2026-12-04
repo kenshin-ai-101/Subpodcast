@@ -1,7 +1,7 @@
 /**
  * [INPUT]: api、recommend、library、queue.playAll
  * [OUTPUT]: HomeView；共享 EpisodeRow / EpFeed（WKWebView 悬停不吞滚轮）
- * [POS]: 默认首页；卡片只打开，▶ / 继续听走 playAll（load+导航+playSoon）
+ * [POS]: 默认首页；卡片只打开，▶ 走 playAll（load+playSoon）；「继续收听」整卡（含标题）续播并进入该集播放界面
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -14,14 +14,18 @@ import { useLibrary } from "../lib/library";
 import { isSubscribed, pickName, showName, type Pick } from "../lib/picks";
 import { playAll } from "../lib/queue";
 import { recommend, type Recommendation } from "../lib/recommend";
+import { isInProgress, isWatched, useEpisodeWatch, useWatched } from "../lib/watched";
 import { useStore } from "../store";
 
 function ContinueHero({ ep }: { ep: Episode }) {
   const t = useT();
   const pct = ep.duration ? Math.min(100, (ep.progress / ep.duration) * 100) : 0;
   const left = ep.duration ? Math.max(1, Math.round((ep.duration - ep.progress) / 60)) : 0;
+  const openEpisode = useStore((s) => s.openEpisode);
+  // 继续收听 = 续播 + 进入该集默认播放界面（视频/字幕瀑布 + 右栏）
   const resume = () => {
     playAll([ep]);
+    openEpisode(ep);
   };
   return (
     <div
@@ -203,13 +207,14 @@ export function HomeView() {
     );
   }, [favorites]);
 
-  const unfinished = (e: Episode) => e.progress > 5 && (!e.duration || e.progress < e.duration * 0.97);
+  const watchPatches = useWatched((s) => s.patches);
+  const unfinished = (e: Episode) => isInProgress(e, watchPatches[e.id]);
   const hero = recent.find(unfinished) ?? null;
   const upNext = [...recent.filter((e) => unfinished(e) && e.id !== hero?.id), ...favEps.filter((e) => !unfinished(e))]
     .filter((e, i, a) => a.findIndex((x) => x.id === e.id) === i)
     .slice(0, 12);
 
-  const unheard = (eps ?? []).filter((e) => !(e.duration && e.progress >= e.duration * 0.97));
+  const unheard = (eps ?? []).filter((e) => !isWatched(e, watchPatches[e.id]));
   const fresh = useMemo(() => {
     const head = unheard.slice(0, 36);
     const ready = head.filter((e) => e.hasTranscript || e.videoId || e.transcriptUrl);
@@ -379,10 +384,10 @@ export function EpisodeRow({
 }) {
   const t = useT();
   const playing = useStore((s) => s.current?.id === ep.id);
-  const pct = ep.duration && ep.progress > 5 ? Math.min(100, (ep.progress / ep.duration) * 100) : 0;
-  const done = pct >= 97;
-  const left =
-    ep.duration && pct > 0 && !done ? Math.max(1, Math.round((ep.duration - ep.progress) / 60)) : 0;
+  const w = useEpisodeWatch(ep);
+  const pct = w.pct;
+  const done = w.status === "watched";
+  const left = w.leftMin;
   const square = !ep.videoId;
   const thumb = ep.videoId
     ? `https://i.ytimg.com/vi/${ep.videoId}/mqdefault.jpg`

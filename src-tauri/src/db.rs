@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 model、rusqlite
- * [OUTPUT]: shows/episodes/transcripts/blobs/settings/tr_cache/listens；sync_episodes / clear_show_videos / set_duration / fill_video_duration / dedupe_show_episodes；count_episodes / list_shows.episode_count
+ * [OUTPUT]: shows/episodes/transcripts/blobs/settings/tr_cache/listens；sync_episodes / clear_show_videos / set_duration / fill_video_duration / dedupe_show_episodes；count_episodes / list_shows.episode_count；search_library / library_stats（含 indexed_shows：研究工作台可检索范围）
  * [POS]: 本机持久化唯一入口；upsert_show 同步 kind/feed_url；刷新用 sync 删孤儿；侧栏数量=入库 COUNT（全量）
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -70,6 +70,15 @@ pub fn open(path: &Path) -> Result<Connection> {
             "UPDATE shows SET seen_at=?1 WHERE seen_at IS NULL",
             [now_ms()],
         )?;
+    }
+    // 手动/播毕覆写的已看标记："done" | "unseen" | NULL
+    let has_watched: bool = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('episodes') WHERE name='watched_override'",
+        [],
+        |r| r.get::<_, i64>(0),
+    )? > 0;
+    if !has_watched {
+        conn.execute_batch("ALTER TABLE episodes ADD COLUMN watched_override TEXT;")?;
     }
     // schema 版本化迁移：补足高频排序索引，加速首页最近收听与全库按时间拉取
     let user_ver: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
@@ -234,18 +243,30 @@ fn absorb_episode(conn: &Connection, keeper_id: &str, loser_id: &str) -> Result<
     if keeper_id == loser_id {
         return Ok(());
     }
-    let (kp, kh, k_vid, k_audio, k_cover): (f64, i64, Option<String>, Option<String>, Option<String>) =
-        conn.query_row(
-            "SELECT progress, heard_at, video_id, audio_url, cover FROM episodes WHERE id=?1",
-            [keeper_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )?;
-    let (lp, lh, l_vid, l_audio, l_cover): (f64, i64, Option<String>, Option<String>, Option<String>) =
-        conn.query_row(
-            "SELECT progress, heard_at, video_id, audio_url, cover FROM episodes WHERE id=?1",
-            [loser_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )?;
+    let (kp, kh, k_vid, k_audio, k_cover, k_watched): (
+        f64,
+        i64,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = conn.query_row(
+        "SELECT progress, heard_at, video_id, audio_url, cover, watched_override FROM episodes WHERE id=?1",
+        [keeper_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+    )?;
+    let (lp, lh, l_vid, l_audio, l_cover, l_watched): (
+        f64,
+        i64,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = conn.query_row(
+        "SELECT progress, heard_at, video_id, audio_url, cover, watched_override FROM episodes WHERE id=?1",
+        [loser_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+    )?;
     let vid = k_vid.filter(|v| !v.is_empty()).or_else(|| l_vid.filter(|v| !v.is_empty()));
     let audio = k_audio
         .filter(|v| !v.is_empty())
@@ -253,9 +274,10 @@ fn absorb_episode(conn: &Connection, keeper_id: &str, loser_id: &str) -> Result<
     let cover = k_cover
         .filter(|v| !v.is_empty())
         .or_else(|| l_cover.filter(|v| !v.is_empty()));
+    let watched = k_watched.or(l_watched);
     conn.execute(
-        "UPDATE episodes SET progress=?1, heard_at=?2, video_id=?3, audio_url=?4, cover=?5 WHERE id=?6",
-        params![kp.max(lp), kh.max(lh), vid, audio, cover, keeper_id],
+        "UPDATE episodes SET progress=?1, heard_at=?2, video_id=?3, audio_url=?4, cover=?5, watched_override=?6 WHERE id=?7",
+        params![kp.max(lp), kh.max(lh), vid, audio, cover, watched, keeper_id],
     )?;
     let keeper_has_tr: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM transcripts WHERE episode_id=?1)",
@@ -385,42 +407,53 @@ fn show_from(r: &rusqlite::Row) -> rusqlite::Result<Show> {
     })
 }
 
+/// 与前端 `src/lib/watched.ts` 完全一致的「已看」判定谓词（用 COALESCE 防止 NOT 后出现 SQL NULL）。
+const IS_WATCHED_SQL: &str = "(COALESCE(e.watched_override, '') = 'done' OR (e.watched_override IS NULL AND COALESCE(e.duration, 0) > 0 AND (e.progress >= e.duration * 0.95 OR (e.duration > 300.0 AND (e.duration - e.progress) <= 90.0))))";
+
 pub fn list_shows(conn: &Connection) -> Result<Vec<Show>> {
-    let mut st = conn.prepare(
+    let sql = format!(
         "SELECT s.id,s.kind,s.title,s.author,s.cover,s.feed_url,s.link,s.description,s.updated_at,
          (SELECT COUNT(*) FROM episodes e WHERE e.show_id=s.id),
-         (SELECT COUNT(*) FROM episodes e WHERE e.show_id=s.id AND e.progress <= 0 AND s.seen_at IS NOT NULL AND e.published IS NOT NULL AND e.published > s.seen_at)
-         FROM shows s WHERE s.kind != 'single' ORDER BY s.title COLLATE NOCASE",
-    )?;
+         (SELECT COUNT(*) FROM episodes e WHERE e.show_id=s.id AND e.progress <= 0 AND NOT {IS_WATCHED_SQL} AND s.seen_at IS NOT NULL AND e.published IS NOT NULL AND e.published > s.seen_at)
+         FROM shows s WHERE s.kind != 'single' ORDER BY s.title COLLATE NOCASE"
+    );
+    let mut st = conn.prepare(&sql)?;
     let rows = st.query_map([], show_from)?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
 
 pub fn get_show(conn: &Connection, id: &str) -> Result<Option<Show>> {
-    Ok(conn
-        .query_row(
-            "SELECT id,kind,title,author,cover,feed_url,link,description,updated_at,
-             (SELECT COUNT(*) FROM episodes e WHERE e.show_id=shows.id),
-             (SELECT COUNT(*) FROM episodes e WHERE e.show_id=shows.id AND e.progress <= 0 AND shows.seen_at IS NOT NULL AND e.published IS NOT NULL AND e.published > shows.seen_at)
-             FROM shows WHERE id=?1",
-            [id],
-            show_from,
-        )
-        .optional()?)
+    let sql = format!(
+        "SELECT id,kind,title,author,cover,feed_url,link,description,updated_at,
+         (SELECT COUNT(*) FROM episodes e WHERE e.show_id=shows.id),
+         (SELECT COUNT(*) FROM episodes e WHERE e.show_id=shows.id AND e.progress <= 0 AND NOT {IS_WATCHED_SQL} AND shows.seen_at IS NOT NULL AND e.published IS NOT NULL AND e.published > shows.seen_at)
+         FROM shows WHERE id=?1"
+    );
+    Ok(conn.query_row(&sql, [id], show_from).optional()?)
 }
 
-pub fn delete_show(conn: &Connection, id: &str) -> Result<()> {
+pub fn delete_show(conn: &Connection, id: &str, keep_episode_id: Option<&str>) -> Result<()> {
     conn.execute_batch("SAVEPOINT delete_show_sp;")?;
     let res = (|| -> Result<()> {
+        // 在单集页取消订阅时先存下节目元数据，保留节目名称并支持随时一键重新订阅
+        if keep_episode_id.is_some() {
+            if let Some(show) = get_show(conn, id)? {
+                set_blob(conn, id, "show-json", &serde_json::to_string(&show)?)?;
+            }
+        }
         conn.execute(
             "DELETE FROM blobs WHERE episode_id IN (
-                SELECT id FROM episodes WHERE show_id=?1 AND id NOT IN (SELECT episode_id FROM transcripts)
+                SELECT id FROM episodes WHERE show_id=?1
+                 AND id NOT IN (SELECT episode_id FROM transcripts)
+                 AND (?2 IS NULL OR (id != ?2 AND progress <= 0))
              )",
-            [id],
+            params![id, keep_episode_id],
         )?;
         conn.execute(
-            "DELETE FROM episodes WHERE show_id=?1 AND id NOT IN (SELECT episode_id FROM transcripts)",
-            [id],
+            "DELETE FROM episodes WHERE show_id=?1
+             AND id NOT IN (SELECT episode_id FROM transcripts)
+             AND (?2 IS NULL OR (id != ?2 AND progress <= 0))",
+            params![id, keep_episode_id],
         )?;
         conn.execute("DELETE FROM shows WHERE id=?1", [id])?;
         Ok(())
@@ -456,11 +489,14 @@ fn episode_from(r: &rusqlite::Row) -> rusqlite::Result<Episode> {
         progress: r.get(14)?,
         has_transcript: r.get(15)?,
         show_title: r.get(16)?,
+        watched_override: r.get(17)?,
     })
 }
 
 const EP_COLS: &str = "e.id,e.show_id,e.guid,e.title,e.published,e.duration,e.audio_url,e.video_id,e.link,e.cover,e.notes,e.transcript_url,e.transcript_type,e.deep,e.progress,
-    EXISTS(SELECT 1 FROM transcripts t WHERE t.episode_id=e.id), s.title";
+    EXISTS(SELECT 1 FROM transcripts t WHERE t.episode_id=e.id),
+    COALESCE(s.title, (SELECT json_extract(b.data, '$.title') FROM blobs b WHERE b.episode_id=e.show_id AND b.kind='show-json')),
+    e.watched_override";
 
 pub fn count_episodes(conn: &Connection, show_id: &str) -> Result<i64> {
     Ok(conn.query_row(
@@ -509,11 +545,49 @@ pub fn get_episode(conn: &Connection, id: &str) -> Result<Option<Episode>> {
 
 pub fn set_progress(conn: &Connection, id: &str, progress: f64) -> Result<()> {
     let val = if progress <= 0.0 { 0.0 } else { progress.max(0.01) };
+    // 继续播放超过 5 秒后清除手动「未看」覆写，交回按进度自动判定
     conn.execute(
-        "UPDATE episodes SET progress=?1, heard_at=?2 WHERE id=?3",
+        "UPDATE episodes SET progress=?1, heard_at=?2,
+         watched_override = CASE WHEN watched_override = 'unseen' AND ?1 > 5.0 THEN NULL ELSE watched_override END
+         WHERE id=?3",
         params![val, now_ms(), id],
     )?;
     Ok(())
+}
+
+/// 手动设置或清除单集已看状态（"done" | "unseen" | None）；标为未看同时将进度归零。
+pub fn set_watched(conn: &Connection, id: &str, watched: Option<&str>) -> Result<()> {
+    let ts = now_ms();
+    match watched {
+        Some("done") => {
+            conn.execute(
+                "UPDATE episodes SET watched_override = 'done', heard_at = ?2 WHERE id = ?1",
+                params![id, ts],
+            )?;
+        }
+        Some("unseen") => {
+            conn.execute(
+                "UPDATE episodes SET watched_override = 'unseen', progress = 0, heard_at = ?2 WHERE id = ?1",
+                params![id, ts],
+            )?;
+        }
+        _ => {
+            conn.execute(
+                "UPDATE episodes SET watched_override = NULL WHERE id = ?1",
+                [id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// 将指定节目下全部未看单集标为已看，返回受影响条数。
+pub fn mark_show_watched(conn: &Connection, show_id: &str) -> Result<usize> {
+    let predicate = IS_WATCHED_SQL.replace("e.", "");
+    let sql = format!(
+        "UPDATE episodes SET watched_override = 'done', heard_at = ?2 WHERE show_id = ?1 AND NOT {predicate}"
+    );
+    Ok(conn.execute(&sql, params![show_id, now_ms()])?)
 }
 
 pub fn set_audio_url(conn: &Connection, id: &str, audio_url: &str) -> Result<()> {
@@ -747,6 +821,58 @@ pub struct LibraryStats {
     pub quotes: i64,
     pub downloads: i64,
     pub listened_seconds: f64,
+    /// 研究工作台可检索的单集数（有字幕 / 导读 / 精读 / 长文 / 精校稿 / 金句 / 笔记之一）
+    pub indexed_episodes: i64,
+    pub indexed_shows: i64,
+    /// 按可检索单集数降序的节目清单，供研究工作台「按节目筛选」
+    pub indexed: Vec<IndexedShow>,
+}
+
+#[derive(serde::Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexedShow {
+    pub id: String,
+    pub title: String,
+    pub count: i64,
+}
+
+/// 收集「可被跨节目检索命中」的单集，并按节目聚合。
+fn indexed_shows(conn: &Connection) -> Result<Vec<IndexedShow>> {
+    let mut ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    {
+        let mut st = conn.prepare(
+            "SELECT episode_id FROM transcripts
+             UNION SELECT episode_id FROM blobs
+             WHERE kind IN ('ai-quotes', 'summary', 'deep-read', 'article', 'official-doc')",
+        )?;
+        for id in st.query_map([], |r| r.get::<_, String>(0))?.flatten() {
+            ids.insert(id);
+        }
+    }
+    if let Some(raw) = get_blob(conn, "_app", "notes")? {
+        if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) {
+            ids.extend(arr.iter().filter_map(|n| n["episodeId"].as_str().map(str::to_string)));
+        }
+    }
+    let mut per_show: std::collections::HashMap<String, IndexedShow> = std::collections::HashMap::new();
+    let mut st = conn.prepare(
+        "SELECT e.id, e.show_id, COALESCE(s.title, '') FROM episodes e JOIN shows s ON s.id = e.show_id",
+    )?;
+    let rows = st.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+    })?;
+    for (ep_id, show_id, title) in rows.flatten() {
+        if !ids.contains(&ep_id) {
+            continue;
+        }
+        per_show
+            .entry(show_id.clone())
+            .or_insert(IndexedShow { id: show_id, title, count: 0 })
+            .count += 1;
+    }
+    let mut out: Vec<IndexedShow> = per_show.into_values().collect();
+    out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.title.cmp(&b.title)));
+    Ok(out)
 }
 
 fn build_search_terms(query: &str, extra_terms: Option<&[String]>) -> Vec<String> {
@@ -1112,6 +1238,7 @@ pub fn library_stats(conn: &Connection, downloads: i64) -> Result<LibraryStats> 
             }
         }
     }
+    let indexed = indexed_shows(conn)?;
     Ok(LibraryStats {
         shows,
         episodes,
@@ -1121,6 +1248,9 @@ pub fn library_stats(conn: &Connection, downloads: i64) -> Result<LibraryStats> 
         quotes,
         downloads,
         listened_seconds,
+        indexed_episodes: indexed.iter().map(|s| s.count).sum(),
+        indexed_shows: indexed.len() as i64,
+        indexed,
     })
 }
 
@@ -1385,6 +1515,84 @@ mod tests {
         assert_eq!(stats.notes, 1);
         assert_eq!(stats.quotes, 1);
         assert_eq!(stats.downloads, 2);
+        assert_eq!(stats.indexed_episodes, 1);
+        assert_eq!(stats.indexed_shows, 1);
+        assert_eq!(stats.indexed[0].id, "s1");
+        assert_eq!(stats.indexed[0].count, 1);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn watched_override_and_delete_show_keep_episode() {
+        let path = std::env::temp_dir().join(format!(
+            "subpodcast-watched-{}.db",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut conn = open(&path).unwrap();
+        let show = Show {
+            id: "s1".into(),
+            kind: "podcast".into(),
+            title: "Keep Show".into(),
+            author: None,
+            cover: None,
+            feed_url: "https://example.com/keep.xml".into(),
+            link: None,
+            description: None,
+            updated_at: 1,
+            episode_count: 2,
+            new_count: 0,
+        };
+        upsert_show(&conn, &show).unwrap();
+        upsert_episodes(
+            &mut conn,
+            &[
+                Episode {
+                    id: "e1".into(),
+                    show_id: "s1".into(),
+                    guid: "g1".into(),
+                    title: "Ep 1".into(),
+                    duration: Some(600.0),
+                    ..Default::default()
+                },
+                Episode {
+                    id: "e2".into(),
+                    show_id: "s1".into(),
+                    guid: "g2".into(),
+                    title: "Ep 2".into(),
+                    duration: Some(600.0),
+                    ..Default::default()
+                },
+            ],
+        )
+        .unwrap();
+
+        set_watched(&conn, "e1", Some("done")).unwrap();
+        assert_eq!(
+            get_episode(&conn, "e1").unwrap().unwrap().watched_override.as_deref(),
+            Some("done")
+        );
+
+        set_progress(&conn, "e1", 120.0).unwrap();
+        set_watched(&conn, "e1", Some("unseen")).unwrap();
+        let ep1 = get_episode(&conn, "e1").unwrap().unwrap();
+        assert_eq!(ep1.watched_override.as_deref(), Some("unseen"));
+        assert_eq!(ep1.progress, 0.0);
+
+        // Resuming playback past 5s clears "unseen" override
+        set_progress(&conn, "e1", 12.0).unwrap();
+        let ep1_resumed = get_episode(&conn, "e1").unwrap().unwrap();
+        assert_eq!(ep1_resumed.watched_override, None);
+
+        assert_eq!(mark_show_watched(&conn, "s1").unwrap(), 2);
+        assert_eq!(mark_show_watched(&conn, "s1").unwrap(), 0);
+
+        // Unsubscribing while keeping e2 preserves e2, keeps show-json fallback title, and removes show
+        delete_show(&conn, "s1", Some("e2")).unwrap();
+        assert!(get_show(&conn, "s1").unwrap().is_none());
+        let kept = get_episode(&conn, "e2").unwrap().unwrap();
+        assert_eq!(kept.show_title.as_deref(), Some("Keep Show"));
+        assert!(get_blob(&conn, "s1", "show-json").unwrap().is_some());
 
         let _ = std::fs::remove_file(&path);
     }

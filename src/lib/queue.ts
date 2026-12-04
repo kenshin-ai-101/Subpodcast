@@ -7,6 +7,7 @@
 import { create } from "zustand";
 import { api, type Episode } from "./api";
 import { tNow } from "./i18n";
+import { useOffline } from "./offline";
 import { playSoon } from "./playback";
 import { useSleepTimer } from "./sleepTimer";
 import { useStore } from "../store";
@@ -139,11 +140,22 @@ export function clearQueue() {
   useQueue.getState().clear();
 }
 
-/** 单集播毕统一入口（供 AudioHost / YtEngine 调用）：先检查睡眠定时，再走待播队列，最后按 autoNext 接播同节目下一期。 */
+/** 单集播毕统一入口（供 AudioHost / YtEngine 调用）：可选清理缓存、检查睡眠定时、走待播队列，最后按 autoNext 接播同节目下一期。 */
 export async function playNext(): Promise<void> {
   const st = useStore.getState();
   const cur = st.current;
   if (!cur) return;
+  if (st.settings.autoCacheClean && useOffline.getState().saved[cur.id]) {
+    void api
+      .deleteDownload(cur.id)
+      .then(() => {
+        useOffline.setState((s) => {
+          const { [cur.id]: _, ...rest } = s.saved;
+          return { saved: rest };
+        });
+      })
+      .catch(() => {});
+  }
   if (useSleepTimer.getState().consumeEndOfEpisode()) return;
   if (useQueue.getState().onEpisodeEnded(cur.id)) return;
   if (!st.settings.autoNext) return;

@@ -1,9 +1,10 @@
 /**
- * [INPUT]: store、queue、i18n.tNow
+ * [INPUT]: store、queue、i18n.tNow、settings.skipBackOf / skipForwardOf（系统快退快进秒数与设置一致）
  * [OUTPUT]: installMediaSession — 完整系统媒体键 + 节流 setPositionState
  * [POS]: App 启动时挂载，联动耳机线控、macOS 控制中心与待播列表下一集
  * [PROTOCOL]: 变更时更新此头部，然后检查 src/CLAUDE.md
  */
+import { skipBackOf, skipForwardOf } from "./settings";
 import { tNow } from "./i18n";
 import { useQueue } from "./queue";
 import { useStore } from "../store";
@@ -61,12 +62,12 @@ export function installMediaSession(): () => void {
     });
     tryHandler("seekbackward", (d) => {
       const cur = useStore.getState();
-      cur.player?.seek(Math.max(0, cur.time - (d?.seekOffset ?? 15)));
+      cur.player?.seek(Math.max(0, cur.time - (d?.seekOffset ?? skipBackOf(cur.settings))));
     });
     tryHandler("seekforward", (d) => {
       const cur = useStore.getState();
       const max = cur.length > 0 ? cur.length : Number.POSITIVE_INFINITY;
-      cur.player?.seek(Math.min(max, cur.time + (d?.seekOffset ?? 30)));
+      cur.player?.seek(Math.min(max, cur.time + (d?.seekOffset ?? skipForwardOf(cur.settings))));
     });
     tryHandler("seekto", (d) => {
       if (d?.seekTime != null && Number.isFinite(d.seekTime)) {
@@ -81,7 +82,7 @@ export function installMediaSession(): () => void {
       if (q.items.length) q.playItem(q.items[0]);
       else {
         const cur = useStore.getState();
-        cur.player?.seek(cur.time + 30);
+        cur.player?.seek(cur.time + skipForwardOf(cur.settings));
       }
     });
     pushPosition(true);

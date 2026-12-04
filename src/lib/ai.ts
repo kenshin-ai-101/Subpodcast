@@ -1,11 +1,13 @@
 /**
- * [INPUT]: format.clock；Segment 与可选译文
- * [OUTPUT]: transcriptForModel、qaSystem、summaryPrompt、shortModel
- * [POS]: 问答/导读共用的提示词与文稿打包；不碰网络
+ * [INPUT]: format.clock、api.llmChat、i18n.resolveLocale；Segment 与可选译文
+ * [OUTPUT]: transcriptForModel、qaSystem、summaryPrompt、shortModel、summarizeSnip
+ * [POS]: 问答/导读/闪记金句共用的提示词与文稿打包
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
+import { api, type Segment } from "./api";
 import { clock } from "./format";
-import type { Segment } from "./api";
+import { resolveLocale } from "./i18n";
+import type { Provider } from "./settings";
 
 /** 带时间戳文稿；有译文时写成「原文 ｜ 译文」，超长优先保留原文。 */
 export function transcriptForModel(segments: Segment[], zh?: (string | null)[]): string {
@@ -78,4 +80,50 @@ export function shortModel(model: string): string {
   if (m.length <= 28) return m;
   const tail = m.split("/").pop() ?? m;
   return tail.length <= 28 ? tail : `${tail.slice(0, 25)}…`;
+}
+
+/** 把当前播放位置前后约 30 秒的字幕片段提炼成一条金句与简短启发批注。 */
+export async function summarizeSnip(opts: {
+  provider: Provider;
+  model: string;
+  title: string;
+  linesText: string;
+  uiLang?: string;
+}): Promise<{ quote: string; memo?: string }> {
+  const loc = resolveLocale(opts.uiLang as never);
+  const outLang = loc === "en" ? "English" : loc === "zh-TW" ? "繁體中文" : "简体中文";
+  const raw = await api.llmChat({
+    provider: opts.provider.id,
+    baseUrl: opts.provider.baseUrl,
+    model: opts.model,
+    protocol: opts.provider.protocol,
+    stream: false,
+    quick: true,
+    jsonMode: true,
+    maxTokens: 600,
+    messages: [
+      {
+        role: "system",
+        content: `你是播客听记助手，请把听众刚刚听到的一段约 30 秒片段提炼成一条值得回看的金句卡片。
+使用${outLang}仅返回严格 JSON（不要 Markdown 代码块）：{"quote":"精炼准确的核心观点或金句（1–2 句，80 字以内）","memo":"一句简短语境或启发（可选，45 字以内）"}`,
+      },
+      {
+        role: "user",
+        content: `单集：${opts.title}\n片段：\n${opts.linesText}`,
+      },
+    ],
+  });
+  const clean = raw.replace(/^```(?:json)?\s*|\s*```$/gm, "").trim();
+  const a = clean.indexOf("{");
+  const b = clean.lastIndexOf("}");
+  if (a >= 0 && b > a) {
+    try {
+      const parsed = JSON.parse(clean.slice(a, b + 1)) as { quote?: string; zh?: string; memo?: string; note?: string };
+      const q = (parsed.quote ?? parsed.zh ?? "").trim();
+      if (q) return { quote: q, memo: (parsed.memo ?? parsed.note)?.trim() || undefined };
+    } catch {
+      /* 回退原始输出 */
+    }
+  }
+  return { quote: clean.slice(0, 120) };
 }

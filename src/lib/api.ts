@@ -1,6 +1,6 @@
 /**
  * [INPUT]: @tauri-apps/api invoke
- * [OUTPUT]: 类型化后端命令封装（含 shared_* / learnClip / 朗读合成与存储 / clearDownloads / 高光 videoClip* / youtubeStream / prepareYoutube / revealFile / clipboardWrite / networkCheck）
+ * [OUTPUT]: 类型化后端命令封装（含 shared_* / learnClip / 朗读合成与存储 / clearDownloads / 高光 videoClip* / youtubeStream / prepareYoutube / revealFile / clipboardWrite / networkCheck / 本机 AI detectAgents·probeAgent·agentModels / 精对齐 aligner* / 同步 syncSetOptions·syncCloudWipe）
  * [POS]: 前后端边界；字段名与 Rust camelCase 对齐
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -41,6 +41,8 @@ export interface Episode {
   progress: number;
   hasTranscript: boolean;
   showTitle?: string | null;
+  /** 手动/播毕覆写的已看状态："done" | "unseen" | null（按进度自动判定）。 */
+  watchedOverride?: "done" | "unseen" | null;
 }
 
 export interface WordTiming {
@@ -172,8 +174,13 @@ export const api = {
   previewShow: (input: string) => invoke<PreviewShow>("preview_show", { input }),
   cachedShow: (input: string) => invoke<PreviewShow | null>("cached_show", { input }),
   getEpisode: (episodeId: string) => invoke<Episode | null>("get_episode", { episodeId }),
-  removeShow: (showId: string) => invoke<void>("remove_show", { showId }),
+  removeShow: (showId: string, keepEpisodeId?: string | null) =>
+    invoke<void>("remove_show", { showId, keepEpisodeId: keepEpisodeId ?? null }),
   setProgress: (episodeId: string, progress: number) => invoke<void>("set_progress", { episodeId, progress }),
+  setWatched: (episodeId: string, watched: "done" | "unseen" | null) =>
+    invoke<void>("set_watched", { episodeId, watched }),
+  markShowWatched: (showId: string) => invoke<number>("mark_show_watched", { showId }),
+  youtubeChannelFeed: (videoId: string) => invoke<string>("youtube_channel_feed", { videoId }),
   searchPodcasts: (term: string, country?: string) =>
     invoke<Show[]>("search_podcasts", { term, country: country ?? null }),
   youtubeSubscriptions: (browser: string) =>
@@ -333,6 +340,14 @@ export const api = {
   downloadAsrModel: (id: string, mirrorFirst?: boolean) =>
     invoke<void>("download_asr_model", { id, mirrorFirst: mirrorFirst ?? true }),
   deleteAsrModel: (id: string) => invoke<void>("delete_asr_model", { id }),
+  /** 时间轴精对齐模型：状态 / 缺失时后台下载 / 取消下载。 */
+  alignerStatus: () => invoke<AlignerStatus>("aligner_status"),
+  alignerEnsure: () => invoke<AlignerStatus>("aligner_ensure", { mirrorFirst: true }),
+  alignerCancel: () => invoke<void>("aligner_cancel"),
+  /** 本机 AI（Claude Code / Codex）：检测、确认登录、读取可用模型。 */
+  detectAgents: () => invoke<FoundAgent[]>("detect_agents"),
+  probeAgent: (kind: AgentKind) => invoke<FoundAgent["login"]>("probe_agent", { kind }),
+  agentModels: (kind: AgentKind) => invoke<{ id: string; name: string }[]>("agent_models", { kind }),
   listModels: (req: { provider: string; baseUrl: string; protocol: string }) =>
     invoke<string[]>("list_models", { req }),
   exportOpml: () => invoke<string>("export_opml"),
@@ -507,19 +522,53 @@ export const api = {
     invoke<CloudSyncInfo>("sync_cloud_join", { input, relayUrl: relayUrl ?? null }),
   syncCloudInfo: () => invoke<CloudSyncInfo | null>("sync_cloud_info"),
   syncCloudLeave: () => invoke<void>("sync_cloud_leave"),
+  /** 清空云端加密数据并退出本机配对（本机数据保留）。 */
+  syncCloudWipe: () => invoke<void>("sync_cloud_wipe"),
+  /** 同步内容开关；返回更新后的状态。 */
+  syncSetOptions: (patch: Partial<SyncOptions>) => invoke<SyncStatus>("sync_set_options", { patch }),
+  /** 只保存同步配置（开关 / 地址 / 目录），不触发同步。 */
+  syncConfigure: (patch: SyncConfigPatch) => invoke<SyncStatus>("sync_configure", { patch }),
 };
 
 export type SyncBackend = "off" | "icloud" | "webdav" | "cloud";
 
 export interface SyncConfigPatch {
+  /** 旧接口：选中即打开该方式；"off" 全部关闭 */
   backend?: SyncBackend;
+  cloudEnabled?: boolean;
+  icloudEnabled?: boolean;
+  webdavEnabled?: boolean;
   webdavUrl?: string;
+  webdavPath?: string;
   webdavUser?: string;
   webdavPassword?: string;
+  icloudDir?: string;
   cloudRelayUrl?: string;
 }
 
-export interface SyncStatus {
+export interface AlignerStatus {
+  enabled: boolean;
+  state: "ready" | "downloading" | "failed" | "missing";
+  received: number;
+  total: number | null;
+  error: string | null;
+  sizeMb: number;
+}
+
+export type AgentKind = "claude" | "codex" | "antigravity" | "gemini" | "qwen" | "kimi" | "opencode";
+export interface FoundAgent {
+  kind: AgentKind;
+  path: string;
+  version: string;
+  login: "ready" | "needsLogin" | "unknown";
+}
+
+export interface SyncStatus extends Partial<SyncOptions> {
+  cloudEnabled?: boolean;
+  icloudEnabled?: boolean;
+  webdavEnabled?: boolean;
+  webdavPath?: string;
+  icloudDir?: string;
   backend: SyncBackend | string;
   webdavUrl: string;
   webdavUser: string;
@@ -529,6 +578,15 @@ export interface SyncStatus {
   spaceId?: string | null;
   lastSyncAt: number;
   lastError?: string | null;
+}
+
+/** 同步什么：进度 / 单集内容（导读·精读·问答）/ AI 配置 / API Key / 自动同步。 */
+export interface SyncOptions {
+  syncProgress: boolean;
+  syncContent: boolean;
+  syncAiConfig: boolean;
+  syncApiKeys: boolean;
+  autoSync: boolean;
 }
 
 export interface IcloudCheck {
@@ -578,6 +636,16 @@ export interface LibraryStats {
   quotes: number;
   downloads: number;
   listenedSeconds: number;
+  /** 研究工作台可检索的单集数 / 节目数，及按节目的可检索单集数（降序） */
+  indexedEpisodes: number;
+  indexedShows: number;
+  indexed: IndexedShow[];
+}
+
+export interface IndexedShow {
+  id: string;
+  title: string;
+  count: number;
 }
 
 export interface ShadowReady {

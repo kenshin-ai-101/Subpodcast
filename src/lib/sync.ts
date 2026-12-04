@@ -1,6 +1,6 @@
 /**
  * [INPUT]: api.sync*、store、library.loadFavorites、notes.loadNotes、queue.useQueue、words.useWords、settings.loadSettings
- * [OUTPUT]: useSync store（同步状态、iCloud 检测、WebDAV 测试、E2EE 云空间创建/加入/退出、立即同步与后台自动同步）
+ * [OUTPUT]: useSync store（同步状态、iCloud 检测、WebDAV 测试、E2EE 云空间创建/加入/退出/清空、立即同步与后台自动同步）、setSyncOptions、wipeCloudSyncSpace、configureSync（三种方式各自开关与地址/目录）
  * [POS]: 跨设备同步前端协调层；同步拉回远端更新后自动刷新内存态与订阅列表
  * [PROTOCOL]: 变更时更新此头部，然后检查 src/CLAUDE.md
  */
@@ -11,6 +11,7 @@ import {
   type CloudSyncInfo,
   type IcloudCheck,
   type SyncConfigPatch,
+  type SyncOptions,
   type SyncReport,
   type SyncStatus,
 } from "./api";
@@ -208,20 +209,86 @@ export async function leaveCloudSyncSpace(): Promise<void> {
 }
 
 /** 启动后轻量化静默自动同步（仅在用户已启用后端时运行，每 10 分钟一轮）。 */
+let autoSyncDebounce: number | undefined;
+
+/** 订阅、已看状态或笔记变更后防抖触发一次静默同步。 */
+export function scheduleAutoSync(delayMs = 4000): void {
+  if (typeof window === "undefined") return;
+  window.clearTimeout(autoSyncDebounce);
+  autoSyncDebounce = window.setTimeout(() => {
+    if (useSync.getState().syncing) return;
+    void api
+      .syncStatus()
+      .then((status) => {
+        if (!status || status.backend === "off" || status.autoSync === false) return;
+        if (status.backend === "cloud" && !status.cloudPaired) return;
+        return runSyncNow(undefined, { silent: true });
+      })
+      .catch(() => {});
+  }, delayMs);
+}
+
 export function startAutoSync(): () => void {
   let disposed = false;
   const runSilent = async () => {
     if (disposed || useSync.getState().syncing) return;
     const status = await api.syncStatus().catch(() => null);
-    if (disposed || !status || status.backend === "off") return;
+    if (disposed || !status || status.backend === "off" || status.autoSync === false) return;
     if (status.backend === "cloud" && !status.cloudPaired) return;
     await runSyncNow(undefined, { silent: true });
   };
   const bootTimer = window.setTimeout(() => void runSilent(), 6500);
   const pollTimer = window.setInterval(() => void runSilent(), 10 * 60 * 1000);
+  // 切回窗口时也同步一次（至少间隔 1 分钟，免得来回切窗口刷请求）
+  let lastFocus = 0;
+  const onFocus = () => {
+    if (Date.now() - lastFocus < 60_000) return;
+    lastFocus = Date.now();
+    void runSilent();
+  };
+  window.addEventListener("focus", onFocus);
   return () => {
     disposed = true;
+    window.removeEventListener("focus", onFocus);
     window.clearTimeout(bootTimer);
     window.clearInterval(pollTimer);
   };
+}
+
+/** 改同步内容开关，立即回显状态。 */
+export async function setSyncOptions(patch: Partial<SyncOptions>): Promise<void> {
+  try {
+    const status = await api.syncSetOptions(patch);
+    useSync.setState({ status });
+  } catch (e) {
+    useStore.getState().notify(errText(e));
+  }
+}
+
+/** 清空云端加密数据并退出本机配对；本机节目与笔记不受影响。 */
+export async function wipeCloudSyncSpace(): Promise<boolean> {
+  useSync.setState({ syncing: true, error: null });
+  try {
+    await api.syncCloudWipe();
+    const status = await api.syncStatus().catch(() => null);
+    useSync.setState({ status, cloudInfo: null, syncing: false, lastReport: null });
+    useStore.getState().notify(tNow("已清空云端数据并退出"));
+    return true;
+  } catch (e) {
+    const msg = errText(e);
+    useSync.setState({ syncing: false, error: msg });
+    useStore.getState().notify(msg);
+    return false;
+  }
+}
+
+/** 保存同步配置（开关 / 地址 / 目录）；需要时再调 runSyncNow。 */
+export async function configureSync(patch: SyncConfigPatch): Promise<void> {
+  try {
+    const status = await api.syncConfigure(patch);
+    const icloud = await api.syncIcloudCheck().catch(() => useSync.getState().icloud);
+    useSync.setState({ status, icloud });
+  } catch (e) {
+    useStore.getState().notify(errText(e));
+  }
 }

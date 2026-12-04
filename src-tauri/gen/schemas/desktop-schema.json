@@ -351,6 +351,12 @@
           "markdownDescription": "Enables the add_subscription command without any pre-configured scope."
         },
         {
+          "description": "Enables the agent_models command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-agent-models",
+          "markdownDescription": "Enables the agent_models command without any pre-configured scope."
+        },
+        {
           "description": "Enables the align_audio command without any pre-configured scope.",
           "type": "string",
           "const": "allow-align-audio",
@@ -361,6 +367,24 @@
           "type": "string",
           "const": "allow-align-video",
           "markdownDescription": "Enables the align_video command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the aligner_cancel command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-aligner-cancel",
+          "markdownDescription": "Enables the aligner_cancel command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the aligner_ensure command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-aligner-ensure",
+          "markdownDescription": "Enables the aligner_ensure command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the aligner_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-aligner-status",
+          "markdownDescription": "Enables the aligner_status command without any pre-configured scope."
         },
         {
           "description": "Enables the asr_models command without any pre-configured scope.",
@@ -463,6 +487,12 @@
           "type": "string",
           "const": "allow-delete-download",
           "markdownDescription": "Enables the delete_download command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the detect_agents command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-detect-agents",
+          "markdownDescription": "Enables the detect_agents command without any pre-configured scope."
         },
         {
           "description": "Enables the download_asr_model command without any pre-configured scope.",
@@ -651,6 +681,12 @@
           "markdownDescription": "Enables the mark_show_seen command without any pre-configured scope."
         },
         {
+          "description": "Enables the mark_show_watched command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-mark-show-watched",
+          "markdownDescription": "Enables the mark_show_watched command without any pre-configured scope."
+        },
+        {
           "description": "Enables the mcp_agent_connect command without any pre-configured scope.",
           "type": "string",
           "const": "allow-mcp-agent-connect",
@@ -715,6 +751,12 @@
           "type": "string",
           "const": "allow-preview-show",
           "markdownDescription": "Enables the preview_show command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the probe_agent command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-probe-agent",
+          "markdownDescription": "Enables the probe_agent command without any pre-configured scope."
         },
         {
           "description": "Enables the qiaomu_detail command without any pre-configured scope.",
@@ -825,6 +867,12 @@
           "markdownDescription": "Enables the set_settings command without any pre-configured scope."
         },
         {
+          "description": "Enables the set_watched command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-set-watched",
+          "markdownDescription": "Enables the set_watched command without any pre-configured scope."
+        },
+        {
           "description": "Enables the shadow_clear command without any pre-configured scope.",
           "type": "string",
           "const": "allow-shadow-clear",
@@ -921,6 +969,18 @@
           "markdownDescription": "Enables the sync_cloud_leave command without any pre-configured scope."
         },
         {
+          "description": "Enables the sync_cloud_wipe command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-sync-cloud-wipe",
+          "markdownDescription": "Enables the sync_cloud_wipe command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the sync_configure command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-sync-configure",
+          "markdownDescription": "Enables the sync_configure command without any pre-configured scope."
+        },
+        {
           "description": "Enables the sync_icloud_check command without any pre-configured scope.",
           "type": "string",
           "const": "allow-sync-icloud-check",
@@ -931,6 +991,12 @@
           "type": "string",
           "const": "allow-sync-now",
           "markdownDescription": "Enables the sync_now command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the sync_set_options command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-sync-set-options",
+          "markdownDescription": "Enables the sync_set_options command without any pre-configured scope."
         },
         {
           "description": "Enables the sync_status command without any pre-configured scope.",
@@ -1029,6 +1095,12 @@
           "markdownDescription": "Enables the youtube_audio_stream command without any pre-configured scope."
         },
         {
+          "description": "Enables the youtube_channel_feed command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-youtube-channel-feed",
+          "markdownDescription": "Enables the youtube_channel_feed command without any pre-configured scope."
+        },
+        {
           "description": "Enables the youtube_sign_in command without any pre-configured scope.",
           "type": "string",
           "const": "allow-youtube-sign-in",
@@ -1077,6 +1149,12 @@
           "markdownDescription": "Denies the add_subscription command without any pre-configured scope."
         },
         {
+          "description": "Denies the agent_models command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-agent-models",
+          "markdownDescription": "Denies the agent_models command without any pre-configured scope."
+        },
+        {
           "description": "Denies the align_audio command without any pre-configured scope.",
           "type": "string",
           "const": "deny-align-audio",
@@ -1087,6 +1165,24 @@
           "type": "string",
           "const": "deny-align-video",
           "markdownDescription": "Denies the align_video command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the aligner_cancel command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-aligner-cancel",
+          "markdownDescription": "Denies the aligner_cancel command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the aligner_ensure command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-aligner-ensure",
+          "markdownDescription": "Denies the aligner_ensure command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the aligner_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-aligner-status",
+          "markdownDescription": "Denies the aligner_status command without any pre-configured scope."
         },
         {
           "description": "Denies the asr_models command without any pre-configured scope.",
@@ -1189,6 +1285,12 @@
           "type": "string",
           "const": "deny-delete-download",
           "markdownDescription": "Denies the delete_download command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the detect_agents command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-detect-agents",
+          "markdownDescription": "Denies the detect_agents command without any pre-configured scope."
         },
         {
           "description": "Denies the download_asr_model command without any pre-configured scope.",
@@ -1377,6 +1479,12 @@
           "markdownDescription": "Denies the mark_show_seen command without any pre-configured scope."
         },
         {
+          "description": "Denies the mark_show_watched command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-mark-show-watched",
+          "markdownDescription": "Denies the mark_show_watched command without any pre-configured scope."
+        },
+        {
           "description": "Denies the mcp_agent_connect command without any pre-configured scope.",
           "type": "string",
           "const": "deny-mcp-agent-connect",
@@ -1441,6 +1549,12 @@
           "type": "string",
           "const": "deny-preview-show",
           "markdownDescription": "Denies the preview_show command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the probe_agent command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-probe-agent",
+          "markdownDescription": "Denies the probe_agent command without any pre-configured scope."
         },
         {
           "description": "Denies the qiaomu_detail command without any pre-configured scope.",
@@ -1551,6 +1665,12 @@
           "markdownDescription": "Denies the set_settings command without any pre-configured scope."
         },
         {
+          "description": "Denies the set_watched command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-set-watched",
+          "markdownDescription": "Denies the set_watched command without any pre-configured scope."
+        },
+        {
           "description": "Denies the shadow_clear command without any pre-configured scope.",
           "type": "string",
           "const": "deny-shadow-clear",
@@ -1647,6 +1767,18 @@
           "markdownDescription": "Denies the sync_cloud_leave command without any pre-configured scope."
         },
         {
+          "description": "Denies the sync_cloud_wipe command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-sync-cloud-wipe",
+          "markdownDescription": "Denies the sync_cloud_wipe command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the sync_configure command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-sync-configure",
+          "markdownDescription": "Denies the sync_configure command without any pre-configured scope."
+        },
+        {
           "description": "Denies the sync_icloud_check command without any pre-configured scope.",
           "type": "string",
           "const": "deny-sync-icloud-check",
@@ -1657,6 +1789,12 @@
           "type": "string",
           "const": "deny-sync-now",
           "markdownDescription": "Denies the sync_now command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the sync_set_options command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-sync-set-options",
+          "markdownDescription": "Denies the sync_set_options command without any pre-configured scope."
         },
         {
           "description": "Denies the sync_status command without any pre-configured scope.",
@@ -1753,6 +1891,12 @@
           "type": "string",
           "const": "deny-youtube-audio-stream",
           "markdownDescription": "Denies the youtube_audio_stream command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the youtube_channel_feed command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-youtube-channel-feed",
+          "markdownDescription": "Denies the youtube_channel_feed command without any pre-configured scope."
         },
         {
           "description": "Denies the youtube_sign_in command without any pre-configured scope.",

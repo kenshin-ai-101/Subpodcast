@@ -1,17 +1,20 @@
 /**
- * [INPUT]: store.settings；useDict / useWords；exportWords
- * [OUTPUT]: 设置 › 学英语 面板
- * [POS]: SettingsDialog 的 learn 分区
+ * [INPUT]: store.settings；api.shadowReady；useDict / useWords；ask；Seg；ShadowPausePicker；exportWords
+ * [OUTPUT]: 设置 › 学英语 面板（含开关、水平、查词与暂停、跟读模式/模型/停顿、生词本与已认识词清空）
+ * [POS]: SettingsDialog 的 learn 分区，对齐参考软件开关与分组布局
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
+import { api } from "../lib/api";
+import { ask } from "../lib/confirm";
 import { LEVELS, loadDict, useDict } from "../lib/dict";
 import { useT } from "../lib/i18n";
 import type { LearnLevel } from "../lib/settings";
 import { useWords } from "../lib/words";
 import { useStore } from "../store";
 import { ShadowPausePicker } from "./LearnPractice";
+import { Seg } from "./ReadingSettings";
 import { exportWords } from "./WordsBook";
 
 const DAILY = [10, 20, 30];
@@ -27,12 +30,30 @@ export function LearnSettings() {
     })),
   );
   const count = useWords((w) => Object.keys(w.words).length);
+  const known = useWords((w) => Object.keys(w.known).length);
   const dictFailed = useDict((d) => d.failed);
+  const [modelReady, setModelReady] = useState<boolean | null>(null);
 
   useEffect(() => {
     void useWords.getState().load();
     if (s.learnOn) void loadDict();
   }, [s.learnOn]);
+
+  useEffect(() => {
+    if (!s.learnOn) return;
+    let alive = true;
+    void api
+      .shadowReady()
+      .then((res) => {
+        if (alive) setModelReady(res.hasModel);
+      })
+      .catch(() => {
+        if (alive) setModelReady(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [s.learnOn, s.asrModel]);
 
   const exportAs = (kind: "anki" | "csv") =>
     exportWords(
@@ -114,14 +135,75 @@ export function LearnSettings() {
                 <label className="check">
                   <input
                     type="checkbox"
+                    checked={!!s.learnPauseCard}
+                    disabled={!s.learnCard}
+                    onChange={(e) => void save({ learnPauseCard: e.target.checked })}
+                  />{" "}
+                  {t("查词时暂停播放，关掉词卡后继续")}
+                </label>
+              </div>
+              <div className="ls-row">
+                <label className="check">
+                  <input
+                    type="checkbox"
                     checked={s.learnAi}
                     onChange={(e) => void save({ learnAi: e.target.checked })}
                   />{" "}
                   {t("用 AI 解释「在这句里」的意思")}
                 </label>
-                <button type="button" className="link-btn small" onClick={() => set({ settingsSection: "ai" })}>
+                <button type="button" className="link-btn small" onClick={() => useStore.getState().openSettings("ai")}>
                   {t("用「AI」页的默认模型")}
                 </button>
+              </div>
+            </div>
+          </section>
+          <section className="setup-block">
+            <p className="setup-title">{t("跟读练习")}</p>
+            <div className="ls-group">
+              <div className="ls-row sg-row">
+                <div className="sg-text">
+                  <p className="sg-title">{t("跟读模式")}</p>
+                  <p className="muted small sg-sub">
+                    {t("打分模式不设自动倒计时，每句可反复练习；定时模式会在每句后自动倒计时继续。")}
+                  </p>
+                </div>
+                <Seg
+                  value={s.shadowScoring ? "score" : "timed"}
+                  options={[
+                    ["score", t("打分")],
+                    ["timed", t("定时")],
+                  ]}
+                  onChange={(v) => void save({ shadowScoring: v === "score" })}
+                />
+              </div>
+              <div className="ls-row sg-row">
+                <div className="sg-text">
+                  <p className="sg-title">{t("跟读打分模型")}</p>
+                  <p className="muted small sg-sub">
+                    {modelReady
+                      ? t("本机语音模型已就绪，开启跟读即可实时打分。")
+                      : t("下载一个本机语音模型后，跟读时可以自动识别并打分。")}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="link-btn small"
+                  onClick={() => useStore.getState().openSettings("asr")}
+                >
+                  {modelReady ? t("管理模型") : t("前往 设置 › 语音识别")}
+                </button>
+              </div>
+              <div className="ls-row sg-row ls-pause-row">
+                <div className="sg-text">
+                  <p className="sg-title">{t("定时停顿时长")}</p>
+                  <p className="muted small sg-sub">
+                    {t("仅在「定时」模式生效；智能模式按原句时长留出约 1.8 倍开口时间（最少 5 秒）。")}
+                  </p>
+                </div>
+                <ShadowPausePicker
+                  value={s.shadowPauseSec ?? "smart"}
+                  onChange={(next) => void save({ shadowPauseSec: next })}
+                />
               </div>
             </div>
           </section>
@@ -132,7 +214,7 @@ export function LearnSettings() {
                 <label className="check">
                   <input
                     type="checkbox"
-                    checked={s.learnSide}
+                    checked={s.learnSide !== false}
                     onChange={(e) => void save({ learnSide: e.target.checked })}
                   />{" "}
                   {t("侧栏显示「生词本」")}
@@ -159,20 +241,20 @@ export function LearnSettings() {
                 <label className="check">
                   <input
                     type="checkbox"
-                    checked={s.learnRemind}
-                    onChange={(e) => void save({ learnRemind: e.target.checked })}
+                    checked={s.learnSounds}
+                    onChange={(e) => void save({ learnSounds: e.target.checked })}
                   />{" "}
-                  {t("打开声译时，有要复习的词就提醒我")}
+                  {t("拼写复习时播放按键和对错音效")}
                 </label>
               </div>
               <div className="ls-row">
                 <label className="check">
                   <input
                     type="checkbox"
-                    checked={s.learnSounds}
-                    onChange={(e) => void save({ learnSounds: e.target.checked })}
+                    checked={s.learnRemind}
+                    onChange={(e) => void save({ learnRemind: e.target.checked })}
                   />{" "}
-                  {t("拼写复习时播放按键和对错音效")}
+                  {t("打开声译时，有要复习的词就提醒我")}
                 </label>
               </div>
               <div className="ls-row">
@@ -198,39 +280,32 @@ export function LearnSettings() {
                 </div>
               </div>
             </div>
-            <p className="muted small">{t("词典来自开源的 ECDICT，离线可用。")}</p>
-          </section>
-          <section className="setup-block">
-            <p className="setup-title">{t("跟读练习")}</p>
             <div className="ls-group">
               <div className="ls-row">
-                <span>{t("每句停顿时间")}</span>
-                <ShadowPausePicker
-                  value={s.shadowPauseSec ?? "smart"}
-                  onChange={(next) => void save({ shadowPauseSec: next })}
-                />
-              </div>
-              <div className="ls-row">
-                <label className="check">
-                  <input
-                    type="checkbox"
-                    checked={!!s.shadowScoring}
-                    onChange={(e) => void save({ shadowScoring: e.target.checked })}
-                  />{" "}
-                  {t("开启麦克风录音与本机 ASR 逐词打分")}
-                </label>
+                <span>
+                  {t("标为认识的词 {n} 个", { n: known })}
+                  <span className="muted small"> · {t("这些词不再标成生词")}</span>
+                </span>
                 <button
                   type="button"
-                  className="link-btn small"
-                  onClick={() => set({ settingsSection: "asr" })}
+                  className="btn sm"
+                  disabled={!known}
+                  onClick={() =>
+                    void ask({
+                      title: t("清空标为认识的 {n} 个词？", { n: known }),
+                      message: t("清空后它们会按你的水平重新标出来。"),
+                      ok: t("清空"),
+                      danger: true,
+                    }).then((yes) => {
+                      if (yes) useWords.getState().clearKnown();
+                    })
+                  }
                 >
-                  {t("管理本机模型")}
+                  {t("清空")}
                 </button>
               </div>
-              <p className="muted small">
-                {t("智能停顿会按句长自动留出 5–30 秒（1.8×句长 + 2.5s）；录音打分完全在本地完成，支持无限次重读并保留每句最高分。")}
-              </p>
             </div>
+            <p className="muted small">{t("词典来自开源的 ECDICT，离线可用。")}</p>
           </section>
         </>
       )}

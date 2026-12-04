@@ -230,7 +230,6 @@ function VideoClipDialogBody({
   const t = useT();
   const { ep, segments, zh, clip } = target;
   const notify = useStore((s) => s.notify);
-  const set = useStore((s) => s.set);
   const exportDir = useStore((s) => s.settings.clipExportDir ?? "");
   const hasZh = !!zh?.some((x) => !!x?.trim());
   const [prefs] = useState(() => readPrefs());
@@ -2653,7 +2652,7 @@ function VideoClipDialogBody({
                       className="btn sm"
                       onClick={() => {
                         requestClose();
-                        set({ settingsOpen: true, settingsSection: "ai" });
+                        useStore.getState().openSettings("ai");
                       }}
                     >
                       {t("去设置")}

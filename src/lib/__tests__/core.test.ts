@@ -3,7 +3,7 @@ import { activeIndex } from "../playback";
 import { pieceAt, pieces } from "../pieces";
 import { isSafeHttpUrl } from "../safeUrl";
 import { ACTIONS, checkCombo, keymap, prettyCombo } from "../shortcuts";
-import { resolveChatModel } from "../modelResolve";
+import { defaultProviderId, resolveChatModel, resolveTaskModel, resolveTaskProvider } from "../modelResolve";
 import { DEFAULTS } from "../settings";
 import { buildCues, renderTranscript } from "../exportTranscript";
 import { shortLines } from "../clipLines";
@@ -11,15 +11,26 @@ import { buildPlatformPost, createTimelineClip } from "../highlights";
 import { cleanFillers, batchReplaceLines } from "../clipSubtitleEdit";
 import { montageTransitionDuration } from "../videoClipCanvas";
 import { chapterAt, parseShowNotesChapters } from "../chapters";
+import { buildEpisodeMarkdown } from "../exportMd";
+import { episodePlatformLinks } from "../sourceLinks";
+import { isInProgress, isWatched, watchInfo } from "../watched";
 import { resolveLocale, translate } from "../i18n";
 import { createMediaClock } from "../mediaClock";
 import { initialAudioOnly } from "../media";
 import { anchorAt, toContent, toPlay, type TimeMap } from "../timemap";
-import { filterFuzzy, fuzzyScore } from "../fuzzy";
+import { collectHighlightSpans, filterFuzzy, fuzzyScore, searchTranscriptLines } from "../fuzzy";
 import { clampLift, clampScale, resolveOrigScale, resolveSubScale } from "../reading";
 import { extractSelectionQuote } from "../quotePoster";
 import { lemmaOf, lookup } from "../dict";
-import { remapPolishedWindow } from "../subtitlePolish";
+import {
+  applyHardRules,
+  needsPunctuationPass,
+  parseModelGroups,
+  rebuildSegments,
+  runSentencing,
+  segmentToUnits,
+  verifyGroups,
+} from "../sentencing";
 
 describe("playback.activeIndex", () => {
   it("finds active segment via binary search with read-ahead lead", () => {
@@ -193,6 +204,29 @@ describe("settings & modelResolve", () => {
     const s2 = { ...DEFAULTS, chatProvider: "deepseek", chatModel: "" };
     expect(resolveChatModel(s2)).toBe(DEFAULTS.providers.deepseek.model);
   });
+
+  it("empty feature slots follow the global default provider and model", () => {
+    const s = { ...DEFAULTS, defaultProvider: "openai", defaultModel: "gpt-x" };
+    for (const task of ["default", "chat", "article", "guide", "chapters", "translate"] as const) {
+      expect(resolveTaskProvider(s, task)?.id).toBe("openai");
+      expect(resolveTaskModel(s, task)).toBe("gpt-x");
+    }
+  });
+
+  it("an explicit slot overrides only its own feature", () => {
+    const s = { ...DEFAULTS, defaultProvider: "openai", defaultModel: "gpt-x", articleProvider: "deepseek", articleModel: "deepseek-reasoner" };
+    expect(resolveTaskProvider(s, "article")?.id).toBe("deepseek");
+    expect(resolveTaskModel(s, "article")).toBe("deepseek-reasoner");
+    expect(resolveTaskProvider(s, "chat")?.id).toBe("openai");
+    // 模型覆盖只作用于槽位实际落到的服务商
+    expect(resolveTaskModel(s, "article", DEFAULTS.providers.openai)).toBe("gpt-x");
+  });
+
+  it("legacy settings without defaultProvider fall back to chatProvider", () => {
+    const s = { ...DEFAULTS, defaultProvider: "", chatProvider: "openai", chatModel: "" };
+    expect(defaultProviderId(s)).toBe("openai");
+    expect(resolveTaskProvider(s, "guide")?.id).toBe("openai");
+  });
 });
 
 describe("exportTranscript & clipLines", () => {
@@ -326,6 +360,41 @@ describe("fuzzy.filterFuzzy", () => {
     expect(exact).toBeGreaterThan(subseq);
     expect(subseq).toBeGreaterThan(0);
   });
+
+  it("supports fuzzy and exact transcript search with highlight spans", () => {
+    const segs = [
+      { text: "Welcome to the Lex Fridman Podcast about large language models." },
+      { text: "AI punctuation makes raw automatic transcripts readable." },
+      { text: "The alignment algorithm syncs subtitles with podcast audio." },
+    ];
+    const zh = [
+      "欢迎收听大语言模型专题访谈。",
+      "AI 补标点与断句能让自动字幕更易读。",
+      "对齐算法会把字幕和播客声音同步。",
+    ];
+
+    // 多词跨中英 AND 命中
+    expect(searchTranscriptLines(segs, zh, "podcast 语言模型", true)).toEqual([0]);
+    // 英文 1 字符拼写容错（transcrpts → transcripts / aligment → alignment）
+    expect(searchTranscriptLines(segs, zh, "transcrpts", true)).toEqual([1]);
+    expect(searchTranscriptLines(segs, zh, "aligment", true)).toEqual([2]);
+    // 英文首字母缩写（lfp → Lex Fridman Podcast）
+    expect(searchTranscriptLines(segs, zh, "lfp", true)).toEqual([0]);
+    // 中文紧凑跳字匹配（标点断句 → 补标点与断句）
+    expect(searchTranscriptLines(segs, zh, "标点断句", true)).toEqual([1]);
+    // 精确模式不匹配拼写容错与跳字
+    expect(searchTranscriptLines(segs, zh, "transcrpts", false)).toEqual([]);
+    expect(searchTranscriptLines(segs, zh, "标点断句", false)).toEqual([]);
+    expect(searchTranscriptLines(segs, zh, "补标点", false)).toEqual([1]);
+
+    // 高亮区间与原文字符精准对应
+    const spans = collectHighlightSpans(segs[2]!.text, "aligment", true);
+    expect(spans).toEqual([[4, 13]]);
+    expect(segs[2]!.text.slice(spans[0]![0], spans[0]![1])).toBe("alignment");
+
+    const cjkSpans = collectHighlightSpans(zh[1]!, "标点断句", true);
+    expect(cjkSpans.map(([s, e]) => zh[1]!.slice(s, e)).join("")).toBe("标点断句");
+  });
 });
 
 describe("quotePoster.extractSelectionQuote", () => {
@@ -391,39 +460,98 @@ describe("dict Object.prototype safety", () => {
   });
 });
 
-describe("subtitlePolish.remapPolishedWindow", () => {
-  it("remaps monotonic timestamps and slices word timings when drift is within 0.8-1.2x", () => {
-    const orig = [
+describe("sentencing core engine", () => {
+  it("detects unpunctuated or dangling auto-captions cleanly", () => {
+    const raw = [
+      { start: 0, end: 2, text: "so we started this project in" },
+      { start: 2, end: 4, text: "2019 and nobody really cared about" },
+      { start: 4, end: 6, text: "what we were building at the" },
+      { start: 6, end: 8, text: "time because everyone was busy with" },
+      { start: 8, end: 10, text: "other things and it felt quiet" },
+    ];
+    expect(needsPunctuationPass(raw)).toBe(true);
+
+    const clean = [
+      { start: 0, end: 3, text: "So we started this project in 2019." },
+      { start: 3, end: 6, text: "Honestly, nobody cared at first." },
+      { start: 6, end: 9, text: "Everyone was busy with other things." },
+      { start: 9, end: 12, text: "Then things started to change." },
+      { start: 12, end: 15, text: "Now people listen every single day." },
+    ];
+    expect(needsPunctuationPass(clean)).toBe(false);
+  });
+
+  it("parses strict and truncated model JSON, verifies exact words + term fixes, and enforces silence/short/long rules", async () => {
+    const truncated = '```json\n{"g":[{"e":2,"p":"Hello, world!"},{"e":4,"p":"Welcome';
+    expect(parseModelGroups(truncated)).toEqual([{ e: 2, p: "Hello, world!" }]);
+
+    const segs = [
       {
         start: 0,
-        end: 3,
-        text: "hello world welcome back",
+        end: 2.2,
+        text: "hello cloud code",
         words: [
-          { s: 0, e: 0.7, w: "hello" },
-          { s: 0.7, e: 1.5, w: "world" },
-          { s: 1.5, e: 2.2, w: "welcome" },
-          { s: 2.2, e: 3.0, w: "back" },
+          { s: 0.0, e: 0.5, w: "hello" },
+          { s: 0.5, e: 1.0, w: "cloud" },
+          { s: 1.0, e: 1.5, w: "code" },
         ],
       },
       {
-        start: 3,
-        end: 6,
-        text: "today we talk about audio",
+        start: 3.2,
+        end: 5.5,
+        text: "today we build audio",
+        words: [
+          { s: 3.2, e: 3.7, w: "today" },
+          { s: 3.7, e: 4.1, w: "we" },
+          { s: 4.1, e: 4.7, w: "build" },
+          { s: 4.7, e: 5.4, w: "audio" },
+        ],
       },
     ];
-    const polished = "Hello world, welcome back!\nToday we talk about audio.";
-    const out = remapPolishedWindow(orig, polished);
-    expect(out).not.toBeNull();
-    expect(out!.length).toBe(2);
-    expect(out![0]!.text).toBe("Hello world, welcome back!");
-    expect(out![0]!.start).toBeCloseTo(0, 2);
-    expect(out![0]!.end).toBeLessThanOrEqual(out![1]!.start + 0.01);
-    expect(out![0]!.words?.length).toBeGreaterThanOrEqual(3);
-  });
+    const units = segmentToUnits(segs);
+    expect(units.length).toBe(7);
+    expect(units[2]!.gapAfter).toBeGreaterThan(1.0);
 
-  it("rejects heavily altered or truncated LLM output", () => {
-    const orig = [{ start: 0, end: 5, text: "this is a full spoken sentence with many words" }];
-    expect(remapPolishedWindow(orig, "Too short.")).toBeNull();
+    const bad = verifyGroups(units, [{ e: 2, p: "Hello something else!" }], 0);
+    expect(bad.error).toBeTruthy();
+
+    const okWithTerm = verifyGroups(
+      units,
+      [
+        { e: 2, p: "Hello, Claude Code!" },
+        { e: 6, p: "Today we build audio." },
+      ],
+      0,
+      [{ correct: "Claude Code", variants: ["cloud code"] }],
+    );
+    expect(okWithTerm.error).toBeUndefined();
+    expect(okWithTerm.spans.length).toBe(2);
+
+    const crossed = applyHardRules(units, [{ from: 0, to: 6, text: "Hello cloud code today we build audio." }]);
+    expect(crossed.length).toBe(2);
+    const rebuilt = rebuildSegments(units, crossed);
+    expect(rebuilt[0]!.start).toBeCloseTo(0, 2);
+    expect(rebuilt[0]!.end).toBeLessThanOrEqual(rebuilt[1]!.start + 0.001);
+    expect(rebuilt[0]!.words?.length).toBe(3);
+
+    let calls = 0;
+    const result = await runSentencing(
+      segs,
+      async () => {
+        calls++;
+        if (calls === 1) {
+          return JSON.stringify({ g: [{ e: 2, p: "Hello, Claude Code!" }] });
+        }
+        return JSON.stringify({ g: [{ e: 6, p: "Today we build audio." }] });
+      },
+      { terms: [{ correct: "Claude Code", variants: ["cloud code"] }] },
+    );
+    expect(result.stats.calls).toBe(2);
+    expect(result.stats.polishedWindows).toBe(1);
+    expect(result.segments.map((s) => s.text)).toEqual([
+      "Hello, Claude Code!",
+      "Today we build audio.",
+    ]);
   });
 });
 
@@ -484,5 +612,109 @@ describe("clipSubtitleEdit & timeline clip helpers", () => {
     ]);
     expect(chapterAt(chs, 400)?.title).toBe("Architecture Deep Dive");
     expect(chapterAt(chs, 3800)?.title).toBe("Q&A Wrap-up");
+  });
+});
+
+describe("episode overflow actions: watched, platformLinks, exportMd", () => {
+  const baseEp = {
+    id: "ep-1",
+    showId: "show-1",
+    guid: "guid-1",
+    title: "Building Agentic Systems",
+    published: Date.UTC(2026, 2, 15),
+    duration: 1800,
+    audioUrl: "https://example.com/a.mp3",
+    videoId: "abc12345678",
+    link: "https://example.com/ep/1",
+    progress: 0,
+    hasTranscript: true,
+    showTitle: "AI Builders",
+  };
+
+  it("computes watched / in-progress / unseen states matching backend SQL thresholds", () => {
+    expect(watchInfo(baseEp).status).toBe("unseen");
+    expect(isInProgress({ ...baseEp, progress: 120 })).toBe(true);
+    expect(watchInfo({ ...baseEp, progress: 120 }).leftMin).toBe(28);
+    // >= 95% or within last 90s for >5min episodes counts as watched
+    expect(isWatched({ ...baseEp, progress: 1715 })).toBe(true);
+    expect(isWatched({ ...baseEp, progress: 1710 })).toBe(true);
+    // Manual overrides take precedence
+    expect(isWatched(baseEp, { watchedOverride: "done" })).toBe(true);
+    expect(watchInfo({ ...baseEp, progress: 1750 }, { watchedOverride: "unseen" })).toMatchObject({
+      status: "unseen",
+      pct: 0,
+      progress: 0,
+    });
+  });
+
+  it("derives YouTube, Xiaoyuzhou, and generic web platform links cleanly", () => {
+    const ytAndWeb = episodePlatformLinks(baseEp, { kind: "podcast", feedUrl: "https://example.com/rss" }, 95);
+    expect(ytAndWeb.map((l) => l.kind)).toEqual(["youtube", "web"]);
+    expect(ytAndWeb[0]!.url).toBe("https://www.youtube.com/watch?v=abc12345678&t=95s");
+    expect(ytAndWeb[1]!.url).toBe("https://example.com/ep/1");
+
+    const xyz = episodePlatformLinks(
+      { ...baseEp, videoId: null, link: "https://www.xiaoyuzhoufm.com/episode/abcdef123456" },
+      { kind: "xiaoyuzhou", feedUrl: "https://www.xiaoyuzhoufm.com/podcast/123" },
+      0,
+    );
+    expect(xyz.map((l) => l.kind)).toEqual(["xiaoyuzhou"]);
+    expect(xyz[0]!.url).toBe("https://www.xiaoyuzhoufm.com/episode/abcdef123456");
+
+    // YouTube-only episode should not duplicate YouTube link as web
+    const ytOnly = episodePlatformLinks(
+      { ...baseEp, link: "https://www.youtube.com/watch?v=abc12345678" },
+      { kind: "youtube", feedUrl: "https://www.youtube.com/feeds/videos.xml?channel_id=UC1" },
+      2,
+    );
+    expect(ytOnly.map((l) => l.kind)).toEqual(["youtube"]);
+    expect(ytOnly[0]!.url).toBe("https://www.youtube.com/watch?v=abc12345678");
+  });
+
+  it("builds PKM-ready episode Markdown with frontmatter and all sections", () => {
+    const md = buildEpisodeMarkdown({
+      ep: baseEp,
+      summary: "一句话导读内容。",
+      chapters: [{ time: 0, title: "开场" }, { time: 300, title: "核心架构" }],
+      notes: [
+        {
+          id: "n1",
+          episodeId: baseEp.id,
+          episodeTitle: baseEp.title,
+          quote: "Latency matters.",
+          translation: "延迟决定体验。",
+          memo: "值得反复打磨",
+          time: 42,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+      quotes: [
+        {
+          id: "q1",
+          text: "Ship small loops.",
+          zh: "小步快跑闭环。",
+          insight: "减少长链路风险",
+          speaker: "Host",
+          start: 120,
+          end: 126,
+          segIdx: 2,
+          score: 90,
+          tags: ["product"],
+        },
+      ],
+      deepRead: "<p>第一段精读。</p><p>第二段精读。</p>",
+      segments: [{ start: 0, end: 5, text: "Hello everyone." }],
+      translation: ["大家好。"],
+    });
+    expect(md).toContain('title: "Building Agentic Systems"');
+    expect(md).toContain("tags: [podcast, subpodcast]");
+    expect(md).toContain("一句话导读内容。");
+    expect(md).toContain("`5:00` 核心架构");
+    expect(md).toContain("`[0:42]` 延迟决定体验。");
+    expect(md).toContain("**Host**：减少长链路风险");
+    expect(md).toContain("第一段精读。");
+    expect(md).not.toContain("<p>");
+    expect(md).toContain("`[0:00]` 大家好。\n  Hello everyone.");
   });
 });

@@ -34,6 +34,7 @@ import { seekSoon, useStore } from "../store";
 import { ClipIcon, ClipLabel, EmptyState, Meaning, dueLabel, fmtWait, useLearnOn } from "./Learn";
 import { LearnModal } from "./LearnModal";
 import { LearnStats } from "./LearnStats";
+import { LibraryShell } from "./LibraryShell";
 
 type Filter = "due" | "all" | "mastered";
 type Mode = "recall" | "spell";
@@ -850,7 +851,6 @@ export function WordsView() {
   );
   const dailyNew = useStore((s) => s.settings.learnDaily);
   const on = useStore((s) => s.settings.learnOn);
-  const set = useStore((s) => s.set);
   const detail = useWordDetail((s) => s.id);
   const [filter, setFilter] = useState<Filter>("due");
   const [query, setQuery] = useState("");
@@ -893,6 +893,7 @@ export function WordsView() {
 
   return (
     <div className="page words-page">
+      <LibraryShell active="words" />
       <div className="wb-head">
         <h1 className="page-title">{t("生词本")}</h1>
         {all.length > 0 && <span className="muted wb-count">{t("{n} 个词", { n: all.length })}</span>}
@@ -909,7 +910,7 @@ export function WordsView() {
           <button
             type="button"
             className="link-btn small"
-            onClick={() => set({ settingsOpen: true, settingsSection: "learn" })}
+            onClick={() => useStore.getState().openSettings("learn")}
           >
             {t("去打开")}
           </button>

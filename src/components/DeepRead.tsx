@@ -1,5 +1,5 @@
 /**
- * [INPUT]: api.getBlob / setBlob / qiaomuDetail / officialTranscriptDoc / llmChat；ReadPrefs；ReadAlong；Markdown
+ * [INPUT]: api.getBlob / setBlob / qiaomuDetail / officialTranscriptDoc / llmChat；modelResolve 精读槽位；ReadPrefs；ReadAlong；Markdown
  * [OUTPUT]: DeepRead — 精读面板（乔木精读 / 官方精校稿 / 无精读时 AI 精读长文回退 + Aa 排版设置 + 导出 MD）
  * [POS]: EpisodeView「精读」Tab；全单集均可用（有精读看精读，有精校稿可切换，其余一键生成 AI 长文）
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
@@ -23,7 +23,7 @@ import { exportMarkdownFile } from "../lib/exportMd";
 import { parseClock } from "../lib/format";
 import { resolveLocale, tNow, useT } from "../lib/i18n";
 import { llmReady, useJobs } from "../lib/jobs";
-import { resolveGuideModel } from "../lib/modelResolve";
+import { resolveTaskModel, resolveTaskProvider } from "../lib/modelResolve";
 import { seekEpisode } from "../lib/playback";
 import { useReadAlong } from "../lib/readAlong";
 import { openExternalUrl } from "../lib/safeUrl";
@@ -90,7 +90,6 @@ function ArticlePanel({ ep }: { ep: Episode }) {
   const transcript = useJobs((s) => s.transcripts[ep.id]);
   const zh = useJobs((s) => s.translations[ep.id]?.items);
   const settings = useStore((s) => s.settings);
-  const set = useStore((s) => s.set);
   const prefs = useReadPrefs();
 
   const [md, setMd] = useState<string | null | undefined>(undefined);
@@ -133,10 +132,9 @@ function ArticlePanel({ ep }: { ep: Episode }) {
 
     let unlisten: (() => void) | undefined;
     try {
-      const ready = await llmReady("guide");
-      const pid = settings.guideProvider || settings.chatProvider;
-      const provider = settings.providers[pid];
-      const model = provider ? resolveGuideModel(settings, provider) : "";
+      const ready = await llmReady("article");
+      const provider = resolveTaskProvider(settings, "article");
+      const model = provider ? resolveTaskModel(settings, "article", provider) : "";
       if (!ready || !provider || !model) {
         setNeedsSetup(true);
         throw new Error(tNow("请先在设置里连接 AI 模型"));
@@ -216,7 +214,7 @@ function ArticlePanel({ ep }: { ep: Episode }) {
             <button
               type="button"
               className="btn"
-              onClick={() => set({ settingsOpen: true, settingsSection: "ai" })}
+              onClick={() => useStore.getState().openSettings("ai")}
             >
               {t("去设置")}
             </button>

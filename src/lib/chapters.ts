@@ -10,7 +10,7 @@ import { buildTranscriptContext } from "./episodeContext";
 import { parseClock, plainText } from "./format";
 import { resolveLocale, tNow } from "./i18n";
 import { llmReady } from "./jobs";
-import { resolveGuideModel } from "./modelResolve";
+import { resolveTaskModel, resolveTaskProvider } from "./modelResolve";
 import { useStore } from "../store";
 
 export interface Chapter {
@@ -120,22 +120,30 @@ export async function generateAiChapters(
   ep: Episode,
   segments: Segment[],
   zh?: (string | null | undefined)[],
+  fallbackContext?: string,
 ): Promise<Chapter[]> {
-  if (!segments.length || useChapters.getState().loading[ep.id]) return [];
+  if (useChapters.getState().loading[ep.id]) return [];
+  const settings = useStore.getState().settings;
+  const ready = await llmReady("chapters");
+  const provider = resolveTaskProvider(settings, "chapters");
+  const model = provider ? resolveTaskModel(settings, "chapters", provider) : "";
+  if (!ready || !provider || !model) {
+    useStore.getState().notify(tNow("请先在设置里连接 AI 模型"));
+    useStore.getState().openSettings("ai");
+    return [];
+  }
+  const budget = provider.group === "local" ? 10_000 : 24_000;
+  const ctx = segments.length
+    ? buildTranscriptContext(segments, zh, budget)
+    : (fallbackContext?.trim() || "").slice(0, budget);
+  if (!ctx) {
+    useStore.getState().notify(tNow("缺少字幕或简介内容，无法划分章节"));
+    return [];
+  }
   useChapters.setState((s) => ({ loading: { ...s.loading, [ep.id]: true } }));
   try {
-    const ready = await llmReady("guide");
-    const settings = useStore.getState().settings;
-    const pid = settings.guideProvider || settings.chatProvider;
-    const provider = settings.providers[pid];
-    const model = provider ? resolveGuideModel(settings, provider) : "";
-    if (!ready || !provider || !model) {
-      useStore.getState().notify(tNow("请先在设置里连接 AI 模型"));
-      return [];
-    }
     const loc = resolveLocale(settings.uiLang);
     const outLang = loc === "en" ? "English" : loc === "zh-TW" ? "繁體中文" : "简体中文";
-    const ctx = buildTranscriptContext(segments, zh, provider.group === "local" ? 10_000 : 24_000);
     const raw = await api.llmChat({
       provider: provider.id,
       baseUrl: provider.baseUrl,
@@ -172,6 +180,9 @@ export async function generateAiChapters(
         byEp: { ...s.byEp, [ep.id]: chapters },
         source: { ...s.source, [ep.id]: "ai" },
       }));
+      useStore.getState().notify(tNow("已生成 {n} 个章节", { n: chapters.length }));
+    } else {
+      useStore.getState().notify(tNow("未提取出有效章节"));
     }
     return chapters;
   } catch (e) {

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-aligner-cancel"
+description = "Enables the aligner_cancel command without any pre-configured scope."
+commands.allow = ["aligner_cancel"]
+
+[[permission]]
+identifier = "deny-aligner-cancel"
+description = "Denies the aligner_cancel command without any pre-configured scope."
+commands.deny = ["aligner_cancel"]

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: api.getBlob/setBlob/llmChat；ai.qaSystem/transcriptForModel；jobs；settings
- * [OUTPUT]: useChats、loadChat、askChat、stopChat、saveChat、ArchivedChat
+ * [OUTPUT]: useChats、loadChat、askChat、stopChat、saveChat、ArchivedChat；useChatSeed/seedChat/takeChatSeed（外部投递一问，右栏切到问答并代发）/openChatTab（只切到问答、不发送）
  * [POS]: 问答会话态在面板外；blob kind=chat / chat-archive
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -10,7 +10,7 @@ import { qaSystem, shortModel, transcriptForModel } from "./ai";
 import { api, errText, type ChatMessage, type Episode } from "./api";
 import { tNow } from "./i18n";
 import { useJobs } from "./jobs";
-import { resolveChatModel } from "./modelResolve";
+import { resolveChatModel, resolveTaskProvider } from "./modelResolve";
 import { useStore } from "../store";
 
 export interface ArchivedChat {
@@ -31,6 +31,28 @@ export const useChats = create<Record<string, ChatState>>(() => ({}));
 
 function put(id: string, p: Partial<ChatState>) {
   useChats.setState((s) => ({ [id]: { ...(s[id] ?? empty()), ...p } }));
+}
+
+/* ---------------------------------------------------------------- 外部投递
+ * 字幕行「问 AI」等入口不持有 ChatPane 的发送链路：先投一枚一次性种子，
+ * EpisodeView 见种子切到问答 Tab，ChatPane 挂载/更新时取走并走自己的 send（含错误与设置引导）。 */
+export const useChatSeed = create<{ episodeId: string; text: string; nonce: number } | null>(() => null);
+
+export function seedChat(episodeId: string, text: string) {
+  useChatSeed.setState({ episodeId, text, nonce: Date.now() }, true);
+}
+
+/** 只把该单集右栏切到问答 Tab：空文本种子，ChatPane 取走后只聚焦输入框，不向模型发任何请求。 */
+export function openChatTab(episodeId: string) {
+  seedChat(episodeId, "");
+}
+
+/** 取走属于该单集的种子（取后即清，保证只发一次）。 */
+export function takeChatSeed(episodeId: string): string | null {
+  const s = useChatSeed.getState();
+  if (!s || s.episodeId !== episodeId) return null;
+  useChatSeed.setState(null, true);
+  return s.text;
 }
 
 const aborts = new Map<string, { stop: boolean; unlisten: () => void; jobId: string }>();
@@ -72,7 +94,7 @@ export function saveArchive(episodeId: string, archive: ArchivedChat[]) {
 export async function askChat(ep: Episode, history: ChatMessage[]) {
   if (useChats.getState()[ep.id]?.streaming != null) return;
   const settings = useStore.getState().settings;
-  const provider = settings.providers[settings.chatProvider];
+  const provider = resolveTaskProvider(settings, "chat");
   const transcript = useJobs.getState().transcripts[ep.id];
   const translation = useJobs.getState().translations[ep.id];
 

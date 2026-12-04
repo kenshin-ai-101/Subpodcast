@@ -100,12 +100,25 @@ export function shortName(title: string): string {
   return s.length >= 2 ? s : title;
 }
 
-/** A show's display name: our curated Chinese name in Chinese UIs, else its own short name. */
+/** 节目展示名：默认保留原名；中文界面且用户开启「译为中文」时返回中文名。 */
 export function showName(title: string): string {
   const short = shortName(title);
-  if (resolveLocale(useStore.getState().settings.uiLang) === "en") return short;
+  const st = useStore.getState().settings;
+  if (resolveLocale(st.uiLang) === "en" || !st.translateShowNames) return short;
   const p = PICKS.find((x) => x.title === title || shortName(x.title) === short || x.by === title || x.channel === title);
   return p ? p.zh : short;
+}
+
+/** 侧栏两行展示用：开启中文译名且译名与原名不同时，副行显示原名。 */
+export function showDisplayPair(title: string, translateNames?: boolean, uiLang?: string): { primary: string; secondary?: string } {
+  const short = shortName(title);
+  const en = resolveLocale((uiLang ?? useStore.getState().settings.uiLang) as never) === "en";
+  if (en || !translateNames) return { primary: short };
+  const p = PICKS.find((x) => x.title === title || shortName(x.title) === short || x.by === title || x.channel === title);
+  if (p && p.zh && p.zh !== short && p.zh !== title) {
+    return { primary: p.zh, secondary: short };
+  }
+  return { primary: short };
 }
 
 /** A pick's name in the interface language: the curated Chinese name in Chinese UIs, its own title elsewhere. */

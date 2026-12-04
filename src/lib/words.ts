@@ -109,12 +109,14 @@ function persist() {
     void api.setBlob(BLOB[0], BLOB[1], snapshot()).catch(() => {});
   }, 300);
 }
-window.addEventListener("beforeunload", () => {
-  if (!saveTimer) return;
-  window.clearTimeout(saveTimer);
-  saveTimer = undefined;
-  void api.setBlob(BLOB[0], BLOB[1], snapshot());
-});
+if (typeof window !== "undefined") {
+  window.addEventListener("beforeunload", () => {
+    if (!saveTimer) return;
+    window.clearTimeout(saveTimer);
+    saveTimer = undefined;
+    void api.setBlob(BLOB[0], BLOB[1], snapshot());
+  });
+}
 
 const ownWord = (map: Record<string, Word>, id: string): Word | undefined =>
   Object.prototype.hasOwnProperty.call(map, id) ? map[id] : undefined;

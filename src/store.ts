@@ -1,6 +1,6 @@
 /**
  * [INPUT]: api、settings、media.initialAudioOnly、audioHost / ytHost / ytKick、offline.loadDownloads；timemap.Aligned
- * [OUTPUT]: 全局导航；播放态（time=字幕时钟 / rawTime=媒体时钟 / scrubTime=拖拽预览字幕时钟）；align；notify；offerPlayer
+ * [OUTPUT]: 全局导航；openSettings（设置唯一入口，幂等打开 + nonce 重定位）；manageOpen；播放态（time=字幕时钟 / rawTime=媒体时钟 / scrubTime=拖拽预览字幕时钟）；align；notify；offerPlayer
  * [POS]: view⊥current；load→prepareEngines 先停另一路再装载；init 先拉离线清单
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -128,12 +128,18 @@ interface State {
   toastAction: { label: string; run: () => void } | null;
   settingsOpen: boolean;
   settingsSection: SettingsSection | null;
+  /** 每次 openSettings 自增：弹窗已开时再次请求同一分区也能重新定位 */
+  settingsNonce: number;
   addOpen: boolean;
+  /** 批量「管理订阅」对话框 */
+  manageOpen: boolean;
   addTab: "search" | "link" | "import";
   init(): Promise<void>;
   /** 窗口重新获得焦点时检查 PRAGMA data_version，感知 CLI / MCP 对数据库的外部修改。 */
   syncFromDisk(): Promise<boolean>;
   go(view: View): void;
+  /** 打开设置（幂等，不切换开关）并跳到指定分区；关闭只走弹窗自身的 ✕ / Esc / 点遮罩 */
+  openSettings(section?: SettingsSection): void;
   back(): void;
   reloadShows(): Promise<void>;
   saveSettings(patch: Partial<Settings>, debounced?: boolean): Promise<void>;
@@ -175,7 +181,9 @@ export const useStore = create<State>((set, get) => ({
   toastAction: null,
   settingsOpen: false,
   settingsSection: null,
+  settingsNonce: 0,
   addOpen: false,
+  manageOpen: false,
   addTab: "search",
   async init() {
     // 离线清单与 shows 并行：ready 前 isSaved 已可信，断网 YouTube 才能正确仅音频
@@ -227,6 +235,9 @@ export const useStore = create<State>((set, get) => ({
       (view.kind !== "channel" || (cur.kind === "channel" && cur.input === view.input));
     if (same) return;
     set({ view, history: [...get().history, cur].slice(-40) });
+  },
+  openSettings(section) {
+    set((s) => ({ settingsOpen: true, settingsSection: section ?? null, settingsNonce: s.settingsNonce + 1 }));
   },
   back() {
     const history = [...get().history];

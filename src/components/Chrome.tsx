@@ -1,19 +1,20 @@
 /**
- * [INPUT]: store、api、layout（sideOpen → rail、subsOpen → 订阅折叠、subsAll → 长列表展开）；fuzzy；Show.episodeCount
- * [OUTPUT]: Sidebar（首页/发现/统计/生词本；订阅折叠展开与模糊检索；>12 档时短列表+「显示全部」；收起为图标轨；订阅角标=单集总数）/ TopBar / Toast
- * [POS]: 全局导航与搜索订阅入口
+ * [INPUT]: store（openSettings / manageOpen）、api、layout（sideOpen/subsOpen/curatedOpen/subsAll）；notes；jobs；LibraryShell；ManageSubsDialog；deepPicks
+ * [OUTPUT]: Sidebar（首页/发现/最近与收藏/跨播客研究/资料库 五项主菜单 + 订阅折叠〔管理订阅/添加节目〕+ 乔木精读 + 进行中识别芯片 + 设置/折叠底栏）/ TopBar / Toast
+ * [POS]: 全局导航与搜索订阅入口，菜单项与视觉层级对齐参考桌面端
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import {
-  BookMarked,
-  ChartColumn,
   ChevronDown,
   ChevronLeft,
   Clock,
   Compass,
   Inbox,
+  BookMarked,
+  Library,
+  ListChecks,
   Link2,
   Loader2,
   PanelLeftClose,
@@ -22,17 +23,20 @@ import {
   Search,
   Settings as Cog,
   Sparkles,
-  StickyNote,
-  X,
 } from "lucide-react";
 import { api, errText, type Show } from "../lib/api";
+import { alreadySubscribedDeep, DEEP_PICKS } from "../lib/deepPicks";
 import { looksLikeLink, sameFeed } from "../lib/feeds";
-import { filterFuzzy } from "../lib/fuzzy";
 import { useT } from "../lib/i18n";
+import { useJobs } from "../lib/jobs";
 import { useLayout } from "../lib/layout";
-import { PICKS, shortName, showName } from "../lib/picks";
-import { IS_MAC } from "../lib/shortcuts";
+import { useNotes } from "../lib/notes";
+import { PICKS, shortName, showDisplayPair } from "../lib/picks";
+import { kbd } from "../lib/shortcuts";
 import { useStore, type View } from "../store";
+import { isLibraryView, lastLibraryTab } from "./LibraryShell";
+import { Tooltip } from "./Tooltip";
+import { ManageSubsDialog } from "./ManageSubsDialog";
 import { useDueCount } from "./WordsBook";
 
 function isView(view: View, v: View) {
@@ -43,94 +47,143 @@ function isView(view: View, v: View) {
   return true;
 }
 
-const SIDE_MOD = IS_MAC ? "⌘" : "Ctrl+";
 
-function showSearchFields(s: Show): (string | null | undefined)[] {
-  const display = showName(s.title);
-  const short = shortName(s.title);
-  const pick = PICKS.find(
-    (p) =>
-      sameFeed(s.feedUrl, p.input) ||
-      p.title === s.title ||
-      shortName(p.title) === short ||
-      (!!p.channel && p.channel === s.title),
+/** 运行中的字幕转写任务芯片：在任意页面都能一键回到识别中的单集。 */
+function TaskChip() {
+  const t = useT();
+  const go = useStore((s) => s.go);
+  const { asrRunning, asrProgress } = useJobs(
+    useShallow((j) => ({ asrRunning: j.asrRunning, asrProgress: j.asrProgress })),
   );
-  return [display, s.title, s.author, pick?.zh, pick?.title, pick?.by, pick?.channel];
+  const activeIds = Object.keys(asrRunning).filter((id) => asrRunning[id]);
+  if (!activeIds.length) return null;
+  const id = activeIds[0]!;
+  const p = asrProgress[id];
+  const pct = Math.round((p?.progress ?? 0) * 100);
+  const label = `${p?.stage === "download" ? t("正在获取音频") : t("正在生成字幕")} · ${pct}%${activeIds.length > 1 ? ` (+${activeIds.length - 1})` : ""}`;
+  return (
+    <button
+      type="button"
+      className="task-chip"
+      title={label}
+      aria-label={label}
+      onClick={() => go({ kind: "episode", id })}
+    >
+      <Loader2 size={13} className="spin" />
+      <span className="label">{label}</span>
+    </button>
+  );
+}
+
+/** 正在播放该节目的微动效音频条。 */
+function PlayingBars({ active }: { active: boolean }) {
+  return (
+    <span className={`side-eq ${active ? "live" : ""}`} aria-hidden>
+      <i />
+      <i />
+      <i />
+    </span>
+  );
 }
 
 export function Sidebar() {
   const t = useT();
-  const { shows, view, go, set } = useStore(
-    useShallow((s) => ({ shows: s.shows, view: s.view, go: s.go, set: s.set })),
+  const {
+    shows,
+    view,
+    go,
+    set,
+    settingsOpen,
+    current,
+    playing,
+    loadingSince,
+    translateShowNames,
+    uiLang,
+    sideCurated,
+    manageOpen,
+    wordsNav,
+  } = useStore(
+    useShallow((s) => ({
+      shows: s.shows,
+      view: s.view,
+      go: s.go,
+      set: s.set,
+      settingsOpen: s.settingsOpen,
+      current: s.current,
+      playing: s.playing,
+      loadingSince: s.loadingSince,
+      translateShowNames: !!s.settings.translateShowNames,
+      uiLang: s.settings.uiLang,
+      sideCurated: !!s.settings.sideCurated,
+      manageOpen: s.manageOpen,
+      // 开着学英语且没关掉「侧栏显示生词本」：生词本单独占一项（带待复习数）
+      wordsNav: !!s.settings.learnOn && s.settings.learnSide !== false,
+    })),
   );
-  const { sideOpen, subsOpen, subsAll, put: putLayout } = useLayout(
+  const { sideOpen, subsOpen, curatedOpen, subsAll, put: putLayout } = useLayout(
     useShallow((l) => ({
       sideOpen: l.sideOpen,
       subsOpen: l.subsOpen,
+      curatedOpen: l.curatedOpen,
       subsAll: l.subsAll,
       put: l.put,
     })),
   );
-  const wordsNav = useStore((s) => s.settings.learnOn && s.settings.learnSide);
-  const due = useDueCount();
+  const notesCount = useNotes((s) => s.items.length);
   const rail = !sideOpen;
   const SUBS_LONG = 12;
   const SUBS_SHORT = 8;
 
-  const [filterOpen, setFilterOpen] = useState(false);
-  const [subQuery, setSubQuery] = useState("");
-  const filterInputRef = useRef<HTMLInputElement>(null);
+  // 长列表：前 SUBS_SHORT 档 + 当前打开的节目（无论排第几）
+  const long = !rail && shows.length > SUBS_LONG;
+  const listed = long && !subsAll ? shows.filter((s, i) => i < SUBS_SHORT || isView(view, { kind: "show", id: s.id })) : shows;
 
-  useEffect(() => {
-    if (filterOpen && subsOpen && !rail) {
-      filterInputRef.current?.focus();
-    }
-  }, [filterOpen, subsOpen, rail]);
-
-  const filteredShows = useMemo(
-    () => (rail || !subQuery.trim() ? shows : filterFuzzy(shows, subQuery, showSearchFields)),
-    [shows, subQuery, rail],
+  const curatedList = useMemo(
+    () =>
+      !sideCurated
+        ? []
+        : DEEP_PICKS.filter((dp) => !alreadySubscribedDeep(dp.input, shows)).map((dp) => {
+            const matchedPick = PICKS.find(
+              (p) => sameFeed(p.input, dp.input) || shortName(p.title).toLowerCase() === dp.title.toLowerCase(),
+            );
+            return { ...dp, cover: matchedPick?.cover };
+          }),
+    [sideCurated, shows],
   );
-  // 长列表：前 SUBS_SHORT 档 + 当前打开的节目（无论排第几）；筛选时不截断
-  const long = !rail && !subQuery.trim() && shows.length > SUBS_LONG;
-  const listed =
-    long && !subsAll
-      ? filteredShows.filter((s, i) => i < SUBS_SHORT || isView(view, { kind: "show", id: s.id }))
-      : filteredShows;
 
-  const toggleFilter = () => {
-    if (filterOpen) {
-      setFilterOpen(false);
-      setSubQuery("");
-    } else {
-      if (!subsOpen) putLayout({ subsOpen: true });
-      setFilterOpen(true);
-    }
-  };
-
-  const toggleSubs = () => {
-    const next = !subsOpen;
-    putLayout({ subsOpen: next });
-    if (!next && !subQuery.trim()) setFilterOpen(false);
-  };
+  const unreadTotal = shows.reduce((n, s) => n + (s.newCount ?? 0), 0);
+  const inLibrary = isLibraryView(view.kind) && !(wordsNav && view.kind === "words");
+  const due = useDueCount();
 
   // 渲染函数而非子组件：避免每次 Sidebar 重渲时按钮 remount 吞掉点击
-  const nav = (v: View, icon: React.ReactNode, label: string, badge?: number) => (
-    <button
-      key={v.kind}
-      type="button"
-      className={`nav ${isView(view, v) ? "on" : ""}`}
-      onClick={() => go(v)}
-      title={rail ? label : undefined}
-      aria-label={badge ? `${label} · ${badge}` : label}
-    >
-      {icon}
-      <span className="label">{label}</span>
-      {badge ? <span className="nav-badge">{badge > 99 ? "99+" : badge}</span> : null}
-    </button>
+  const nav = (
+    active: boolean,
+    onClick: () => void,
+    key: string,
+    icon: React.ReactNode,
+    label: string,
+    badge?: number,
+  ) => (
+    <Tooltip key={key} label={badge ? `${label} · ${badge}` : label} disabled={!rail}>
+      <button
+        type="button"
+        data-nav={key}
+        className={`nav ${active ? "on" : ""}`}
+        onClick={onClick}
+        aria-label={badge ? `${label} · ${badge}` : label}
+      >
+        <span className="nav-ic">
+          {icon}
+          {rail && badge ? <span className="rail-dot" aria-hidden /> : null}
+        </span>
+        <span className="label">{label}</span>
+        {badge ? <span className="nav-badge">{badge > 99 ? "99+" : badge}</span> : null}
+      </button>
+    </Tooltip>
   );
 
   const showListVisible = rail || subsOpen;
+  const showCuratedVisible = rail || curatedOpen;
 
   return (
     <aside className={`sidebar ${rail ? "rail" : ""}`}>
@@ -143,162 +196,182 @@ export function Sidebar() {
         </div>
       </div>
       <nav>
-        {nav({ kind: "home" }, <Inbox size={16} />, t("首页"))}
-        {nav({ kind: "discover" }, <Compass size={16} />, t("发现"))}
-        {nav({ kind: "research" }, <Sparkles size={16} />, t("研究"))}
-      </nav>
-      {!rail && <p className="side-section-label">{t("资料库")}</p>}
-      <nav>
-        {nav({ kind: "notes" }, <StickyNote size={16} />, t("笔记"))}
-        {(wordsNav || view.kind === "words") &&
-          nav({ kind: "words" }, <BookMarked size={16} />, t("生词本"), due || undefined)}
-        {nav({ kind: "recent" }, <Clock size={16} />, t("最近与离线"))}
-        {nav({ kind: "stats" }, <ChartColumn size={16} />, t("收听统计"))}
+        {nav(isView(view, { kind: "home" }), () => go({ kind: "home" }), "home", <Inbox size={16} />, t("首页"))}
+        {nav(isView(view, { kind: "discover" }), () => go({ kind: "discover" }), "discover", <Compass size={16} />, t("发现"))}
+        {nav(isView(view, { kind: "recent" }), () => go({ kind: "recent" }), "recent", <Clock size={16} />, t("最近与收藏"))}
+        {nav(isView(view, { kind: "research" }), () => go({ kind: "research" }), "research", <Sparkles size={16} />, t("跨播客研究"))}
+        {nav(inLibrary, () => go({ kind: lastLibraryTab() }), "library", <Library size={16} />, t("资料库"), notesCount || undefined)}
+        {wordsNav &&
+          nav(isView(view, { kind: "words" }), () => go({ kind: "words" }), "words", <BookMarked size={16} />, t("生词本"), due || undefined)}
       </nav>
       <div className="side-sep" />
       <div className="side-head">
-        <button
-          type="button"
-          className="side-head-toggle"
-          aria-expanded={subsOpen}
-          aria-controls="sidebar-shows"
-          title={subsOpen ? t("折叠订阅") : t("展开订阅")}
-          onClick={toggleSubs}
-        >
-          <ChevronDown size={13} className={`side-chevron ${subsOpen ? "" : "collapsed"}`} />
-          <span className="label">{t("订阅")}</span>
-          {shows.length > 0 && <span className="side-count">{shows.length}</span>}
-        </button>
-        <div className="side-head-actions">
-          {!rail && shows.length > 0 && (
-            <button
-              type="button"
-              className={`icon-btn sm side-search-btn ${filterOpen || subQuery ? "on" : ""}`}
-              title={filterOpen ? t("关闭筛选") : t("筛选订阅")}
-              aria-label={filterOpen ? t("关闭筛选") : t("筛选订阅")}
-              aria-pressed={filterOpen}
-              onClick={toggleFilter}
-            >
-              <Search size={13} />
-            </button>
-          )}
+        <Tooltip label={subsOpen ? t("折叠") : t("展开")}>
           <button
             type="button"
-            className="icon-btn sm"
-            title={t("添加节目")}
-            aria-label={t("添加节目")}
-            onClick={() => set({ addOpen: true })}
+            className="side-head-toggle"
+            aria-expanded={subsOpen}
+            aria-controls="sidebar-shows"
+            onClick={() => putLayout({ subsOpen: !subsOpen })}
           >
-            <Plus size={14} />
+            <ChevronDown size={12} className={`side-chevron ${subsOpen ? "" : "collapsed"}`} aria-hidden />
+            <span className="label">{t("订阅")}</span>
+            {!subsOpen && unreadTotal > 0 && (
+              <span className="side-fold-count">{unreadTotal > 99 ? "99+" : unreadTotal}</span>
+            )}
           </button>
-        </div>
-      </div>
-      {!rail && subsOpen && filterOpen && (
-        <div className="side-filter">
-          <Search size={13} className="side-filter-ico" />
-          <input
-            ref={filterInputRef}
-            value={subQuery}
-            placeholder={t("筛选订阅…")}
-            aria-label={t("筛选订阅")}
-            spellCheck={false}
-            onChange={(e) => setSubQuery(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Escape") {
-                e.stopPropagation();
-                setSubQuery("");
-                setFilterOpen(false);
-              } else if (e.key === "Enter" && filteredShows.length > 0) {
-                go({ kind: "show", id: filteredShows[0]!.id });
-              }
-            }}
-          />
-          {subQuery && (
+        </Tooltip>
+        <div className="side-head-actions">
+          {shows.length > 1 && (
+            <Tooltip label={t("管理订阅")}>
+              <button
+                type="button"
+                className="icon-btn sm side-manage"
+                aria-label={t("管理订阅")}
+                onClick={() => set({ manageOpen: true })}
+              >
+                <ListChecks size={14} />
+              </button>
+            </Tooltip>
+          )}
+          <Tooltip label={t("添加节目")}>
             <button
               type="button"
-              className="side-filter-clear"
-              title={t("清空")}
-              aria-label={t("清空")}
-              onClick={() => {
-                setSubQuery("");
-                filterInputRef.current?.focus();
-              }}
+              className="icon-btn sm"
+              aria-label={t("添加节目")}
+              onClick={() => set({ addOpen: true, addTab: "search" })}
             >
-              <X size={12} />
+              <Plus size={14} />
             </button>
-          )}
+          </Tooltip>
         </div>
-      )}
-      {showListVisible && (
-        <div className="show-list" id="sidebar-shows">
-          {listed.map((s) => {
+      </div>
+      <div className="show-list" id="sidebar-shows">
+        {showListVisible &&
+          listed.map((s) => {
+            const unread = s.newCount ?? 0;
             const n = s.episodeCount ?? 0;
             const activeShow = isView(view, { kind: "show", id: s.id });
+            const isPlayingShow = current?.showId === s.id;
+            const { primary, secondary } = showDisplayPair(s.title, translateShowNames, uiLang);
             return (
-              <button
-                key={s.id}
-                type="button"
-                className={`show-item ${activeShow ? "on" : ""}`}
-                onClick={() => go({ kind: "show", id: s.id })}
-                title={rail ? showName(s.title) : s.title}
-              >
-                <span className="show-cover">
-                  {s.cover ? <img src={s.cover} alt="" /> : <span className="cover-fallback">{s.title.slice(0, 1)}</span>}
-                  {rail && activeShow && <span className="rail-dot" />}
-                </span>
-                <span className="show-title">{showName(s.title)}</span>
-                {s.newCount && s.newCount > 0 ? (
-                  <span className="show-new-badge" title={t("{n} 期未读更新", { n: s.newCount })}>
-                    {s.newCount > 99 ? "99+" : s.newCount}
+              <Tooltip key={s.id} label={primary} disabled={!rail}>
+                <button
+                  type="button"
+                  className={`show-item ${activeShow ? "on" : ""}`}
+                  onClick={() => go({ kind: "show", id: s.id })}
+                  title={rail ? undefined : s.title}
+                >
+                  <span className="show-cover">
+                    {s.cover ? (
+                      <img src={s.cover} alt="" />
+                    ) : (
+                      <span className="cover-fallback">{s.title.slice(0, 1)}</span>
+                    )}
+                    {rail && unread > 0 && <span className="rail-dot" aria-hidden />}
                   </span>
-                ) : (
-                  n > 0 && <span className="show-count">{n}</span>
-                )}
-              </button>
+                  <span className="show-names">
+                    <span className="show-title">{primary}</span>
+                    {secondary && <span className="show-orig">{secondary}</span>}
+                  </span>
+                  {!rail && isPlayingShow ? (
+                    <PlayingBars active={playing && !loadingSince} />
+                  ) : unread > 0 ? (
+                    <span className="unplayed" title={t("{n} 期未读更新", { n: unread })}>
+                      {unread > 99 ? "99+" : unread}
+                    </span>
+                  ) : (
+                    n > 0 && <span className="show-count">{n}</span>
+                  )}
+                </button>
+              </Tooltip>
             );
           })}
-          {long && (
-            <button
-              type="button"
-              className="side-more"
-              aria-expanded={subsAll}
-              onClick={() => putLayout({ subsAll: !subsAll })}
-            >
-              {subsAll ? t("收起") : t("显示全部（{n}）", { n: shows.length })}
-            </button>
-          )}
-          {!shows.length && (
-            <p className="muted small side-empty" style={{ padding: "4px 10px" }}>
-              {t("还没有订阅")}
-            </p>
-          )}
-          {shows.length > 0 && !filteredShows.length && (
-            <p className="muted small side-empty" style={{ padding: "8px 10px" }}>
-              {t("没有匹配的订阅")}
-            </p>
-          )}
-        </div>
-      )}
-      <div className="side-foot">
-        <button
-          type="button"
-          className="nav settings-btn"
-          onClick={() => set({ settingsOpen: true })}
-          title={t("设置")}
-          aria-label={t("设置")}
-        >
-          <Cog size={16} />
-        </button>
-        <button
-          type="button"
-          className="icon-btn side-toggle"
-          onClick={() => putLayout({ sideOpen: rail })}
-          title={rail ? `${t("展开侧栏")}（${SIDE_MOD}B）` : `${t("收起侧栏")}（${SIDE_MOD}B）`}
-          aria-label={rail ? t("展开侧栏") : t("收起侧栏")}
-        >
-          {rail ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
-        </button>
+        {showListVisible && long && (
+          <button
+            type="button"
+            className="side-more"
+            aria-expanded={subsAll}
+            onClick={() => putLayout({ subsAll: !subsAll })}
+          >
+            {subsAll ? t("收起") : t("显示全部（{n}）", { n: shows.length })}
+          </button>
+        )}
+        {!shows.length && (
+          <p className="muted small side-empty" style={{ padding: "4px 10px" }}>
+            {t("还没有订阅")}
+          </p>
+        )}
+        {curatedList.length > 0 && (
+          <>
+            <div className="side-head second">
+              <Tooltip label={curatedOpen ? t("折叠") : t("展开")}>
+                <button
+                  type="button"
+                  className="side-head-toggle"
+                  aria-expanded={curatedOpen}
+                  onClick={() => putLayout({ curatedOpen: !curatedOpen })}
+                >
+                  <ChevronDown size={12} className={`side-chevron ${curatedOpen ? "" : "collapsed"}`} aria-hidden />
+                  <span className="label">{t("乔木精读")}</span>
+                </button>
+              </Tooltip>
+            </div>
+            {showCuratedVisible &&
+              curatedList.map((p) => {
+                const { primary, secondary } = showDisplayPair(p.title, translateShowNames, uiLang);
+                return (
+                  <Tooltip key={p.id} label={t("{name} · 点击查看，决定是否订阅", { name: primary })} disabled={!rail}>
+                    <button
+                      type="button"
+                      className={`show-item curated ${isView(view, { kind: "channel", input: p.input }) ? "on" : ""}`}
+                      onClick={() => go({ kind: "channel", input: p.input })}
+                    >
+                      <span className="show-cover">
+                        {p.cover ? (
+                          <img src={p.cover} alt="" loading="lazy" />
+                        ) : (
+                          <span className="cover-fallback">{p.title.slice(0, 1)}</span>
+                        )}
+                      </span>
+                      <span className="show-names">
+                        <span className="show-title">{primary}</span>
+                        {secondary && <span className="show-orig">{secondary}</span>}
+                      </span>
+                    </button>
+                  </Tooltip>
+                );
+              })}
+          </>
+        )}
       </div>
+      <TaskChip />
+      <div className="side-foot">
+        <Tooltip label={t("设置")} kbd={kbd("⌘,")} disabled={!rail}>
+          <button
+            type="button"
+            className={`nav settings-btn ${settingsOpen ? "on" : ""}`}
+            onClick={() => useStore.getState().openSettings()}
+            aria-label={t("设置")}
+          >
+            <span className="nav-ic">
+              <Cog size={16} />
+            </span>
+            <span className="label">{t("设置")}</span>
+          </button>
+        </Tooltip>
+        <Tooltip label={rail ? t("展开侧栏") : t("收起侧栏")} kbd={kbd("⌘B")}>
+          <button
+            type="button"
+            className="icon-btn side-toggle"
+            onClick={() => putLayout({ sideOpen: rail })}
+            aria-label={rail ? t("展开侧栏") : t("收起侧栏")}
+          >
+            {rail ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
+          </button>
+        </Tooltip>
+      </div>
+      {manageOpen && <ManageSubsDialog />}
     </aside>
   );
 }

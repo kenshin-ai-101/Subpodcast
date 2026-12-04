@@ -93,3 +93,221 @@ export function filterFuzzy<T>(
   scored.sort((a, b) => b.score - a.score || a.index - b.index);
   return scored.map((x) => x.item);
 }
+
+export type HighlightSpan = [number, number];
+
+const HAS_CJK = /[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/;
+const LATIN_WORD = /[a-z0-9]+/gi;
+
+/** 构建逐字符归一化字符串并保留每个位置对应的原文下标，保证高亮切片与原文完全对齐。 */
+function normalizeIndexed(text: string): { lower: string; map: number[] } {
+  let lower = "";
+  const map: number[] = [];
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!.normalize("NFKC").toLowerCase();
+    for (let j = 0; j < ch.length; j++) {
+      lower += ch[j]!;
+      map.push(i);
+    }
+  }
+  return { lower, map };
+}
+
+/** 判断两个 ASCII 词的 Damerau-Levenshtein 距离是否 ≤ 1（单字增/删/改/相邻互换）。 */
+function withinOneEdit(a: string, b: string): boolean {
+  const la = a.length;
+  const lb = b.length;
+  if (Math.abs(la - lb) > 1) return false;
+  if (a === b) return true;
+  if (la === lb) {
+    let diff = -1;
+    for (let i = 0; i < la; i++) {
+      if (a[i] === b[i]) continue;
+      if (diff < 0) {
+        diff = i;
+      } else if (i === diff + 1 && a[diff] === b[i] && a[i] === b[diff]) {
+        // 相邻字符互换，其余必须全同
+        return a.slice(i + 1) === b.slice(i + 1);
+      } else {
+        return false;
+      }
+    }
+    return diff >= 0;
+  }
+  // 长度差 1：单次插入或删除
+  const [shorter, longer] = la < lb ? [a, b] : [b, a];
+  let i = 0;
+  let j = 0;
+  let skipped = false;
+  while (i < shorter.length && j < longer.length) {
+    if (shorter[i] === longer[j]) {
+      i++;
+      j++;
+    } else if (!skipped) {
+      skipped = true;
+      j++;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+function mergeSpans(spans: HighlightSpan[]): HighlightSpan[] {
+  if (spans.length <= 1) return spans;
+  const sorted = [...spans].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const out: HighlightSpan[] = [sorted[0]!];
+  for (let i = 1; i < sorted.length; i++) {
+    const [s, e] = sorted[i]!;
+    const last = out[out.length - 1]!;
+    if (s <= last[1]) {
+      if (e > last[1]) last[1] = e;
+    } else {
+      out.push([s, e]);
+    }
+  }
+  return out;
+}
+
+/** 在单段文本中查找单个查询词的命中区间（精确子串优先，模糊模式支持拉丁拼写容错/首字母与 CJK 紧凑跳字）。 */
+function matchTokenSpans(text: string, token: string, fuzzy: boolean): HighlightSpan[] | null {
+  if (!text || !token) return null;
+  const { lower, map } = normalizeIndexed(text);
+  const spans: HighlightSpan[] = [];
+
+  // 1. 精确子串命中（全量高亮）
+  let pos = lower.indexOf(token);
+  while (pos >= 0) {
+    const start = map[pos]!;
+    const end = map[pos + token.length - 1]! + 1;
+    spans.push([start, end]);
+    pos = lower.indexOf(token, pos + token.length);
+  }
+  if (spans.length) return mergeSpans(spans);
+  if (!fuzzy) return null;
+
+  // 2. 模糊匹配
+  const isCjk = HAS_CJK.test(token);
+  if (!isCjk) {
+    // 2a. 拉丁词拼写容错（长度 ≥ 4，允许 1 字符编辑距离或词前缀容错）
+    if (token.length >= 4) {
+      LATIN_WORD.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = LATIN_WORD.exec(lower)) !== null) {
+        const w = m[0];
+        if (
+          withinOneEdit(token, w) ||
+          (w.length > token.length && withinOneEdit(token, w.slice(0, token.length)))
+        ) {
+          const start = map[m.index]!;
+          const end = map[m.index + w.length - 1]! + 1;
+          spans.push([start, end]);
+        }
+      }
+      if (spans.length) return mergeSpans(spans);
+    }
+
+    // 2b. 英文首字母缩写匹配（如 "lfp" → "Lex Fridman Podcast"）
+    if (token.length >= 2 && token.length <= 6 && /^[a-z0-9]+$/.test(token)) {
+      const words: { ch: string; idx: number }[] = [];
+      LATIN_WORD.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = LATIN_WORD.exec(lower)) !== null) {
+        words.push({ ch: m[0][0]!, idx: m.index });
+      }
+      for (let i = 0; i + token.length <= words.length; i++) {
+        let ok = true;
+        for (let k = 0; k < token.length; k++) {
+          if (words[i + k]!.ch !== token[k]) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          for (let k = 0; k < token.length; k++) {
+            const origIdx = map[words[i + k]!.idx]!;
+            spans.push([origIdx, origIdx + 1]);
+          }
+          return mergeSpans(spans);
+        }
+      }
+    }
+    return null;
+  }
+
+  // 2c. 中文 / 混合词紧凑跳字子序列匹配（限制总跨度，避免长句误匹配）
+  if (token.length >= 2) {
+    const maxGap = Math.max(4, token.length * 2);
+    let best: number[] | null = null;
+    let bestSpan = Infinity;
+    for (let startPos = 0; startPos < lower.length; startPos++) {
+      if (lower[startPos] !== token[0]) continue;
+      const picked = [startPos];
+      let ti = 1;
+      for (let ci = startPos + 1; ci < lower.length && ti < token.length; ci++) {
+        if (ci - startPos + 1 - token.length > maxGap) break;
+        if (lower[ci] === token[ti]) {
+          picked.push(ci);
+          ti++;
+        }
+      }
+      if (ti === token.length) {
+        const span = picked[picked.length - 1]! - picked[0]! + 1 - token.length;
+        if (span <= maxGap && span < bestSpan) {
+          bestSpan = span;
+          best = picked;
+        }
+      }
+    }
+    if (best) {
+      for (const idx of best) {
+        const origIdx = map[idx]!;
+        spans.push([origIdx, origIdx + 1]);
+      }
+      return mergeSpans(spans);
+    }
+  }
+
+  return null;
+}
+
+/** 字幕模糊/精确检索：空格多词 AND，跨原文与中文译文匹配，按时间顺序返回命中句下标。 */
+export function searchTranscriptLines(
+  segments: readonly { text: string }[],
+  zh: readonly (string | null | undefined)[] | undefined,
+  query: string,
+  fuzzy = true,
+): number[] {
+  const tokens = normalize(query).split(/\s+/).filter(Boolean);
+  if (!tokens.length) return [];
+  const hits: number[] = [];
+  for (let i = 0; i < segments.length; i++) {
+    const orig = segments[i]!.text;
+    const trans = zh?.[i] ?? "";
+    let ok = true;
+    for (const tok of tokens) {
+      if (!matchTokenSpans(orig, tok, fuzzy) && (!trans || !matchTokenSpans(trans, tok, fuzzy))) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) hits.push(i);
+  }
+  return hits;
+}
+
+/** 收集某句中所有命中词的高亮区间，用于 `<mark>` 渲染。 */
+export function collectHighlightSpans(
+  text: string,
+  query: string,
+  fuzzy = true,
+): HighlightSpan[] {
+  const tokens = normalize(query).split(/\s+/).filter(Boolean);
+  if (!tokens.length || !text) return [];
+  const all: HighlightSpan[] = [];
+  for (const tok of tokens) {
+    const hit = matchTokenSpans(text, tok, fuzzy);
+    if (hit) all.push(...hit);
+  }
+  return mergeSpans(all);
+}

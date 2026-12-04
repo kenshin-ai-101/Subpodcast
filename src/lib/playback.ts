@@ -8,6 +8,7 @@ import { useEffect, useState } from "react";
 import { api, type Episode } from "./api";
 import { tNow } from "./i18n";
 import { currentMap, toContent } from "./timemap";
+import { notePlaybackProgress } from "./watched";
 import { useStore } from "../store";
 
 /** Play loading this long gets a slow-load note with ways out. */
@@ -46,6 +47,7 @@ export function track(ep: Episode, raw: number, length?: number): number | undef
   if (Math.abs(time - lastSaved) > SAVE_EVERY) {
     lastSaved = time;
     void api.setProgress(ep.id, time);
+    notePlaybackProgress(ep, time, length);
   }
   return gapEnd;
 }
@@ -58,6 +60,7 @@ export function resetTrackSave() {
 export function flushProgress(ep: Episode, time: number) {
   lastSaved = time;
   void api.setProgress(ep.id, time);
+  notePlaybackProgress(ep, time);
 }
 
 /** 缓冲中：控制条可显示等待态；超时则恢复一次，避免一直转圈无声。 */

@@ -1,23 +1,30 @@
 /**
  * [INPUT]: format.parseClock
- * [OUTPUT]: Markdown 组件（标题/列表/引用/粗体/表格/可点时间戳；可选 onClip 剪视频）
+ * [OUTPUT]: Markdown 组件（标题/列表/引用/粗体/表格/可点时间戳；可选 onClip 剪视频；可选 onCite + citeTitle 渲染 `[E1 @ mm:ss]` 证据引用胶囊）
  * [POS]: 导读与问答回答的轻量渲染；时间线列表走 .timeline 竖脊样式
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
-import { Fragment, memo, type ReactNode } from "react";
+
 import { Scissors } from "lucide-react";
+import { Fragment, memo, type ReactNode } from "react";
 import { parseClock } from "../lib/format";
 import { tNow, useT } from "../lib/i18n";
 
 const INLINE =
   /(\*\*[^*]+\*\*|`[^`]+`|\[E(\d+)(?:\s*@\s*(\d{1,2}:\d{2}(?::\d{2})?))?\]|\[\d{1,2}:\d{2}(?::\d{2})?\](?:\s*[-–~至]\s*\[\d{1,2}:\d{2}(?::\d{2})?\])?)/g;
 
+/** `[E1 @ mm:ss]` 证据引用：点击回跳，可选按编号给出悬浮说明（如来源单集标题）。 */
+interface Cite {
+  go: (idx: number, sec?: number) => void;
+  title?: (idx: number, at?: string) => string | undefined;
+}
+
 function inline(
   text: string,
   onSeek: (t: number) => void,
   key: string,
   onClip?: (start: number, end?: number) => void,
-  onCite?: (idx: number, sec?: number) => void,
+  cite?: Cite,
 ): ReactNode[] {
   const parts: ReactNode[] = [];
   let last = 0;
@@ -37,27 +44,29 @@ function inline(
       parts.push(<code key={k}>{part.slice(1, -1)}</code>);
       continue;
     }
-    const cite = part.match(/^\[E(\d+)(?:\s*@\s*(\d{1,2}:\d{2}(?::\d{2})?))?\]$/);
-    if (cite && onCite) {
-      const idx = Number(cite[1]);
-      const sec = cite[2] ? parseClock(cite[2]) ?? undefined : undefined;
+    const citeM = part.match(/^\[E(\d+)(?:\s*@\s*(\d{1,2}:\d{2}(?::\d{2})?))?\]$/);
+    if (citeM && cite) {
+      const idx = Number(citeM[1]);
+      const at = citeM[2];
+      const sec = at ? (parseClock(at) ?? undefined) : undefined;
       parts.push(
         <button
           key={k}
           type="button"
           className="cite-pill"
-          title={cite[2] ? tNow("跳转到来源 E{n} · {t}", { n: idx, t: cite[2] }) : tNow("跳转到来源 E{n}", { n: idx })}
-          onClick={() => onCite(idx, sec)}
+          title={
+            cite.title?.(idx, at) ??
+            (at ? tNow("跳转到来源 E{n} · {t}", { n: idx, t: at }) : tNow("跳转到来源 E{n}", { n: idx }))
+          }
+          onClick={() => cite.go(idx, sec)}
         >
           E{idx}
-          {cite[2] ? ` · ${cite[2]}` : ""}
+          {at ? ` @ ${at}` : ""}
         </button>,
       );
       continue;
     }
-    const range = part.match(
-      /^\[(\d{1,2}:\d{2}(?::\d{2})?)\]\s*[-–~至]\s*\[(\d{1,2}:\d{2}(?::\d{2})?)\]$/,
-    );
+    const range = part.match(/^\[(\d{1,2}:\d{2}(?::\d{2})?)\]\s*[-–~至]\s*\[(\d{1,2}:\d{2}(?::\d{2})?)\]$/);
     if (range) {
       const s1 = parseClock(range[1]);
       const s2 = parseClock(range[2]);
@@ -71,12 +80,7 @@ function inline(
             {range[1]}
           </button>
           <span className="muted"> – </span>
-          <button
-            type="button"
-            className="stamp"
-            title={tNow("跳到结束")}
-            onClick={() => onSeek(s2 ?? s1)}
-          >
+          <button type="button" className="stamp" title={tNow("跳到结束")} onClick={() => onSeek(s2 ?? s1)}>
             {range[2]}
           </button>
           {onClip && (
@@ -132,13 +136,16 @@ export const Markdown = memo(function Markdown({
   onSeek,
   onClip,
   onCite,
+  citeTitle,
 }: {
   text: string;
   onSeek: (t: number) => void;
   onClip?: (start: number, end?: number) => void;
   onCite?: (idx: number, sec?: number) => void;
+  citeTitle?: (idx: number, at?: string) => string | undefined;
 }) {
   useT();
+  const cite: Cite | undefined = onCite ? { go: onCite, title: citeTitle } : undefined;
   const blocks: ReactNode[] = [];
   let list: ReactNode[] = [];
   let ordered = false;
@@ -155,7 +162,7 @@ export const Markdown = memo(function Markdown({
           <thead>
             <tr>
               {head.map((c, j) => (
-                <th key={j}>{inline(c, onSeek, `${k}h${j}`, onClip, onCite)}</th>
+                <th key={j}>{inline(c, onSeek, `${k}h${j}`, onClip, cite)}</th>
               ))}
             </tr>
           </thead>
@@ -163,7 +170,7 @@ export const Markdown = memo(function Markdown({
             {body.map((r, i) => (
               <tr key={i}>
                 {r.map((c, j) => (
-                  <td key={j}>{inline(c, onSeek, `${k}${i}-${j}`, onClip, onCite)}</td>
+                  <td key={j}>{inline(c, onSeek, `${k}${i}-${j}`, onClip, cite)}</td>
                 ))}
               </tr>
             ))}
@@ -211,7 +218,7 @@ export const Markdown = memo(function Markdown({
       timeline &&= stamped;
       list.push(
         <li key={i} className={stamped ? "ts-item" : undefined}>
-          {inline(bullet[2], onSeek, `b${i}`, onClip, onCite)}
+          {inline(bullet[2], onSeek, `b${i}`, onClip, cite)}
         </li>,
       );
       continue;
@@ -219,7 +226,7 @@ export const Markdown = memo(function Markdown({
     if (line.trim().startsWith(">")) {
       flush();
       blocks.push(
-        <blockquote key={i}>{inline(line.trim().replace(/^>\s*/, ""), onSeek, `q${i}`, onClip, onCite)}</blockquote>,
+        <blockquote key={i}>{inline(line.trim().replace(/^>\s*/, ""), onSeek, `q${i}`, onClip, cite)}</blockquote>,
       );
       continue;
     }
@@ -228,15 +235,15 @@ export const Markdown = memo(function Markdown({
     if (heading) {
       blocks.push(
         heading[1].length <= 2 ? (
-          <h3 key={i}>{inline(heading[2], onSeek, `h${i}`, onClip, onCite)}</h3>
+          <h3 key={i}>{inline(heading[2], onSeek, `h${i}`, onClip, cite)}</h3>
         ) : (
-          <h4 key={i}>{inline(heading[2], onSeek, `h${i}`, onClip, onCite)}</h4>
+          <h4 key={i}>{inline(heading[2], onSeek, `h${i}`, onClip, cite)}</h4>
         ),
       );
     } else if (line.trim() === "---") {
       blocks.push(<hr key={i} />);
     } else if (line.trim()) {
-      blocks.push(<p key={i}>{inline(line, onSeek, `p${i}`, onClip, onCite)}</p>);
+      blocks.push(<p key={i}>{inline(line, onSeek, `p${i}`, onClip, cite)}</p>);
     }
   }
   flush();

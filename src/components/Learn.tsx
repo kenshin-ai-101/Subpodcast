@@ -1,5 +1,5 @@
 /**
- * [INPUT]: dict / words / clip / jobs.llmReady / api.llmChat / store
+ * [INPUT]: dict / words / clip / jobs.llmReady / api.llmChat / modelResolve 全局默认 / store
  * [OUTPUT]: useLearnOn、useLearnMarks、LearnText、WordCard、LearnTip、EmptyState、Meaning、ClipIcon、ClipLabel、fmtWait、dueLabel
  * [POS]: 英语学习模式前端核心（标词 / 词卡 / 统一朗读 / 引导）；练习见 LearnPractice，生词本见 WordsBook
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
@@ -16,6 +16,7 @@ import { llmReady } from "../lib/jobs";
 import type { LearnLevel } from "../lib/settings";
 import { useWords, type Word } from "../lib/words";
 import { useStore } from "../store";
+import { resolveTaskModel, resolveTaskProvider } from "../lib/modelResolve";
 
 const CTX_PROMPT =
   "你是耐心的英语老师。用户给出一个英文单词和它所在的句子。用一句简短的中文（不超过 40 个字）说明这个词在这句话里的具体意思，可以点出它和句中其他部分的关系。只输出这句解释，不要重复单词，不要加引号。";
@@ -230,12 +231,12 @@ export function WordCard({ target, ep, onClose }: { target: CardTarget; ep: Epis
     if (!aiOn || saved?.ctx) return;
     let live = true;
     void (async () => {
-      if (!(await llmReady("chat"))) {
+      if (!(await llmReady("default"))) {
         if (live) setCtxState("none");
         return;
       }
       const settings = useStore.getState().settings;
-      const p = settings.providers[settings.chatProvider];
+      const p = resolveTaskProvider(settings, "default");
       if (!p?.model) {
         if (live) setCtxState("none");
         return;
@@ -245,7 +246,7 @@ export function WordCard({ target, ep, onClose }: { target: CardTarget; ep: Epis
         const r = await api.llmChat({
           provider: p.id,
           baseUrl: p.baseUrl,
-          model: settings.chatModel || p.model,
+          model: resolveTaskModel(settings, "default", p),
           protocol: p.protocol,
           messages: [
             { role: "system", content: CTX_PROMPT },

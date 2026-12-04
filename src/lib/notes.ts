@@ -5,13 +5,16 @@
  * [PROTOCOL]: 变更时更新此头部，然后检查 src/CLAUDE.md
  */
 import { create } from "zustand";
+import { summarizeSnip } from "./ai";
 import { api, type Episode } from "./api";
 import { clock } from "./format";
 import { tNow } from "./i18n";
-import { useJobs } from "./jobs";
+import { llmReady, useJobs } from "./jobs";
+import { resolveTaskModel, resolveTaskProvider } from "./modelResolve";
 import { activeIndex } from "./playback";
 import { showName } from "./picks";
 import { episodeSourceUrl } from "./sourceLinks";
+import { scheduleAutoSync } from "./sync";
 import { useStore } from "../store";
 
 export interface PersonalNote {
@@ -136,7 +139,81 @@ export async function undoDeleteNote() {
   await persist(next);
 }
 
-/** 快捷键 S 闪记：把当前播放位置所在字幕句（或时间戳）一键收入笔记。 */
+/** 抓取指定单集当前播放位置前后约 30 秒片段，优先由 AI 提炼为金句并收入收藏/笔记。 */
+export async function captureEpisodeSnip(ep: Episode, isCurrent?: boolean): Promise<PersonalNote | null> {
+  const st = useStore.getState();
+  const activeHere = isCurrent ?? st.current?.id === ep.id;
+  const at = activeHere ? st.time : (ep.progress || 0);
+  const jobs = useJobs.getState();
+  const segs = jobs.transcripts[ep.id]?.segments ?? [];
+  const zhItems = jobs.translations[ep.id]?.items;
+
+  if (!segs.length) {
+    st.notify(tNow("有了字幕后才能抓当前片段金句"));
+    return null;
+  }
+
+  const from = Math.max(0, at - 25);
+  const to = at + 6;
+  const windowSegs = segs
+    .map((seg, idx) => ({ seg, idx }))
+    .filter((x) => x.seg.end >= from && x.seg.start <= to);
+  const picked = windowSegs.length
+    ? windowSegs
+    : (() => {
+        const i = Math.max(0, activeIndex(segs.map((s) => s.start), at));
+        return segs[i] ? [{ seg: segs[i]!, idx: i }] : [];
+      })();
+  if (!picked.length) return null;
+
+  const origLines = picked.map((x) => x.seg.text.trim()).filter(Boolean);
+  const zhLines = picked.map((x) => zhItems?.[x.idx]?.trim()).filter(Boolean) as string[];
+  const anchor = picked[0]!.seg.start;
+  const firstIdx = picked[0]!.idx;
+
+  let translation = zhLines.join(" ") || undefined;
+  let memo = "";
+  const settings = st.settings;
+  const provider = resolveTaskProvider(settings, "default");
+  const model = provider ? resolveTaskModel(settings, "default", provider) : "";
+  if (provider && model && origLines.length >= 2 && (await llmReady("default").catch(() => false))) {
+    try {
+      const linesText = picked
+        .map((x) => `${x.seg.text.trim()}${zhItems?.[x.idx]?.trim() ? ` ｜ ${zhItems[x.idx]!.trim()}` : ""}`)
+        .join("\n");
+      const res = await summarizeSnip({
+        provider,
+        model,
+        title: ep.title,
+        linesText,
+        uiLang: settings.uiLang,
+      });
+      if (res.quote) {
+        translation = res.quote;
+        memo = res.memo ?? "";
+      }
+    } catch {
+      /* 模型提炼失败时回退原字幕窗口 */
+    }
+  }
+
+  const saved = await addNote({
+    ep,
+    quote: origLines.join(" ") || `${ep.title} @ ${clock(anchor)}`,
+    translation,
+    memo,
+    time: anchor,
+    segIdx: firstIdx,
+  });
+  scheduleAutoSync();
+  st.notify(tNow("已抓下当前金句并加入收藏"), {
+    label: tNow("查看笔记"),
+    run: () => useStore.getState().go({ kind: "notes" }),
+  });
+  return saved;
+}
+
+/** 快捷键 S 闪记：把当前播放位置前后片段提炼成金句收入笔记（无字幕时仍记时间戳）。 */
 export async function snipCurrentMoment(): Promise<PersonalNote | null> {
   const st = useStore.getState();
   const ep =
@@ -144,22 +221,18 @@ export async function snipCurrentMoment(): Promise<PersonalNote | null> {
       ? (st.current?.id === st.view.id ? st.current : await api.getEpisode(st.view.id).catch(() => null))
       : st.current;
   if (!ep) return null;
-  const isCurrent = st.current?.id === ep.id;
-  const at = isCurrent ? st.time : ep.progress || 0;
-  const jobs = useJobs.getState();
-  const segs = jobs.transcripts[ep.id]?.segments ?? [];
-  const zh = jobs.translations[ep.id]?.items;
-  const idx = segs.length ? activeIndex(segs.map((s) => s.start), at) : -1;
-  const seg = idx >= 0 ? segs[idx] : undefined;
-  const quote = seg?.text.trim() || `${ep.title} @ ${clock(at)}`;
-  const translation = idx >= 0 ? zh?.[idx]?.trim() || undefined : undefined;
+  const segs = useJobs.getState().transcripts[ep.id]?.segments ?? [];
+  if (segs.length) {
+    return captureEpisodeSnip(ep, st.current?.id === ep.id);
+  }
+  const at = st.current?.id === ep.id ? st.time : ep.progress || 0;
   const saved = await addNote({
     ep,
-    quote,
-    translation,
-    time: seg?.start ?? at,
-    segIdx: idx >= 0 ? idx : null,
+    quote: `${ep.title} @ ${clock(at)}`,
+    time: at,
+    segIdx: null,
   });
+  scheduleAutoSync();
   st.notify(tNow("已闪记当前片段（{t}）", { t: clock(saved.time ?? at) }), {
     label: tNow("查看笔记"),
     run: () => useStore.getState().go({ kind: "notes" }),

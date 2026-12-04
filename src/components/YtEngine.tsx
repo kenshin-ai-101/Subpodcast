@@ -1,7 +1,7 @@
 /**
  * [INPUT]: store.current / audioOnly / playWhenReady / rate / theater；hls.js；api.youtubeStream / youtubeAudioStream / localMediaUrl；offline.videoCached；timemap；playbackLog
  * [OUTPUT]: VideoSlot + YtEngine（本地高清缓存 / native-hls / proxy-hls(hls.js) / mp4 / 纯音轨 / embed 全链路回退与自愈）；useYtUi
- * [POS]: YouTube 音视频统一引擎；含 v0.3.22 wantPlayRef+hlsAttached 门控、静画无声检测、链接过期前 15 分钟静默续期、看满 10 分钟自动缓存与 TimeMap 对齐
+ * [POS]: YouTube 音视频统一引擎；含 v0.3.22 wantPlayRef+hlsAttached 门控、静画无声检测、链接过期前 15 分钟静默续期、看满 10 分钟自动缓存与 TimeMap 对齐；iframe 只在 wantPlayRef 为真时允许 PLAYING（冷启动不 seekTo 以免 cued 自播，直连接管/旧实例起播一律掐断），杜绝叠声
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 import { useEffect, useRef, useState } from "react";
@@ -394,13 +394,22 @@ export function YtEngine() {
       },
       play() {
         wantPlayRef.current = true;
+        try {
+          if (window.YT && p.getPlayerState() === window.YT.PlayerState.PLAYING) {
+            waiting(false);
+            useStore.getState().set({ playing: true });
+            return;
+          }
+        } catch {
+          /* 未就绪则照常起播 */
+        }
         waiting(true);
         armEmbedWatchdogs();
         p.playVideo();
       },
       setRate(r) {
         useStore.getState().set({ rate: r });
-        void useStore.getState().saveSettings({ playbackRate: r });
+        void useStore.getState().saveSettings({ playbackRate: r }, true);
         const applied = ytRate(r);
         clockRef.current.setRate(applied);
         try {
@@ -464,12 +473,16 @@ export function YtEngine() {
       },
       play() {
         wantPlayRef.current = true;
+        if (!el.paused) {
+          waiting(false);
+          return;
+        }
         waiting(true);
         tryPlayNative(el);
       },
       setRate(r) {
         useStore.getState().set({ rate: r });
-        void useStore.getState().saveSettings({ playbackRate: r });
+        void useStore.getState().saveSettings({ playbackRate: r }, true);
         const applied = ytRate(r);
         clockRef.current.setRate(applied);
         el.playbackRate = applied;
@@ -479,11 +492,8 @@ export function YtEngine() {
     offerPlayer(handle);
   };
 
-  const hardStopYt = () => {
-    clearEmbedTimers();
-    stopTick();
-    const p = ytRef.current;
-    if (!p) return;
+  /** 掐断任意 iframe 播放器（含已被替换的旧实例）：stop + mute。 */
+  const silenceYt = (p: YtPlayer) => {
     try {
       p.stopVideo();
     } catch {
@@ -498,6 +508,13 @@ export function YtEngine() {
     } catch {
       /* ignore */
     }
+  };
+
+  const hardStopYt = () => {
+    clearEmbedTimers();
+    stopTick();
+    const p = ytRef.current;
+    if (p) silenceYt(p);
   };
 
   const stillMine = () => {
@@ -1045,7 +1062,9 @@ export function YtEngine() {
       useStore.getState().set({ playing: false });
       clockRef.current.setPlaying(false);
       try {
-        flushProgress(ep, toContent(currentMap(ep.id), el.duration || el.currentTime).at);
+        const endSec = toContent(currentMap(ep.id), el.duration || el.currentTime).at;
+        flushProgress(ep, endSec);
+        void import("../lib/watched").then((m) => m.markEnded(ep, endSec));
       } catch {
         /* ignore */
       }
@@ -1242,15 +1261,36 @@ export function YtEngine() {
                 hardStopYt();
                 return;
               }
-              if (startAt > 0) e.target.seekTo(startAt, true);
+              // seekTo 作用于 cued 视频会直接起播（IFrame API 规定）：只在要播时 seek，
+              // 否则靠 playerVars.start 定位，避免冷启动恢复断点时自动出声
+              if (startAt > 0 && wantPlayNow) e.target.seekTo(startAt, true);
               onReady(e.target);
             },
             onStateChange: (e: { data: number; target: YtPlayer }) => {
-              if (!window.YT || e.target !== ytRef.current) return;
-              if (usingNativeRef.current) return;
+              if (!window.YT) return;
+              const isPlaying = e.data === window.YT.PlayerState.PLAYING;
+              // 已被替换的旧 iframe 迟到起播：直接掐断，不许它成为第二路声音
+              if (e.target !== ytRef.current) {
+                if (isPlaying) silenceYt(e.target);
+                return;
+              }
+              // 直连 <video> 已接管：iframe 任何起播都是叠声
+              if (usingNativeRef.current) {
+                if (isPlaying) hardStopYt();
+                return;
+              }
               const st = useStore.getState();
               if (!usesYtEngine(st.current, st.audioOnly)) {
-                if (e.data === window.YT.PlayerState.PLAYING) hardStopYt();
+                if (isPlaying) hardStopYt();
+                return;
+              }
+              // 没人要求播放却自己播了（cued 上 seek、广告后自恢复等）：按回暂停
+              if (isPlaying && !wantPlayRef.current) {
+                try {
+                  e.target.pauseVideo();
+                } catch {
+                  /* ignore */
+                }
                 return;
               }
               const cur = epRef.current;

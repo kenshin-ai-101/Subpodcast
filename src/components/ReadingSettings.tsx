@@ -1,6 +1,6 @@
 /**
  * [INPUT]: store.settings / saveSettings；jobs 当前集字幕作实时预览；lib/reading 缩放工具；layout.transcriptBelow
- * [OUTPUT]: Seg、SubSizeSliders、ReadingSettings（显示模式 / 中外双滑块字号 / 字体 / 视频样式 / 字幕列表位置 / 音频下句 / 问答字号 / 自动连播）
+ * [OUTPUT]: Seg、SubSizeSliders、ReadingSettings（显示模式含关闭 / 双语顺序 / 中外双滑块字号 / 字体 / 视频样式 / 字幕列表位置 / 音频下句 / 问答实时气泡预览与连续字号 / 播放开关）
  * [POS]: 设置 › 字幕 顶部阅读块；SubSizeSliders 同时供视频画中 Aa 快捷面板复用
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -10,6 +10,9 @@ import { useT } from "../lib/i18n";
 import { useJobs } from "../lib/jobs";
 import { useLayout } from "../lib/layout";
 import {
+  CHAT_MAX,
+  CHAT_MIN,
+  resolveChatScale,
   resolveOrigScale,
   resolveSubScale,
   SCALE_MAX,
@@ -18,7 +21,7 @@ import {
   updateOrigScale,
   updateSubScale,
 } from "../lib/reading";
-import type { Settings } from "../lib/settings";
+import type { Settings, SubtitleMode, SubtitleOrder } from "../lib/settings";
 import { useStore } from "../store";
 
 export function Seg<T extends string | number>({
@@ -56,12 +59,12 @@ export function SubSizeSliders() {
       subtitleScale: x.settings.subtitleScale,
       subtitleSize: x.settings.subtitleSize,
       subtitleOrigScale: x.settings.subtitleOrigScale,
+      subtitleOrder: x.settings.subtitleOrder,
     })),
   );
-  const rows: [string, number, (v: number) => void][] = [
-    [t("中文"), resolveSubScale(s), updateSubScale],
-    [t("原文"), resolveOrigScale(s), updateOrigScale],
-  ];
+  const zhRow: [string, number, (v: number) => void] = [t("中文"), resolveSubScale(s), updateSubScale];
+  const origRow: [string, number, (v: number) => void] = [t("原文"), resolveOrigScale(s), updateOrigScale];
+  const rows = s.subtitleOrder === "orig-first" ? [origRow, zhRow] : [zhRow, origRow];
   return (
     <>
       {rows.map(([label, val, apply]) => {
@@ -92,7 +95,7 @@ export function ReadingSettings() {
     useShallow((s) => ({ settings: s.settings, saveSettings: s.saveSettings, current: s.current })),
   );
   const below = useLayout((l) => l.transcriptBelow);
-  const save = (p: Partial<Settings>) => void saveSettings(p);
+  const save = (p: Partial<Settings>, debounced?: boolean) => void saveSettings(p, debounced);
   const tr = useJobs((s) => (current ? s.transcripts[current.id] : undefined));
   const items = useJobs((s) => (current ? s.translations[current.id]?.items : undefined));
   const k = tr?.segments.findIndex((_, i) => !!items?.[i]) ?? -1;
@@ -103,15 +106,22 @@ export function ReadingSettings() {
   const zh = k >= 0 ? items![k]! : t("最重要的是，学习的速度要比世界变化的速度更快。");
   const fontName = (id: keyof typeof SUB_FONTS) =>
     t(SUB_FONT_DEFS.find((f) => f.id === id)?.name ?? id);
+  const origFirst = settings.subtitleOrder === "orig-first";
+  const zhEl = settings.subtitleMode !== "original" ? <p key="zh" className="sub-zh">{zh}</p> : null;
+  const origEl = settings.subtitleMode !== "translation" ? <p key="orig" className="sub-orig">{orig}</p> : null;
+  const chatPct = Math.round(resolveChatScale(settings) * 100);
 
   return (
     <div className="reading">
       <div className={`reading-preview look-${settings.subtitleLook ?? "outline"}`} aria-hidden>
         <div className="subtitle-overlay">
-          <div className="sub-box">
-            {settings.subtitleMode !== "original" && <p className="sub-zh">{zh}</p>}
-            {settings.subtitleMode !== "translation" && <p className="sub-orig">{orig}</p>}
-          </div>
+          {settings.subtitleMode === "off" ? (
+            <p className="muted small">{t("画面不显示字幕")}</p>
+          ) : (
+            <div className="sub-box">
+              {origFirst ? [origEl, zhEl] : [zhEl, origEl]}
+            </div>
+          )}
         </div>
       </div>
 
@@ -119,14 +129,26 @@ export function ReadingSettings() {
         <p className="setup-title">{t("字幕")}</p>
         <div className="reading-row">
           <span>{t("显示")}</span>
-          <Seg
+          <Seg<SubtitleMode>
             value={settings.subtitleMode}
             options={[
               ["bilingual", t("双语")],
               ["translation", t("中文")],
               ["original", t("原文")],
+              ["off", t("关闭")],
             ]}
             onChange={(v) => save({ subtitleMode: v })}
+          />
+        </div>
+        <div className="reading-row">
+          <span>{t("双语顺序")}</span>
+          <Seg<SubtitleOrder>
+            value={settings.subtitleOrder ?? "zh-first"}
+            options={[
+              ["zh-first", t("中文在上")],
+              ["orig-first", t("原文在上")],
+            ]}
+            onChange={(v) => save({ subtitleOrder: v })}
           />
         </div>
         <div className="reading-row">
@@ -181,16 +203,30 @@ export function ReadingSettings() {
 
       <section className="setup-block">
         <p className="setup-title">{t("AI 问答与导读")}</p>
+        <div className="chat-preview" aria-hidden>
+          <div className="msg user">
+            <p>{t("这期节目最重要的观点是什么？")}</p>
+          </div>
+          <div className="msg assistant">
+            <p>{t("嘉宾认为，学习的速度要比世界变化的速度更快：先抓住底层原理，再用小项目反复练习。")}</p>
+          </div>
+        </div>
         <div className="reading-row">
           <span>{t("字号")}</span>
-          <Seg
-            value={settings.chatSize ?? "m"}
-            options={[
-              ["m", t("标准")],
-              ["l", t("大")],
-            ]}
-            onChange={(v) => save({ chatSize: v })}
-          />
+          <div className="reading-sizes">
+            <div className="size-row">
+              <input
+                type="range"
+                min={Math.round(CHAT_MIN * 100)}
+                max={Math.round(CHAT_MAX * 100)}
+                step={5}
+                value={chatPct}
+                aria-label={t("AI 问答与导读字号")}
+                onChange={(e) => save({ chatScale: Number(e.target.value) / 100 }, true)}
+              />
+              <span className="num size-val">{chatPct}%</span>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -203,6 +239,22 @@ export function ReadingSettings() {
             onChange={(e) => save({ autoNext: e.target.checked })}
           />{" "}
           {t("播完一集，自动接着播同一节目的下一集")}
+        </label>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={!!settings.voiceBoost}
+            onChange={(e) => save({ voiceBoost: e.target.checked })}
+          />{" "}
+          {t("人声增强与音量均衡（突出清晰人声）")}
+        </label>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={!!settings.autoCacheClean}
+            onChange={(e) => save({ autoCacheClean: e.target.checked })}
+          />{" "}
+          {t("播完单集后自动清理该集离线下载/缓存")}
         </label>
       </section>
     </div>

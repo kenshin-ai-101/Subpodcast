@@ -96,6 +96,7 @@ export function SubtitleTune() {
                 ["bilingual", t("双语")],
                 ["translation", t("中文")],
                 ["original", t("原文")],
+                ["off", t("关闭")],
               ]}
               onChange={(v) => void saveSettings({ subtitleMode: v })}
             />
@@ -130,7 +131,7 @@ export function SubtitleTune() {
               onClick={() => {
                 setOpen(false);
                 if (useStore.getState().theater) toggleTheater(false);
-                useStore.getState().set({ settingsOpen: true, settingsSection: "subtitles" });
+                useStore.getState().openSettings("subtitles");
               }}
             >
               {t("更多字幕设置…")}

@@ -105,7 +105,6 @@ export function HighlightsPanel({
   const error = useHighlights((s) => s.error[ep.id]);
   const needsSetup = useHighlights((s) => !!s.needsSetup[ep.id]);
   const notify = useStore((s) => s.notify);
-  const set = useStore((s) => s.set);
 
   const [intent, setIntent] = useState(bundle?.intent ?? "");
   const [sortBy, setSortBy] = useState<"score" | "time">("score");
@@ -413,7 +412,7 @@ export function HighlightsPanel({
               <button
                 type="button"
                 className="btn"
-                onClick={() => set({ settingsOpen: true, settingsSection: "ai" })}
+                onClick={() => useStore.getState().openSettings("ai")}
               >
                 {t("去设置")}
               </button>

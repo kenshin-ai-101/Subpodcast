@@ -1,5 +1,5 @@
 /**
- * [INPUT]: api.listeningStats、llmChat、settings、picks
+ * [INPUT]: api.listeningStats、llmChat、settings、modelResolve 全局默认、picks
  * [OUTPUT]: StatsView — 收听统计与可选 AI 画像
  * [POS]: 侧栏「收听统计」
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
@@ -13,7 +13,9 @@ import { resolveLocale, tNow, useT } from "../lib/i18n";
 import { PICKS, showName } from "../lib/picks";
 import type { Settings } from "../lib/settings";
 import { useStore } from "../store";
+import { LibraryShell } from "./LibraryShell";
 import { Markdown } from "./Markdown";
+import { resolveTaskModel, resolveTaskProvider } from "../lib/modelResolve";
 
 const DAY = 86_400_000;
 const ymd = (d: Date) =>
@@ -69,7 +71,7 @@ const PERSONAS = [
 const personaOf = (h: number) => [...PERSONAS].reverse().find((p) => h >= p.from)!;
 
 function chatProvider(settings: Settings) {
-  return settings.providers[settings.chatProvider];
+  return resolveTaskProvider(settings, "default");
 }
 
 async function portraitReady() {
@@ -236,7 +238,7 @@ function Portrait({ rows, range, rangeName }: { rows: ListenRow[]; range: Range;
 
   useEffect(() => {
     void portraitReady().then(setReady);
-  }, [settings.chatProvider, settings.chatModel]);
+  }, [settings.defaultProvider, settings.defaultModel]);
 
   useEffect(() => {
     setText(null);
@@ -266,7 +268,7 @@ function Portrait({ rows, range, rangeName }: { rows: ListenRow[]; range: Range;
     setBusy(true);
     setError("");
     try {
-      const model = settings.chatModel || provider.model;
+      const model = resolveTaskModel(settings, "default", provider);
       const loc = resolveLocale(settings.uiLang);
       const portraitPrompt =
         loc === "en"
@@ -322,7 +324,7 @@ function Portrait({ rows, range, rangeName }: { rows: ListenRow[]; range: Range;
           <button
             type="button"
             className="link-btn small"
-            onClick={() => useStore.getState().set({ settingsOpen: true, settingsSection: "ai" })}
+            onClick={() => useStore.getState().openSettings("ai")}
           >
             {t("去设置")}
           </button>
@@ -512,6 +514,7 @@ export function StatsView() {
 
   return (
     <div className="page stats">
+      <LibraryShell active="stats" />
       <div className="stats-head">
         <h1 className="page-title">{t("收听统计")}</h1>
         <div className="seg-control" role="radiogroup">

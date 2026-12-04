@@ -1,7 +1,8 @@
 /**
  * [INPUT]: lib/sync、api、confirm.ask、qrcode-generator、i18n、shortcuts.IS_MAC
- * [OUTPUT]: SyncSettings（关闭 / iCloud 云盘 / WebDAV / 零注册 E2EE 云同步 + 二维码配对 + 恢复码）
- * [POS]: 设置对话框「同步」分区；所有敏感密码与恢复码只经 Rust 钥匙串存取，绝不落入普通设置 JSON
+ * [OUTPUT]: SyncSettings（云同步 / iCloud 云盘 / WebDAV 三卡切换 + 各自面板：独立开关、二维码配对与口令、自选 iCloud 目录、WebDAV 预设/目录/已存密码）
+ * [POS]: 设置 › 订阅同步；与参考端同构——三种方式各有开关、可同时开启，「立即同步」依次同步所有开着的方式；
+ *        底部五个「同步什么」开关所有方式共用。敏感密码与口令只经 Rust 钥匙串存取，绝不落入普通设置 JSON
  * [PROTOCOL]: 变更时更新此头部，然后检查 src/CLAUDE.md
  */
 import { useEffect, useMemo, useState } from "react";
@@ -9,21 +10,21 @@ import { useShallow } from "zustand/react/shallow";
 import qrcode from "qrcode-generator";
 import {
   Check,
+  ChevronDown,
   Cloud,
-  CloudOff,
   Copy,
   Eye,
   EyeOff,
-  HardDrive,
-  KeyRound,
+  FolderOpen,
+  Globe,
   Loader2,
   LogOut,
   QrCode,
   RefreshCw,
-  Server,
   ShieldCheck,
+  Trash2,
 } from "lucide-react";
-import { api, type SyncBackend } from "../lib/api";
+import { api, errText, type IcloudCheck, type SyncBackend, type SyncOptions, type SyncStatus } from "../lib/api";
 import { ask } from "../lib/confirm";
 import { useT } from "../lib/i18n";
 import { IS_MAC } from "../lib/shortcuts";
@@ -33,14 +34,34 @@ import {
   joinCloudSyncSpace,
   leaveCloudSyncSpace,
   loadCloudSyncInfo,
+  configureSync,
   refreshSync,
   runSyncNow,
+  setSyncOptions,
   testWebdavConnection,
   useSync,
+  wipeCloudSyncSpace,
 } from "../lib/sync";
 import { useStore } from "../store";
 
-const NO_AUTO = { autoCapitalize: "off" as const, autoCorrect: "off" as const, spellCheck: false };
+import { KeyRow, NO_AUTO } from "./KeyField";
+
+type Tab = Exclude<SyncBackend, "off">;
+const DEFAULT_RELAY = "https://sync.subpodcast.app";
+/** 常见 WebDAV 服务：点选后只填地址，目录与账号仍由用户自己填。 */
+const WEBDAV_PRESETS: { id: string; label: string; url: string }[] = [
+  { id: "jianguoyun", label: "坚果云", url: "https://dav.jianguoyun.com/dav/" },
+  { id: "nextcloud", label: "Nextcloud", url: "https://your-server/remote.php/dav/files/username/" },
+  { id: "infinicloud", label: "InfiniCLOUD", url: "https://your-host.teracloud.jp/dav/" },
+];
+const WEBDAV_ACCOUNT = "sync.webdav";
+
+/** 口令默认只露头尾两段，中间打码。 */
+function maskCode(code: string): string {
+  const parts = code.split("-");
+  if (parts.length <= 3) return code;
+  return [parts[0], parts[1], ...parts.slice(2, -1).map(() => "••••"), parts[parts.length - 1]].join("-");
+}
 
 function QrCodeSvg({ value, size = 156 }: { value: string; size?: number }) {
   const { count, d } = useMemo(() => {
@@ -104,410 +125,502 @@ export function SyncSettings() {
     })),
   );
 
-  const [selected, setSelected] = useState<SyncBackend>("off");
-  const [webdavUrl, setWebdavUrl] = useState("");
-  const [webdavUser, setWebdavUser] = useState("");
-  const [webdavPassword, setWebdavPassword] = useState("");
-  const [relayUrl, setRelayUrl] = useState("https://sync.subpodcast.app");
+  const [tab, setTab] = useState<Tab>(IS_MAC ? "icloud" : "cloud");
+  const [relayUrl, setRelayUrl] = useState(DEFAULT_RELAY);
   const [joinInput, setJoinInput] = useState("");
   const [showRelay, setShowRelay] = useState(false);
+  const [showCode, setShowCode] = useState(false);
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
     void refreshSync().then((st) => {
       if (!st) return;
-      const b = (["off", "icloud", "webdav", "cloud"].includes(st.backend) ? st.backend : "off") as SyncBackend;
-      setSelected(b);
-      setWebdavUrl(st.webdavUrl || "");
-      setWebdavUser(st.webdavUser || "");
-      setRelayUrl(st.cloudRelayUrl || "https://sync.subpodcast.app");
+      // 打开时停在第一个开着的方式上
+      const on = (["cloud", "icloud", "webdav"] as const).find((k) => st[`${k}Enabled`]);
+      if (on) setTab(on);
+      setRelayUrl(st.cloudRelayUrl || DEFAULT_RELAY);
     });
   }, []);
 
-  const activeBackend = (status?.backend ?? "off") as SyncBackend;
+  /* ──────────────────────────────────────────────────────────────
+   * 三种方式各自开关、可同时开启。打开 = 存开关并立刻同步一次；关闭只存开关。
+   * 「立即同步」依次同步所有开着的方式。
+   * ────────────────────────────────────────────────────────────── */
+  const enabled = (k: Tab) => !!status?.[`${k}Enabled`];
+  const paired = !!status?.cloudPaired;
+  const relay = relayUrl.trim() || undefined;
+  const toggle = (k: Tab, on: boolean) =>
+    void configureSync({ [`${k}Enabled`]: on }).then(() => {
+      if (on) void runSyncNow(k === "cloud" && relay ? { cloudRelayUrl: relay } : undefined);
+    });
+  const syncAll = () => void runSyncNow();
 
-  const chooseBackend = (next: SyncBackend) => {
-    setSelected(next);
-    if (next === "off" && activeBackend !== "off") {
-      void runSyncNow({ backend: "off" });
-    }
+  const badge = (id: Tab) => {
+    if (enabled(id)) return { text: t("已开启"), on: true };
+    if (id === "icloud" && icloud && !icloud.available) return { text: t("不可用"), on: false };
+    if (id === "cloud" && paired) return { text: t("已配对"), on: false };
+    return { text: t("未开启"), on: false };
   };
 
-  const handleCopyCode = async (text: string) => {
+  const copyCode = async (code: string) => {
     try {
-      await api.clipboardWrite(text);
+      await api.clipboardWrite(code);
       setCopied(true);
-      notify(t("已复制恢复码"));
-      window.setTimeout(() => setCopied(false), 1800);
+      notify(t("同步口令已复制，请妥善保管"));
+      window.setTimeout(() => setCopied(false), 1600);
     } catch {
       notify(t("复制失败"));
     }
   };
 
-  const handleLeaveCloud = async () => {
+  const leaveCloud = async () => {
     const ok = await ask({
-      title: t("退出同步空间"),
-      message: t("退出当前加密同步空间？本地订阅、笔记与生词本都会保留，但本机将不再与该空间同步。"),
-      ok: t("退出空间"),
+      title: t("退出此设备的云同步？"),
+      message: t("仅从本机移除配对口令，云端和其他设备的数据保持不变。之后可通过扫码或重新输入口令恢复。"),
+      ok: t("退出"),
       danger: true,
     });
     if (!ok) return;
     await leaveCloudSyncSpace();
-    setSelected("off");
+    notify(t("已退出此设备的云同步"));
   };
 
-  const options: { id: SyncBackend; label: string; desc: string; Icon: typeof Cloud; disabled?: boolean }[] = [
-    { id: "off", label: t("仅本机"), desc: t("关闭跨设备同步"), Icon: CloudOff },
-    {
-      id: "icloud",
-      label: t("iCloud 云盘"),
-      desc: IS_MAC ? t("通过系统 iCloud Drive 同步") : t("仅限 macOS"),
-      Icon: HardDrive,
-      disabled: !IS_MAC,
-    },
-    { id: "webdav", label: "WebDAV", desc: t("坚果云 / Nextcloud / 自建网盘"), Icon: Server },
-    { id: "cloud", label: t("加密云同步"), desc: t("免注册端到端加密，扫码配对"), Icon: ShieldCheck },
+  const wipeCloud = async () => {
+    const ok = await ask({
+      title: t("清空云端同步数据？"),
+      message: t("将删除云端保存的加密同步数据，并清除本机的配对口令；其他设备再同步时只会上传它们自己的数据。本机已有的节目与笔记不会被删除。"),
+      ok: t("清空并退出"),
+      danger: true,
+    });
+    if (ok) await wipeCloudSyncSpace();
+  };
+
+  /* ── 同步什么：五个开关，所有同步方式共用 ── */
+  const opt = (k: keyof SyncOptions, fallback: boolean) => status?.[k] ?? fallback;
+  const optRow = (k: keyof SyncOptions, label: string, fallback: boolean, disabled = false) => (
+    <label className="check">
+      <input type="checkbox" checked={opt(k, fallback)} disabled={disabled} onChange={(e) => void setSyncOptions({ [k]: e.target.checked })} />{" "}
+      {label}
+    </label>
+  );
+
+  const cards: { id: Tab; title: string; note: string; Icon: typeof Cloud }[] = [
+    { id: "cloud", title: t("云同步"), note: t("免注册 · 端到端加密 · 扫码跨设备互通"), Icon: QrCode },
+    { id: "icloud", title: t("iCloud 云盘"), note: IS_MAC ? t("适合 Mac 与 iPhone / iPad") : t("仅限 macOS"), Icon: Cloud },
+    { id: "webdav", title: "WebDAV", note: t("坚果云、Nextcloud 等，自备网盘"), Icon: Globe },
   ];
 
+  /* ── 上次同步 / 告警 / 错误：每个面板底部共用 ── */
   const syncError = error || status?.lastError || null;
+  const summary = (
+    <>
+      {status?.lastSyncAt ? (
+        <p className="sync-status-line muted small">
+          <Check size={12} /> {t("上次同步")}：{formatSyncTime(status.lastSyncAt)}
+          {lastReport && !lastReport.note
+            ? ` · ${t("拉取 {shows} 节目 / 合并 {progress} 进度 / {notes} 笔记 / {words} 生词", {
+                shows: lastReport.pulledShows,
+                progress: lastReport.mergedProgress,
+                notes: lastReport.mergedNotes,
+                words: lastReport.mergedWords,
+              })}`
+            : ""}
+        </p>
+      ) : null}
+      {lastReport?.note && <p className="sync-status-line small sync-warn">{lastReport.note}</p>}
+      {syncError && <p className="sync-status-line error-text small">{syncError}</p>}
+    </>
+  );
+  const syncBtn = (onClick: () => void, disabled = false) => (
+    <button type="button" className="btn sm primary" disabled={syncing || disabled} onClick={onClick}>
+      {syncing ? <Loader2 size={13} className="spin" /> : <RefreshCw size={13} />} {t("立即同步")}
+    </button>
+  );
 
   return (
-    <div className="sync-settings">
-      <section className="setup-block">
+    <div className="sync-box sync-standalone">
+      <div className="sync-head">
         <p className="setup-title">{t("跨设备同步")}</p>
         <p className="muted small">
           {t("同步订阅节目、收听进度、个人笔记、收藏、待播队列、生词本与基础偏好；API Key、登录凭证与本地媒体缓存永不上传。")}
         </p>
-        <div className="sync-backends">
-          {options.map(({ id, label, desc, Icon, disabled }) => (
-            <button
-              key={id}
-              type="button"
-              disabled={disabled}
-              className={`sync-backend-card ${selected === id ? "on" : ""} ${activeBackend === id && id !== "off" ? "active-live" : ""}`}
-              onClick={() => chooseBackend(id)}
-            >
-              <div className="sync-backend-head">
-                <Icon size={16} aria-hidden />
-                <span>{label}</span>
-                {activeBackend === id && id !== "off" && (
-                  <span className="sync-badge">{t("已启用")}</span>
-                )}
-              </div>
-              <p className="muted small">{desc}</p>
-            </button>
-          ))}
-        </div>
-      </section>
+      </div>
 
-      {selected === "icloud" && (
-        <section className="setup-block">
-          <p className="setup-title">{t("iCloud 云盘（macOS）")}</p>
-          {icloud?.available ? (
-            <div className="sync-info-box">
-              <p className="small">
-                <Check size={14} className="inline-icon" /> {t("已检测到 iCloud 云盘")}
-                {icloud.hasRemote ? ` · ${t("发现云端备份")}` : ""}
-              </p>
-              {icloud.path && <p className="muted small mono sync-path">{icloud.path}</p>}
-              {icloud.placeholderPending && (
-                <p className="small sync-warn">
-                  {t("检测到 iCloud 正在下载云端快照占位文件，请稍候片刻再同步；空库保护会阻止本地空库覆盖云端数据。")}
+      <div className="engine-switch sync-cards">
+        {cards.map(({ id, title, note, Icon }) => {
+          const b = badge(id);
+          return (
+            <button key={id} type="button" className={`engine ${tab === id ? "on" : ""}`} onClick={() => setTab(id)}>
+              <Icon size={18} />
+              <div>
+                <p className="sync-card-title">
+                  <span>{title}</span>
+                  <span className={`sync-badge ${b.on ? "on" : ""}`}>{b.text}</span>
                 </p>
-              )}
-            </div>
-          ) : (
+                <p className="muted small">{note}</p>
+              </div>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* ══ 云同步 ══ */}
+      {tab === "cloud" &&
+        (!paired ? (
+          <div className="provider-form">
             <p className="muted small">
-              {loading
-                ? t("正在检测 iCloud 云盘…")
-                : t("未检测到 iCloud Drive 目录。请先在系统设置中登录 Apple 账户并开启「iCloud 云盘」。")}
+              <ShieldCheck size={13} className="inline-ico" />{" "}
+              {t("无需注册账号。开启后在本机生成一把加密口令，数据经 AES-256-GCM 加密后才上传，中继服务器只存密文；其他设备扫码或粘贴口令即可加入。")}
             </p>
-          )}
-          <p className="muted small">
-            {t("内置新设备空库保护：当本机尚未订阅节目而云端已有数据时，只拉取恢复，绝不反向清空云端备份。")}
-          </p>
-          <div className="row-actions">
-            <button
-              type="button"
-              className="btn primary sm"
-              disabled={syncing || !icloud?.available}
-              onClick={() => void runSyncNow({ backend: "icloud" })}
-            >
-              {syncing ? <Loader2 size={14} className="spin" /> : <RefreshCw size={14} />}
-              {activeBackend === "icloud" ? t("立即同步") : t("启用并立即同步")}
-            </button>
-            <button
-              type="button"
-              className="btn sm"
-              disabled={loading || syncing}
-              onClick={() => void refreshSync()}
-            >
-              {t("重新检测")}
-            </button>
+            <div className="row-actions">
+              <button
+                type="button"
+                className="btn sm primary"
+                disabled={syncing}
+                onClick={() =>
+                  void createCloudSyncSpace(relayUrl).then((info) => {
+                    if (info) void runSyncNow({ cloudEnabled: true, cloudRelayUrl: relay });
+                  })
+                }
+              >
+                {syncing ? <Loader2 size={13} className="spin" /> : <QrCode size={13} />} {t("开启云同步（生成配对码）")}
+              </button>
+            </div>
+            <div className="sync-join-box">
+              <p className="small">{t("已在另一台设备开启云同步？粘贴同步口令或配对链接加入")}</p>
+              <div className="sync-join-row">
+                <input
+                  {...NO_AUTO}
+                  value={joinInput}
+                  onChange={(e) => setJoinInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && joinInput.trim())
+                      void joinCloudSyncSpace(joinInput.trim(), relayUrl).then((info) => info && setJoinInput(""));
+                  }}
+                  placeholder={t("粘贴 SP1-… 同步口令或配对链接")}
+                />
+                <button
+                  type="button"
+                  className="btn sm"
+                  disabled={syncing || !joinInput.trim()}
+                  onClick={() => void joinCloudSyncSpace(joinInput.trim(), relayUrl).then((info) => info && setJoinInput(""))}
+                >
+                  {t("加入并同步")}
+                </button>
+              </div>
+            </div>
+            <RelayField show={showRelay} onToggle={() => setShowRelay(!showRelay)} value={relayUrl} onValue={setRelayUrl} />
+            {summary}
           </div>
-        </section>
-      )}
-
-      {selected === "webdav" && (
-        <section className="setup-block">
-          <p className="setup-title">{t("WebDAV 网盘")}</p>
-          <label>
-            <span>{t("服务器目录地址")}</span>
-            <input
-              {...NO_AUTO}
-              value={webdavUrl}
-              onChange={(e) => setWebdavUrl(e.target.value)}
-              placeholder="https://dav.jianguoyun.com/dav/Subpodcast"
-            />
-          </label>
-          <label>
-            <span>{t("用户名")}</span>
-            <input
-              {...NO_AUTO}
-              value={webdavUser}
-              onChange={(e) => setWebdavUser(e.target.value)}
-              placeholder={t("网盘账号或邮箱")}
-            />
-          </label>
-          <label>
-            <span>{t("应用密码")}</span>
-            <input
-              {...NO_AUTO}
-              type="password"
-              value={webdavPassword}
-              onChange={(e) => setWebdavPassword(e.target.value)}
-              placeholder={
-                status?.hasWebdavPassword
-                  ? t("已保存在钥匙串，留空保持不变")
-                  : t("填入应用专用密码（仅存本机钥匙串）")
-              }
-            />
-          </label>
-          {testMessage && (
-            <p className="small sync-ok">
-              <Check size={14} className="inline-icon" /> {testMessage}
-            </p>
-          )}
-          <div className="row-actions">
-            <button
-              type="button"
-              className="btn sm"
-              disabled={testing || syncing || !webdavUrl.trim()}
-              onClick={() => void testWebdavConnection(webdavUrl, webdavUser, webdavPassword)}
-            >
-              {testing ? <Loader2 size={14} className="spin" /> : <Server size={14} />}
-              {t("测试连接")}
-            </button>
-            <button
-              type="button"
-              className="btn primary sm"
-              disabled={syncing || !webdavUrl.trim()}
-              onClick={() => {
-                const pw = webdavPassword.trim();
-                void runSyncNow({
-                  backend: "webdav",
-                  webdavUrl: webdavUrl.trim(),
-                  webdavUser: webdavUser.trim(),
-                  ...(pw ? { webdavPassword: pw } : {}),
-                }).then((rep) => {
-                  if (rep) setWebdavPassword("");
-                });
-              }}
-            >
-              {syncing ? <Loader2 size={14} className="spin" /> : <RefreshCw size={14} />}
-              {t("保存并同步")}
-            </button>
-          </div>
-        </section>
-      )}
-
-      {selected === "cloud" && (
-        <section className="setup-block">
-          <div className="sync-section-head">
-            <p className="setup-title">{t("零注册端到端加密云同步")}</p>
-            <button
-              type="button"
-              className="btn ghost sm"
-              onClick={() => setShowRelay((v) => !v)}
-            >
-              {showRelay ? t("隐藏中继地址") : t("自定义中继服务器")}
-            </button>
-          </div>
-          <p className="muted small">
-            {t("所有数据在本机经 AES-256-GCM 加密后再上传，中继服务器只保存密文，无需邮箱或账号。")}
-          </p>
-
-          {showRelay && (
-            <label>
-              <span>{t("同步中继服务器地址")}</span>
+        ) : (
+          <div className="provider-form">
+            <label className="check">
               <input
-                {...NO_AUTO}
-                value={relayUrl}
-                onChange={(e) => setRelayUrl(e.target.value)}
-                placeholder="https://sync.subpodcast.app"
-              />
+                type="checkbox"
+                checked={enabled("cloud")}
+                onChange={(e) => toggle("cloud", e.target.checked)}
+              />{" "}
+              {t("开启端到端加密云同步")}
             </label>
-          )}
-
-          {status?.cloudPaired ? (
-            <div className="sync-paired-card">
-              <div className="sync-paired-meta">
-                <span className="sync-badge">{t("已配对")}</span>
-                {status.spaceId && (
-                  <span className="muted small mono">
-                    {t("空间")} #{status.spaceId.slice(0, 12)}
-                  </span>
-                )}
-                <span className="muted small">{status.cloudRelayUrl}</span>
-              </div>
-
-              {cloudInfo ? (
-                <div className="sync-qr-panel">
+            {cloudInfo ? (
+              <div className="sync-cloud-pair">
+                <div className="sync-qr-wrap">
                   <QrCodeSvg value={cloudInfo.pairingUri} />
-                  <div className="sync-qr-details">
-                    <p className="small">
-                      <strong>{t("配对恢复码")}</strong>
-                    </p>
-                    <code className="sync-code-box">{cloudInfo.code}</code>
-                    <p className="muted small">
-                      {t("在另一台设备选择「加入已有空间」，粘贴上方恢复码或扫描二维码即可同步。恢复码即加密主密钥，请勿泄露。")}
-                    </p>
-                    <div className="row-actions">
-                      <button
-                        type="button"
-                        className="btn sm"
-                        onClick={() => void handleCopyCode(cloudInfo.code)}
-                      >
-                        {copied ? <Check size={14} /> : <Copy size={14} />}
-                        {copied ? t("已复制") : t("复制恢复码")}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn ghost sm"
-                        onClick={() => hideCloudSyncInfo()}
-                      >
-                        <EyeOff size={14} /> {t("收起")}
-                      </button>
-                    </div>
+                  <span className="small muted">{t("其他设备扫码加入")}</span>
+                </div>
+                <div className="sync-code-box">
+                  <p className="small">{t("同步口令（相当于你的加密同步密码）")}</p>
+                  <code className="sync-code-val num">{showCode ? cloudInfo.code : maskCode(cloudInfo.code)}</code>
+                  <div className="row-actions">
+                    <button type="button" className="btn sm ghost" onClick={() => setShowCode((v) => !v)}>
+                      {showCode ? <EyeOff size={13} /> : <Eye size={13} />} {showCode ? t("隐藏") : t("显示")}
+                    </button>
+                    <button type="button" className="btn sm" onClick={() => void copyCode(cloudInfo.code)}>
+                      {copied ? <Check size={13} /> : <Copy size={13} />} {copied ? t("已复制") : t("复制口令")}
+                    </button>
+                    <button type="button" className="btn sm ghost" onClick={() => hideCloudSyncInfo()}>
+                      {t("收起")}
+                    </button>
                   </div>
+                  <p className="muted small">{t("口令即加密主密钥，丢失后无法找回旧的云端密文，请妥善保存，不要发给别人。")}</p>
                 </div>
-              ) : (
-                <div className="row-actions">
-                  <button
-                    type="button"
-                    className="btn sm"
-                    onClick={() => void loadCloudSyncInfo()}
-                  >
-                    <QrCode size={14} /> {t("显示配对二维码与恢复码")}
-                  </button>
-                </div>
-              )}
-
-              <div className="row-actions sync-paired-actions">
-                <button
-                  type="button"
-                  className="btn primary sm"
-                  disabled={syncing}
-                  onClick={() =>
-                    void runSyncNow({
-                      backend: "cloud",
-                      cloudRelayUrl: relayUrl.trim() || undefined,
-                    })
-                  }
-                >
-                  {syncing ? <Loader2 size={14} className="spin" /> : <RefreshCw size={14} />}
-                  {t("立即同步")}
-                </button>
-                <button
-                  type="button"
-                  className="btn ghost sm"
-                  disabled={syncing}
-                  onClick={() => void handleLeaveCloud()}
-                >
-                  <LogOut size={14} /> {t("退出空间")}
+              </div>
+            ) : (
+              <div className="row-actions">
+                <button type="button" className="btn sm" onClick={() => void loadCloudSyncInfo()}>
+                  <QrCode size={13} /> {t("显示配对二维码与同步口令")}
                 </button>
               </div>
+            )}
+            {summary}
+            <div className="row-actions">
+              {syncBtn(syncAll)}
+              <button type="button" className="btn sm ghost" disabled={syncing} onClick={() => void leaveCloud()}>
+                <LogOut size={13} /> {t("退出此设备")}
+              </button>
+              <button type="button" className="btn sm ghost" disabled={syncing} onClick={() => void wipeCloud()}>
+                <Trash2 size={13} /> {t("清空云端数据")}
+              </button>
             </div>
-          ) : (
-            <div className="sync-unpaired-grid">
-              <div className="sync-card">
-                <p className="small">
-                  <strong>{t("首次使用？新建同步空间")}</strong>
-                </p>
-                <p className="muted small">
-                  {t("在本机生成随机 160-bit 加密恢复码与配对二维码，随后把当前设备数据加密上传。")}
-                </p>
-                <button
-                  type="button"
-                  className="btn primary sm"
-                  disabled={syncing}
-                  onClick={() =>
-                    void createCloudSyncSpace(relayUrl).then((info) => {
-                      if (info) void runSyncNow({ backend: "cloud", cloudRelayUrl: relayUrl.trim() || undefined });
-                    })
-                  }
-                >
-                  {syncing ? <Loader2 size={14} className="spin" /> : <KeyRound size={14} />}
-                  {t("创建新的同步空间")}
-                </button>
-              </div>
+          </div>
+        ))}
 
-              <div className="sync-card">
-                <p className="small">
-                  <strong>{t("已有其他设备？加入空间")}</strong>
-                </p>
-                <p className="muted small">
-                  {t("粘贴另一台设备的恢复码（SP1-…）或二维码链接，立即拉取并合并。")}
-                </p>
-                <div className="key-row">
-                  <input
-                    {...NO_AUTO}
-                    value={joinInput}
-                    onChange={(e) => setJoinInput(e.target.value)}
-                    placeholder="SP1-XXXX-XXXX-XXXX-…"
-                  />
-                  <button
-                    type="button"
-                    className="btn sm"
-                    disabled={syncing || !joinInput.trim()}
-                    onClick={() =>
-                      void joinCloudSyncSpace(joinInput.trim(), relayUrl).then((info) => {
-                        if (info) setJoinInput("");
-                      })
-                    }
-                  >
-                    {syncing ? <Loader2 size={14} className="spin" /> : <Eye size={14} />}
-                    {t("加入")}
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
-        </section>
+      {/* ══ iCloud ══ */}
+      {tab === "icloud" && (
+        <IcloudPanel
+          status={status}
+          icloud={icloud}
+          loading={loading}
+          syncing={syncing}
+          onToggle={(on) => toggle("icloud", on)}
+          onSync={syncAll}
+          summary={summary}
+        />
       )}
 
-      {(status?.lastSyncAt || lastReport || syncError) && (
-        <section className="setup-block sync-status-strip">
-          {status?.lastSyncAt ? (
-            <p className="muted small">
-              {t("上次同步")}：{formatSyncTime(status.lastSyncAt)}
-              {lastReport && !lastReport.note && (
-                <>
-                  {" · "}
-                  {t("拉取 {shows} 节目 / 合并 {progress} 进度 / {notes} 笔记 / {words} 生词", {
-                    shows: lastReport.pulledShows,
-                    progress: lastReport.mergedProgress,
-                    notes: lastReport.mergedNotes,
-                    words: lastReport.mergedWords,
-                  })}
-                </>
-              )}
-            </p>
-          ) : null}
-          {lastReport?.note && <p className="small sync-warn">{lastReport.note}</p>}
-          {syncError && <p className="small sync-err">{syncError}</p>}
-        </section>
+      {/* ══ WebDAV ══ */}
+      {tab === "webdav" && (
+        <WebdavPanel
+          status={status}
+          syncing={syncing}
+          testing={testing}
+          testMessage={testMessage}
+          onToggle={(on) => toggle("webdav", on)}
+          onSync={syncAll}
+          summary={summary}
+        />
       )}
+
+      <div className="sync-shared-opts">
+        {optRow("syncProgress", t("同时同步播放进度与已听状态"), true)}
+        {optRow("syncContent", t("同时同步导读、精读与问答"), true)}
+        {optRow("syncAiConfig", t("同时同步 AI 模型配置（各功能服务商与模型，不含 API Key）"), false)}
+        {optRow("syncApiKeys", t("同时同步 API Key（云同步端到端加密；iCloud、WebDAV 里以明文存放）"), false, !opt("syncAiConfig", false))}
+        {optRow("autoSync", t("启动、切回窗口或每 10 分钟自动同步"), true)}
+      </div>
+    </div>
+  );
+}
+
+/** 自定义中继服务器：默认收起，给自建中继的人用。 */
+function RelayField({ show, onToggle, value, onValue }: { show: boolean; onToggle: () => void; value: string; onValue: (v: string) => void }) {
+  const t = useT();
+  return (
+    <>
+      <div className="row-actions">
+        <span className="spacer" />
+        <button type="button" className="adv-toggle" aria-expanded={show} onClick={onToggle}>
+          <ChevronDown size={12} className={show ? "flip" : ""} /> {t("自定义中继服务器")}
+        </button>
+      </div>
+      {show && (
+        <div className="adv-body">
+          <label>
+            <span>{t("同步中继服务器地址")}</span>
+            <input {...NO_AUTO} value={value} onChange={(e) => onValue(e.target.value)} placeholder={DEFAULT_RELAY} />
+          </label>
+        </div>
+      )}
+    </>
+  );
+}
+
+/* ══════════════════════════════════════════════════════════════
+ * iCloud：开关 + 同步目录（默认 iCloud 云盘里的专属目录，可自选）
+ * ══════════════════════════════════════════════════════════════ */
+function IcloudPanel({
+  status,
+  icloud,
+  loading,
+  syncing,
+  onToggle,
+  onSync,
+  summary,
+}: {
+  status: SyncStatus | null;
+  icloud: IcloudCheck | null;
+  loading: boolean;
+  syncing: boolean;
+  onToggle: (on: boolean) => void;
+  onSync: () => void;
+  summary: React.ReactNode;
+}) {
+  const t = useT();
+  const notify = useStore((s) => s.notify);
+  const on = !!status?.icloudEnabled;
+  const custom = status?.icloudDir?.trim() ?? "";
+  const pickDir = async () => {
+    try {
+      const { open } = await import("@tauri-apps/plugin-dialog");
+      const dir = await open({ directory: true, multiple: false, defaultPath: icloud?.path ?? undefined });
+      if (typeof dir === "string" && dir) await configureSync({ icloudDir: dir });
+    } catch (e) {
+      notify(errText(e));
+    }
+  };
+  return (
+    <div className="provider-form">
+      <label className="check">
+        <input type="checkbox" checked={on} disabled={!icloud?.available && !on} onChange={(e) => onToggle(e.target.checked)} />{" "}
+        {t("开启 iCloud 云盘同步")}
+      </label>
+      {icloud?.hasRemote && <p className="muted small">{t("已发现云端同步数据，开启开关或点击「立即同步」即可恢复全部订阅与记录。")}</p>}
+      {icloud?.placeholderPending && (
+        <p className="small sync-warn">{t("iCloud 正在下载云端快照，请稍候再同步；空库保护会阻止本机空库覆盖云端数据。")}</p>
+      )}
+      {!icloud?.available && !loading && !custom && (
+        <p className="muted small">{t("未检测到 iCloud Drive 目录。请先在系统设置中登录 Apple 账户并开启「iCloud 云盘」。")}</p>
+      )}
+      <div className="sync-path-row">
+        <div className="sync-path-text">
+          <p className="small">{t("同步目录")}</p>
+          <p className="muted small clamp1" title={icloud?.path ?? undefined}>
+            {custom || icloud?.path || t("iCloud 云盘里的专属目录（Subpodcast Sync）")}
+          </p>
+        </div>
+        <button type="button" className="btn sm" onClick={() => void pickDir()}>
+          <FolderOpen size={13} /> {t("选择文件夹")}
+        </button>
+        {icloud?.path && (
+          <button type="button" className="btn ghost sm" onClick={() => void api.revealFile(icloud.path!).catch((e) => notify(errText(e)))}>
+            {t("打开")}
+          </button>
+        )}
+        {custom && (
+          <button type="button" className="btn ghost sm" onClick={() => void configureSync({ icloudDir: "" })}>
+            {t("恢复默认")}
+          </button>
+        )}
+      </div>
+      <p className="muted small">{t("内置新设备空库保护：本机还没订阅节目而云端已有数据时，只拉取恢复，绝不反向清空云端。")}</p>
+      {summary}
+      <div className="row-actions">
+        <button type="button" className="btn sm primary" disabled={syncing || !on} onClick={onSync}>
+          {syncing ? <Loader2 size={13} className="spin" /> : <RefreshCw size={13} />} {t("立即同步")}
+        </button>
+        <button type="button" className="btn sm ghost" disabled={loading || syncing} onClick={() => void refreshSync()}>
+          {t("重新检测")}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/* ══════════════════════════════════════════════════════════════
+ * WebDAV：开关 + 预设 + 地址 / 目录 / 用户名（失焦即存）+ 已存态密码
+ * ══════════════════════════════════════════════════════════════ */
+function WebdavPanel({
+  status,
+  syncing,
+  testing,
+  testMessage,
+  onToggle,
+  onSync,
+  summary,
+}: {
+  status: SyncStatus | null;
+  syncing: boolean;
+  testing: boolean;
+  testMessage: string | null;
+  onToggle: (on: boolean) => void;
+  onSync: () => void;
+  summary: React.ReactNode;
+}) {
+  const t = useT();
+  const [url, setUrl] = useState(status?.webdavUrl ?? "");
+  const [path, setPath] = useState(status?.webdavPath ?? "");
+  const [user, setUser] = useState(status?.webdavUser ?? "");
+  const [password, setPassword] = useState("");
+  const [hasPass, setHasPass] = useState(!!status?.hasWebdavPassword);
+  useEffect(() => {
+    void api.hasApiKey(WEBDAV_ACCOUNT).then(setHasPass).catch(() => setHasPass(false));
+  }, []);
+  const on = !!status?.webdavEnabled;
+  const full = () => {
+    const base = url.trim().replace(/\/+$/, "");
+    const dir = path.trim().replace(/^\/+|\/+$/g, "");
+    return dir ? `${base}/${dir}` : base;
+  };
+  const save = (patch: Parameters<typeof configureSync>[0]) => void configureSync(patch);
+  const savePass = async () => {
+    await api.setApiKey(WEBDAV_ACCOUNT, password.trim());
+    setHasPass(!!password.trim());
+    setPassword("");
+  };
+  return (
+    <div className="provider-form">
+      <label className="check">
+        <input type="checkbox" checked={on} disabled={!on && !url.trim()} onChange={(e) => onToggle(e.target.checked)} />{" "}
+        {t("开启 WebDAV 同步")}
+      </label>
+      <div className="model-chips">
+        {WEBDAV_PRESETS.map((p) => (
+          <button
+            key={p.id}
+            type="button"
+            className={`chip sm ${url.trim() === p.url ? "on" : ""}`}
+            onClick={() => {
+              setUrl(p.url);
+              save({ webdavUrl: p.url });
+            }}
+          >
+            {p.id === "jianguoyun" ? t("坚果云") : p.label}
+          </button>
+        ))}
+      </div>
+      {url.toLowerCase().includes("jianguoyun.com") && (
+        <p className="muted small">{t("坚果云请在网页端「账户信息 › 安全选项」生成第三方应用密码，不要填登录密码。")}</p>
+      )}
+      <label>
+        <span>{t("服务器地址")}</span>
+        <input {...NO_AUTO} value={url} onChange={(e) => setUrl(e.target.value)} onBlur={() => save({ webdavUrl: url.trim() })} placeholder="https://dav.jianguoyun.com/dav/" />
+      </label>
+      <label>
+        <span>{t("同步目录")}</span>
+        <input {...NO_AUTO} value={path} onChange={(e) => setPath(e.target.value)} onBlur={() => save({ webdavPath: path.trim() })} placeholder="/Subpodcast" />
+      </label>
+      <label>
+        <span>{t("用户名")}</span>
+        <input {...NO_AUTO} value={user} onChange={(e) => setUser(e.target.value)} onBlur={() => save({ webdavUser: user.trim() })} placeholder={t("邮箱或账号")} />
+      </label>
+      <div className="field">
+        <span>{t("密码")}</span>
+        <KeyRow
+          has={hasPass}
+          value={password}
+          onValue={setPassword}
+          placeholder={t("输入密码或应用密码")}
+          onSave={savePass}
+          onDelete={async () => {
+            await api.setApiKey(WEBDAV_ACCOUNT, "");
+            setHasPass(false);
+          }}
+        />
+      </div>
+      {summary}
+      <div className="row-actions">
+        <button
+          type="button"
+          className="btn sm"
+          disabled={testing || syncing || !url.trim()}
+          onClick={() => void testWebdavConnection(full(), user.trim(), password.trim() || undefined)}
+        >
+          {testing && <Loader2 size={13} className="spin" />} {t("测试连接")}
+        </button>
+        <button
+          type="button"
+          className="btn sm primary"
+          disabled={syncing || !on}
+          onClick={async () => {
+            if (password.trim()) await savePass();
+            await configureSync({ webdavUrl: url.trim(), webdavPath: path.trim(), webdavUser: user.trim() });
+            onSync();
+          }}
+        >
+          {syncing ? <Loader2 size={13} className="spin" /> : <RefreshCw size={13} />} {t("立即同步")}
+        </button>
+        {testMessage && <span className="ok-text small">{testMessage}</span>}
+      </div>
     </div>
   );
 }

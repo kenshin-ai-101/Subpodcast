@@ -7,7 +7,7 @@
 import { api } from "./api";
 import { tNow } from "./i18n";
 import { llmReady } from "./jobs";
-import { resolveChatModel } from "./modelResolve";
+import { resolveTaskModel, resolveTaskProvider } from "./modelResolve";
 import { useStore } from "../store";
 
 export interface SubtitleEditSnapshot {
@@ -103,13 +103,13 @@ export async function aiPolishClipSubtitles(opts: {
   signal?: AbortSignal;
 }): Promise<{ origPatch: Record<number, string>; zhPatch: Record<number, string> }> {
   if (!opts.lines.length) return { origPatch: {}, zhPatch: {} };
-  const ready = await llmReady("chat");
+  const ready = await llmReady("default");
   const settings = useStore.getState().settings;
-  const provider = settings.providers[settings.chatProvider];
+  const provider = resolveTaskProvider(settings, "default");
   if (!ready || !provider) {
     throw Object.assign(new Error(tNow("请先在设置里连接 AI 模型")), { setup: true });
   }
-  const model = resolveChatModel(settings, provider);
+  const model = resolveTaskModel(settings, "default", provider);
   if (!model) {
     throw Object.assign(new Error(tNow("请先在设置里连接 AI 模型")), { setup: true });
   }

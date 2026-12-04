@@ -1,7 +1,7 @@
 /**
  * [INPUT]: db、feeds、net、secrets、ring（AES-256-GCM + SystemRandom）、sha2、flate2
- * [OUTPUT]: 两层跨设备同步引擎（iCloud Drive 含空库保护 / WebDAV / 零注册 E2EE 云同步 + 二维码配对）
- * [POS]: 为 Settings › 同步提供 8 个 Tauri 命令；密钥永不进 SQLite 或日志，仅存 secrets.rs
+ * [OUTPUT]: 两层跨设备同步引擎（iCloud Drive 含空库保护 / WebDAV / 零注册 E2EE 云同步 + 二维码配对）；同步内容开关 set_options（进度 / 单集内容 / AI 配置 / API Key / 自动同步）与 cloud_wipe
+ * [POS]: 为 Settings › 同步提供 10 个 Tauri 命令；密钥永不进 SQLite 或日志，仅存 secrets.rs
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 use anyhow::{anyhow, bail, Context, Result};
@@ -54,6 +54,44 @@ pub struct SyncConfig {
     pub last_sync_at: i64,
     #[serde(default)]
     pub last_error: Option<String>,
+    /* ── 三种同步方式各自开关，可同时开启（旧版 backend 单选会迁移过来）── */
+    #[serde(default)]
+    pub cloud_enabled: bool,
+    #[serde(default)]
+    pub icloud_enabled: bool,
+    #[serde(default)]
+    pub webdav_enabled: bool,
+    /// WebDAV 服务器上的同步目录（拼在地址后面）；空 = 地址本身
+    #[serde(default)]
+    pub webdav_path: String,
+    /// 自选的 iCloud 同步文件夹；空 = iCloud 云盘里的默认目录
+    #[serde(default)]
+    pub icloud_dir: String,
+    /* ── 同步内容开关（与参考端一致）── */
+    /// 播放进度与已听状态
+    #[serde(default = "yes")]
+    pub sync_progress: bool,
+    /// 每集的导读 / 精读 / 问答 / 金句 / 章节
+    #[serde(default = "yes")]
+    pub sync_content: bool,
+    /// AI 模型配置（服务商地址与各功能模型，不含 Key）
+    #[serde(default)]
+    pub sync_ai_config: bool,
+    /// API Key：云同步端到端加密；iCloud / WebDAV 以明文存放
+    #[serde(default)]
+    pub sync_api_keys: bool,
+    /// 启动、切回窗口或内容变更时自动同步
+    #[serde(default = "yes")]
+    pub auto_sync: bool,
+    /// 本机 AI 配置的指纹与最后变更时间：判断谁的配置更新
+    #[serde(default)]
+    pub ai_config_sig: String,
+    #[serde(default)]
+    pub ai_config_at: i64,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn default_off() -> String {
@@ -69,6 +107,18 @@ impl Default for SyncConfig {
             cloud_relay_url: String::new(),
             last_sync_at: 0,
             last_error: None,
+            cloud_enabled: false,
+            icloud_enabled: false,
+            webdav_enabled: false,
+            webdav_path: String::new(),
+            icloud_dir: String::new(),
+            sync_progress: true,
+            sync_content: true,
+            sync_ai_config: false,
+            sync_api_keys: false,
+            auto_sync: true,
+            ai_config_sig: String::new(),
+            ai_config_at: 0,
         }
     }
 }
@@ -85,6 +135,16 @@ pub struct SyncStatus {
     pub space_id: Option<String>,
     pub last_sync_at: i64,
     pub last_error: Option<String>,
+    pub sync_progress: bool,
+    pub sync_content: bool,
+    pub sync_ai_config: bool,
+    pub sync_api_keys: bool,
+    pub auto_sync: bool,
+    pub cloud_enabled: bool,
+    pub icloud_enabled: bool,
+    pub webdav_enabled: bool,
+    pub webdav_path: String,
+    pub icloud_dir: String,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -119,11 +179,54 @@ pub struct SyncReport {
 }
 
 pub fn load_config(conn: &Connection) -> SyncConfig {
-    crate::db::get_setting(conn, "sync")
-        .ok()
-        .flatten()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    let raw = crate::db::get_setting(conn, "sync").ok().flatten();
+    let mut cfg: SyncConfig = raw.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+    // 旧版只有一个 backend：第一次读到时把它迁成对应的开关
+    let has_flags = raw.as_deref().is_some_and(|s| s.contains("cloudEnabled") || s.contains("icloudEnabled") || s.contains("webdavEnabled"));
+    if !has_flags {
+        match cfg.backend.as_str() {
+            "cloud" => cfg.cloud_enabled = true,
+            "icloud" => cfg.icloud_enabled = true,
+            "webdav" => cfg.webdav_enabled = true,
+            _ => {}
+        }
+    }
+    cfg
+}
+
+/// 开着的同步方式，按「云同步 → iCloud → WebDAV」的顺序跑。
+fn enabled_backends(cfg: &SyncConfig) -> Vec<&'static str> {
+    let mut v = Vec::new();
+    if cfg.cloud_enabled {
+        v.push("cloud");
+    }
+    if cfg.icloud_enabled {
+        v.push("icloud");
+    }
+    if cfg.webdav_enabled {
+        v.push("webdav");
+    }
+    v
+}
+
+/// iCloud 同步目录：自选的优先，否则默认目录。
+pub fn icloud_dir_for(cfg: &SyncConfig) -> Option<PathBuf> {
+    let custom = cfg.icloud_dir.trim();
+    if !custom.is_empty() {
+        return Some(PathBuf::from(custom));
+    }
+    icloud_sync_dir()
+}
+
+/// WebDAV 完整目录地址 = 服务器地址 + 同步目录。
+fn webdav_base(cfg: &SyncConfig) -> String {
+    let url = cfg.webdav_url.trim().trim_end_matches('/');
+    let path = cfg.webdav_path.trim().trim_matches('/');
+    if path.is_empty() {
+        url.to_string()
+    } else {
+        format!("{url}/{path}")
+    }
 }
 
 pub fn save_config(conn: &Connection, cfg: &SyncConfig) -> Result<()> {
@@ -149,6 +252,16 @@ pub fn status(conn: &Connection) -> SyncStatus {
         space_id,
         last_sync_at: cfg.last_sync_at,
         last_error: cfg.last_error,
+        sync_progress: cfg.sync_progress,
+        sync_content: cfg.sync_content,
+        sync_ai_config: cfg.sync_ai_config,
+        sync_api_keys: cfg.sync_api_keys,
+        auto_sync: cfg.auto_sync,
+        cloud_enabled: cfg.cloud_enabled,
+        icloud_enabled: cfg.icloud_enabled,
+        webdav_enabled: cfg.webdav_enabled,
+        webdav_path: cfg.webdav_path,
+        icloud_dir: cfg.icloud_dir,
     }
 }
 
@@ -371,6 +484,7 @@ pub fn cloud_create(conn: &Connection, relay_url: Option<&str>) -> Result<CloudS
     crate::secrets::set_key(KEYCHAIN_CLOUD, &code)?;
     let mut cfg = load_config(conn);
     cfg.backend = "cloud".into();
+    cfg.cloud_enabled = true;
     cfg.cloud_relay_url = relay.clone();
     cfg.last_error = None;
     save_config(conn, &cfg)?;
@@ -399,6 +513,7 @@ pub fn cloud_join(
     crate::secrets::set_key(KEYCHAIN_CLOUD, &code)?;
     let mut cfg = load_config(conn);
     cfg.backend = "cloud".into();
+    cfg.cloud_enabled = true;
     cfg.cloud_relay_url = relay.clone();
     cfg.last_error = None;
     save_config(conn, &cfg)?;
@@ -428,12 +543,67 @@ pub fn cloud_info(conn: &Connection) -> Result<Option<CloudSyncInfo>> {
     }))
 }
 
+/// 清空云端：删掉中继上的加密快照（中继不支持删除时改写成加密空快照），再退出本机配对。
+/// 本机已有的节目与笔记不受影响。
+pub async fn cloud_wipe(db: &Mutex<Connection>) -> Result<()> {
+    let cfg = {
+        let conn = db.lock().map_err(|e| anyhow!("{e}"))?;
+        load_config(&conn)
+    };
+    let raw_code = crate::secrets::get_key(KEYCHAIN_CLOUD)?.ok_or_else(|| anyhow!("尚未创建或加入加密云同步空间"))?;
+    let (master, _) = parse_pairing_input(&raw_code)?;
+    let keys = derive_keys(&master);
+    let relay = effective_relay(&cfg.cloud_relay_url);
+    let url = format!("{relay}/v1/spaces/{}/objects/snapshot.bin", keys.space_id);
+    let resp = crate::net::client()
+        .delete(&url)
+        .bearer_auth(&keys.auth_token)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .context("无法连接加密云同步中继服务")?;
+    let code = resp.status().as_u16();
+    if !(resp.status().is_success() || code == 404) {
+        // 中继不支持删除：用加密空快照覆盖，等同清空
+        let empty = serde_json::to_vec(&SyncSnapshot { updated_at: now_ms(), ..Default::default() })?;
+        let wire = encrypt_envelope(&keys.enc_key, &keys.space_id, "snapshot.bin", &empty)?;
+        let put = crate::net::client()
+            .put(&url)
+            .bearer_auth(&keys.auth_token)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .timeout(Duration::from_secs(20))
+            .body(wire)
+            .send()
+            .await
+            .context("清空云端数据失败")?;
+        if !put.status().is_success() {
+            bail!("清空云端数据失败（HTTP {}）", put.status().as_u16());
+        }
+    }
+    let conn = db.lock().map_err(|e| anyhow!("{e}"))?;
+    cloud_leave(&conn)
+}
+
+/// 同步内容开关（来自设置页）；只改这五项，不动后端与地址。
+pub fn set_options(conn: &Connection, patch: &serde_json::Value) -> Result<SyncConfig> {
+    let mut cfg = load_config(conn);
+    let flag = |k: &str, cur: bool| patch.get(k).and_then(|v| v.as_bool()).unwrap_or(cur);
+    cfg.sync_progress = flag("syncProgress", cfg.sync_progress);
+    cfg.sync_content = flag("syncContent", cfg.sync_content);
+    cfg.sync_ai_config = flag("syncAiConfig", cfg.sync_ai_config);
+    cfg.sync_api_keys = flag("syncApiKeys", cfg.sync_api_keys) && cfg.sync_ai_config;
+    cfg.auto_sync = flag("autoSync", cfg.auto_sync);
+    save_config(conn, &cfg)?;
+    Ok(cfg)
+}
+
 pub fn cloud_leave(conn: &Connection) -> Result<()> {
     let _ = crate::secrets::set_key(KEYCHAIN_CLOUD, "");
     let mut cfg = load_config(conn);
     if cfg.backend == "cloud" {
         cfg.backend = "off".into();
     }
+    cfg.cloud_enabled = false;
     cfg.last_error = None;
     save_config(conn, &cfg)
 }
@@ -457,8 +627,8 @@ pub fn icloud_sync_dir() -> Option<PathBuf> {
     None
 }
 
-pub fn icloud_check() -> IcloudCheck {
-    let Some(dir) = icloud_sync_dir() else {
+pub fn icloud_check(cfg: &SyncConfig) -> IcloudCheck {
+    let Some(dir) = icloud_dir_for(cfg) else {
         return IcloudCheck {
             available: false,
             path: None,
@@ -546,6 +716,8 @@ pub struct SyncProgress {
     pub heard_at: i64,
     pub show_feed: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watched_override: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -563,6 +735,17 @@ pub struct SyncSnapshot {
     pub sync_prefs: serde_json::Value,
     #[serde(default)]
     pub episode_digests: HashMap<String, i64>,
+    /// 稳定单集键（yt:视频 id / guid）→ 内容种类 → 数据
+    #[serde(default)]
+    pub episode_content: HashMap<String, HashMap<String, String>>,
+    /// AI 模型配置（不含 Key）与其最后变更时间
+    #[serde(default)]
+    pub ai_config: serde_json::Value,
+    #[serde(default)]
+    pub ai_config_at: i64,
+    /// 账号 → API Key（仅当开启「同步 API Key」的设备上传）
+    #[serde(default)]
+    pub api_keys: HashMap<String, String>,
 }
 
 impl Default for SyncSnapshot {
@@ -575,8 +758,51 @@ impl Default for SyncSnapshot {
             app_blobs: HashMap::new(),
             sync_prefs: serde_json::json!({}),
             episode_digests: HashMap::new(),
+            episode_content: HashMap::new(),
+            ai_config: serde_json::Value::Null,
+            ai_config_at: 0,
+            api_keys: HashMap::new(),
         }
     }
+}
+
+/// 随同步走的单集内容种类（导读 / AI 精读 / 问答 / 金句 / 章节）。
+const CONTENT_KINDS: [&str; 6] = ["summary", "article", "chat", "chat-archive", "ai-quotes", "ai-chapters"];
+
+/// AI 模型配置里随同步走的字段：服务商（只有地址与模型）、全局默认与各功能槽位、翻译与精修、思考深度。
+const AI_KEYS: [&str; 23] = [
+    "providers", "modelSlots", "defaultProvider", "defaultModel", "chatProvider", "chatModel",
+    "articleProvider", "articleModel", "guideProvider", "guideModel", "chaptersProvider", "chaptersModel",
+    "translateProvider", "translateModel", "translateMode", "translateQuality", "refine", "refineConcurrency",
+    "refineThinking", "refineModel", "reviewModel", "thinkingMode", "asrEngine",
+];
+
+fn pick_ai_config(app: &serde_json::Value) -> serde_json::Value {
+    let mut m = serde_json::Map::new();
+    for k in AI_KEYS {
+        if let Some(v) = app.get(k) {
+            m.insert(k.to_string(), v.clone());
+        }
+    }
+    serde_json::Value::Object(m)
+}
+
+/// 本机可能存有 Key 的账号：各 AI 服务商、云端识别 asr.*、朗读 tts.*。
+fn key_accounts(app: &serde_json::Value) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for (section, prefix) in [("providers", ""), ("cloudAsr", "asr."), ("ttsServices", "tts.")] {
+        if let Some(o) = app.get(section).and_then(|x| x.as_object()) {
+            v.extend(o.keys().map(|k| format!("{prefix}{k}")));
+        }
+    }
+    v
+}
+
+/// 单集的稳定键：YouTube 视频 id，否则 guid，否则本地 id（与进度同一套规则）。
+fn stable_key(id: String, guid: String, vid: Option<String>) -> String {
+    vid.filter(|v| !v.is_empty())
+        .map(|v| format!("yt:{v}"))
+        .unwrap_or_else(|| if !guid.is_empty() { guid } else { id })
 }
 
 /// 判断本机是否为“全新空库”（v0.3.19 恢复保护核心守卫）。
@@ -734,6 +960,33 @@ pub fn merge_snapshots(local: &SyncSnapshot, remote: &SyncSnapshot) -> SyncSnaps
         }
     }
 
+    // 单集内容：按键与种类取并集；同一份两边都有时留更完整（更长）的那份
+    let mut episode_content = remote.episode_content.clone();
+    for (k, kinds) in &local.episode_content {
+        let slot = episode_content.entry(k.clone()).or_default();
+        for (kind, data) in kinds {
+            match slot.get(kind) {
+                Some(cur) if cur.len() > data.len() => {}
+                _ => {
+                    slot.insert(kind.clone(), data.clone());
+                }
+            }
+        }
+    }
+
+    // AI 配置：谁改得晚听谁的
+    let (ai_config, ai_config_at) = if remote.ai_config_at > local.ai_config_at && !remote.ai_config.is_null() {
+        (remote.ai_config.clone(), remote.ai_config_at)
+    } else if !local.ai_config.is_null() {
+        (local.ai_config.clone(), local.ai_config_at)
+    } else {
+        (remote.ai_config.clone(), remote.ai_config_at)
+    };
+
+    // Key：并集，本机已有的为准
+    let mut api_keys = remote.api_keys.clone();
+    api_keys.extend(local.api_keys.iter().map(|(k, v)| (k.clone(), v.clone())));
+
     SyncSnapshot {
         version: 1,
         updated_at: now_ms().max(local.updated_at).max(remote.updated_at),
@@ -742,6 +995,10 @@ pub fn merge_snapshots(local: &SyncSnapshot, remote: &SyncSnapshot) -> SyncSnaps
         app_blobs,
         sync_prefs,
         episode_digests,
+        episode_content,
+        ai_config,
+        ai_config_at,
+        api_keys,
     }
 }
 
@@ -750,7 +1007,7 @@ pub fn should_block_empty_overwrite(local: &SyncSnapshot, remote: Option<&SyncSn
     remote.is_none() && local_is_empty(local) && backend == "icloud"
 }
 
-fn export_local_snapshot(conn: &Connection) -> Result<SyncSnapshot> {
+fn export_local_snapshot(conn: &Connection, cfg: &mut SyncConfig) -> Result<SyncSnapshot> {
     let shows_raw = crate::db::list_shows(conn)?;
     let shows: Vec<SyncShow> = shows_raw
         .into_iter()
@@ -769,11 +1026,11 @@ fn export_local_snapshot(conn: &Connection) -> Result<SyncSnapshot> {
     let mut progress = HashMap::new();
     {
         let mut st = conn.prepare(
-            "SELECT e.id, e.guid, e.video_id, e.progress, e.heard_at, e.title, COALESCE(s.feed_url, '')
+            "SELECT e.id, e.guid, e.video_id, e.progress, e.heard_at, e.title, COALESCE(s.feed_url, ''), e.watched_override
              FROM episodes e LEFT JOIN shows s ON s.id = e.show_id
-             WHERE e.progress > 1.0 OR e.heard_at > 0",
+             WHERE (e.progress > 1.0 OR e.heard_at > 0 OR e.watched_override IS NOT NULL) AND ?1",
         )?;
-        let rows = st.query_map([], |r| {
+        let rows = st.query_map([cfg.sync_progress], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -782,13 +1039,11 @@ fn export_local_snapshot(conn: &Connection) -> Result<SyncSnapshot> {
                 r.get::<_, i64>(4)?,
                 r.get::<_, String>(5)?,
                 r.get::<_, String>(6)?,
+                r.get::<_, Option<String>>(7)?,
             ))
         })?;
-        for (id, guid, vid, prog, heard, title, feed) in rows.flatten() {
-            let key = vid
-                .filter(|v| !v.is_empty())
-                .map(|v| format!("yt:{v}"))
-                .unwrap_or_else(|| if !guid.is_empty() { guid } else { id });
+        for (id, guid, vid, prog, heard, title, feed, watched_override) in rows.flatten() {
+            let key = stable_key(id, guid, vid);
             progress.insert(
                 key,
                 SyncProgress {
@@ -796,6 +1051,7 @@ fn export_local_snapshot(conn: &Connection) -> Result<SyncSnapshot> {
                     heard_at: heard,
                     show_feed: feed,
                     title,
+                    watched_override,
                 },
             );
         }
@@ -835,6 +1091,51 @@ fn export_local_snapshot(conn: &Connection) -> Result<SyncSnapshot> {
         })
         .unwrap_or_else(|| serde_json::json!({}));
 
+    // 单集内容（导读 / 精读 / 问答 / 金句 / 章节）
+    let mut episode_content: HashMap<String, HashMap<String, String>> = HashMap::new();
+    if cfg.sync_content {
+        let mut st = conn.prepare(&format!(
+            "SELECT e.id, e.guid, e.video_id, b.kind, b.data FROM blobs b JOIN episodes e ON e.id = b.episode_id
+             WHERE b.kind IN ({})",
+            CONTENT_KINDS.iter().map(|k| format!("'{k}'")).collect::<Vec<_>>().join(",")
+        ))?;
+        let rows = st.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?))
+        })?;
+        for (id, guid, vid, kind, data) in rows.flatten() {
+            episode_content.entry(stable_key(id, guid, vid)).or_default().insert(kind, data);
+        }
+    }
+
+    // AI 配置：指纹变了就记一次本机变更时间
+    let app = crate::db::get_setting(conn, "app")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .unwrap_or(serde_json::Value::Null);
+    let (ai_config, ai_config_at) = if cfg.sync_ai_config {
+        let ai = pick_ai_config(&app);
+        let sig = hex::encode(sha2::Sha256::digest(ai.to_string().as_bytes()));
+        if sig != cfg.ai_config_sig {
+            cfg.ai_config_sig = sig;
+            cfg.ai_config_at = now_ms();
+        }
+        (ai, cfg.ai_config_at)
+    } else {
+        (serde_json::Value::Null, 0)
+    };
+
+    let mut api_keys = HashMap::new();
+    if cfg.sync_ai_config && cfg.sync_api_keys {
+        for account in key_accounts(&app) {
+            if let Ok(Some(k)) = crate::secrets::get_key(&account) {
+                if !k.trim().is_empty() {
+                    api_keys.insert(account, k);
+                }
+            }
+        }
+    }
+
     Ok(SyncSnapshot {
         version: 1,
         updated_at: now_ms(),
@@ -843,32 +1144,82 @@ fn export_local_snapshot(conn: &Connection) -> Result<SyncSnapshot> {
         app_blobs,
         sync_prefs,
         episode_digests: HashMap::new(),
+        episode_content,
+        ai_config,
+        ai_config_at,
+        api_keys,
     })
 }
 
-fn apply_merged_to_db(conn: &Connection, merged: &SyncSnapshot) -> Result<(usize, usize, usize)> {
+fn apply_merged_to_db(conn: &Connection, merged: &SyncSnapshot, cfg: &mut SyncConfig) -> Result<(usize, usize, usize)> {
     // 1. 合并 _app blobs（notes/favorites/words/queue/research-threads）
     for (kind, data) in &merged.app_blobs {
         crate::db::set_blob(conn, "_app", kind, data)?;
     }
 
-    // 2. 合并单集播放进度（按 video_id 或 guid 匹配）
+    // 2. 合并单集播放进度与已看状态（按 video_id 或 guid 匹配）
     let mut merged_progress = 0usize;
-    for (key, rec) in &merged.progress {
+    for (key, rec) in merged.progress.iter().filter(|_| cfg.sync_progress) {
         let updated = if let Some(vid) = key.strip_prefix("yt:") {
             conn.execute(
-                "UPDATE episodes SET progress=?1, heard_at=?2
-                 WHERE video_id=?3 AND (heard_at < ?2 OR (heard_at = ?2 AND progress < ?1))",
-                rusqlite::params![rec.progress, rec.heard_at, vid],
+                "UPDATE episodes SET progress=?1, heard_at=?2, watched_override=?3
+                 WHERE video_id=?4 AND (heard_at < ?2 OR (heard_at = ?2 AND progress < ?1))",
+                rusqlite::params![rec.progress, rec.heard_at, rec.watched_override, vid],
             )?
         } else {
             conn.execute(
-                "UPDATE episodes SET progress=?1, heard_at=?2
-                 WHERE (guid=?3 OR id=?3) AND (heard_at < ?2 OR (heard_at = ?2 AND progress < ?1))",
-                rusqlite::params![rec.progress, rec.heard_at, key],
+                "UPDATE episodes SET progress=?1, heard_at=?2, watched_override=?3
+                 WHERE (guid=?4 OR id=?4) AND (heard_at < ?2 OR (heard_at = ?2 AND progress < ?1))",
+                rusqlite::params![rec.progress, rec.heard_at, rec.watched_override, key],
             )?
         };
         merged_progress += updated;
+    }
+
+    // 2b. 单集内容：只补本机没有的，绝不覆盖本机已生成的
+    if cfg.sync_content {
+        let mut find = conn.prepare(
+            "SELECT id FROM episodes WHERE (video_id = ?1 AND ?1 <> '') OR guid = ?2 OR id = ?2 LIMIT 1",
+        )?;
+        for (key, kinds) in &merged.episode_content {
+            let (vid, other) = key.strip_prefix("yt:").map_or(("", key.as_str()), |v| (v, ""));
+            let Ok(ep_id) = find.query_row(rusqlite::params![vid, other], |r| r.get::<_, String>(0)) else { continue };
+            for (kind, data) in kinds {
+                if CONTENT_KINDS.contains(&kind.as_str()) && crate::db::get_blob(conn, &ep_id, kind)?.is_none() {
+                    crate::db::set_blob(conn, &ep_id, kind, data)?;
+                }
+            }
+        }
+    }
+
+    // 2c. 远端 AI 配置更新：写进本机设置，并把指纹对齐，免得下次被当成本机变更
+    if cfg.sync_ai_config && merged.ai_config_at > cfg.ai_config_at {
+        if let Some(remote_ai) = merged.ai_config.as_object() {
+            let mut app_obj = crate::db::get_setting(conn, "app")
+                .ok()
+                .flatten()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            for (k, v) in remote_ai {
+                app_obj.insert(k.clone(), v.clone());
+            }
+            let app = serde_json::Value::Object(app_obj);
+            if let Ok(raw) = serde_json::to_string(&app) {
+                let _ = crate::db::set_setting(conn, "app", &raw);
+            }
+            cfg.ai_config_sig = hex::encode(sha2::Sha256::digest(pick_ai_config(&app).to_string().as_bytes()));
+            cfg.ai_config_at = merged.ai_config_at;
+        }
+    }
+
+    // 2d. API Key：只补本机缺的
+    if cfg.sync_ai_config && cfg.sync_api_keys {
+        for (account, key) in &merged.api_keys {
+            if !crate::secrets::has_key(account) && !key.trim().is_empty() {
+                let _ = crate::secrets::set_key(account, key);
+            }
+        }
     }
 
     // 3. 安全合并非敏感偏好设置
@@ -908,10 +1259,10 @@ fn apply_merged_to_db(conn: &Connection, merged: &SyncSnapshot) -> Result<(usize
 // 远端传输（iCloud / WebDAV / E2EE Cloud）
 // ============================================================================
 
-async fn read_remote_snapshot(cfg: &SyncConfig) -> Result<Option<SyncSnapshot>> {
-    match cfg.backend.as_str() {
+async fn read_remote_snapshot(cfg: &SyncConfig, backend: &str) -> Result<Option<SyncSnapshot>> {
+    match backend {
         "icloud" => {
-            let dir = icloud_sync_dir().ok_or_else(|| anyhow!("当前设备未开启 iCloud 云盘"))?;
+            let dir = icloud_dir_for(cfg).ok_or_else(|| anyhow!("当前设备未开启 iCloud 云盘"))?;
             let path = dir.join("snapshot.json");
             let placeholder = dir.join(".snapshot.json.icloud");
             if !path.is_file() {
@@ -925,7 +1276,8 @@ async fn read_remote_snapshot(cfg: &SyncConfig) -> Result<Option<SyncSnapshot>> 
             Ok(Some(snap))
         }
         "webdav" => {
-            let base = cfg.webdav_url.trim().trim_end_matches('/');
+            let base = webdav_base(cfg);
+            let base = base.as_str();
             if base.is_empty() {
                 bail!("请先填写 WebDAV 地址");
             }
@@ -976,11 +1328,11 @@ async fn read_remote_snapshot(cfg: &SyncConfig) -> Result<Option<SyncSnapshot>> 
     }
 }
 
-async fn write_remote_snapshot(cfg: &SyncConfig, snap: &SyncSnapshot) -> Result<()> {
+async fn write_remote_snapshot(cfg: &SyncConfig, backend: &str, snap: &SyncSnapshot) -> Result<()> {
     let json = serde_json::to_vec(snap)?;
-    match cfg.backend.as_str() {
+    match backend {
         "icloud" => {
-            let dir = icloud_sync_dir().ok_or_else(|| anyhow!("当前设备未开启 iCloud 云盘"))?;
+            let dir = icloud_dir_for(cfg).ok_or_else(|| anyhow!("当前设备未开启 iCloud 云盘"))?;
             tokio::fs::create_dir_all(&dir).await?;
             let dest = dir.join("snapshot.json");
             let tmp = dir.join(format!(".snapshot-{}.tmp", uuid::Uuid::new_v4().simple()));
@@ -989,7 +1341,8 @@ async fn write_remote_snapshot(cfg: &SyncConfig, snap: &SyncSnapshot) -> Result<
             Ok(())
         }
         "webdav" => {
-            let base = cfg.webdav_url.trim().trim_end_matches('/');
+            let base = webdav_base(cfg);
+            let base = base.as_str();
             let pass = crate::secrets::get_key(KEYCHAIN_WEBDAV)?.unwrap_or_default();
             let mut req = crate::net::client()
                 .put(format!("{base}/snapshot.json"))
@@ -1031,17 +1384,58 @@ async fn write_remote_snapshot(cfg: &SyncConfig, snap: &SyncSnapshot) -> Result<
     }
 }
 
-/// 立即执行一次双向同步：拉取远端 → 空库保护检查 → 6 路并发拉取新订阅（8s/节目、25s 总限）→ 确定性合并 → 写回本地与远端。
+/// 依次同步每一种开着的方式；一种失败不挡其它，全部失败才报错。
 pub async fn sync_now(db: &Mutex<Connection>) -> Result<SyncReport> {
+    let cfg = {
+        let conn = db.lock().map_err(|e| anyhow!("{e}"))?;
+        load_config(&conn)
+    };
+    let backends = enabled_backends(&cfg);
+    if backends.is_empty() {
+        bail!("请先开启一种同步方式");
+    }
+    let mut total: Option<SyncReport> = None;
+    let mut errors: Vec<String> = Vec::new();
+    for b in backends {
+        match sync_one(db, b).await {
+            Ok(r) => {
+                total = Some(match total {
+                    None => r,
+                    Some(t) => SyncReport {
+                        backend: format!("{}+{}", t.backend, r.backend),
+                        pulled_shows: t.pulled_shows + r.pulled_shows,
+                        merged_progress: t.merged_progress.max(r.merged_progress),
+                        merged_notes: t.merged_notes.max(r.merged_notes),
+                        merged_words: t.merged_words.max(r.merged_words),
+                        uploaded: t.uploaded || r.uploaded,
+                        synced_at: t.synced_at.max(r.synced_at),
+                        note: t.note.or(r.note),
+                    },
+                });
+            }
+            Err(e) => errors.push(format!("{}：{e}", match b { "cloud" => "云同步", "icloud" => "iCloud", _ => "WebDAV" })),
+        }
+    }
+    match total {
+        Some(mut r) => {
+            if !errors.is_empty() {
+                r.note = Some(errors.join("；"));
+            }
+            Ok(r)
+        }
+        None => Err(anyhow!("{}", errors.join("；"))),
+    }
+}
+
+/// 立即执行一次双向同步：拉取远端 → 空库保护检查 → 6 路并发拉取新订阅（8s/节目、25s 总限）→ 确定性合并 → 写回本地与远端。
+async fn sync_one(db: &Mutex<Connection>, backend: &str) -> Result<SyncReport> {
     let (mut cfg, local) = {
         let conn = db.lock().map_err(|e| anyhow!("{e}"))?;
-        (load_config(&conn), export_local_snapshot(&conn)?)
+        let mut cfg = load_config(&conn);
+        let snap = export_local_snapshot(&conn, &mut cfg)?;
+        (cfg, snap)
     };
-    if cfg.backend == "off" || cfg.backend.is_empty() {
-        bail!("请先选择并配置同步方式");
-    }
-
-    let remote_res = read_remote_snapshot(&cfg).await;
+    let remote_res = read_remote_snapshot(&cfg, backend).await;
     let remote = match remote_res {
         Ok(r) => r,
         Err(err) => {
@@ -1054,14 +1448,14 @@ pub async fn sync_now(db: &Mutex<Connection>) -> Result<SyncReport> {
     };
 
     // v0.3.19 空库恢复保护：防止新设备在 iCloud 尚未同步完成时用空快照抹掉云端数据
-    if should_block_empty_overwrite(&local, remote.as_ref(), &cfg.backend) {
+    if should_block_empty_overwrite(&local, remote.as_ref(), backend) {
         let msg = "当前设备为空库且未检测到云端快照，已跳过写入以防覆盖旧数据".to_string();
         cfg.last_error = None;
         if let Ok(conn) = db.lock() {
             let _ = save_config(&conn, &cfg);
         }
         return Ok(SyncReport {
-            backend: cfg.backend,
+            backend: backend.into(),
             pulled_shows: 0,
             merged_progress: 0,
             merged_notes: 0,
@@ -1111,10 +1505,15 @@ pub async fn sync_now(db: &Mutex<Connection>) -> Result<SyncReport> {
             let _ = crate::db::upsert_show(&conn, &resolved.show);
             let _ = crate::db::upsert_episodes(&mut conn, &resolved.episodes);
         }
-        apply_merged_to_db(&conn, &merged)?
+        apply_merged_to_db(&conn, &merged, &mut cfg)?
     };
 
-    write_remote_snapshot(&cfg, &merged).await.map_err(|err| {
+    // 本机关掉了「同步 API Key」：上传时把 Key 一并撤下，云端不再留存
+    let mut upload = merged.clone();
+    if !(cfg.sync_ai_config && cfg.sync_api_keys) {
+        upload.api_keys.clear();
+    }
+    write_remote_snapshot(&cfg, backend, &upload).await.map_err(|err| {
         cfg.last_error = Some(err.to_string());
         if let Ok(conn) = db.lock() {
             let _ = save_config(&conn, &cfg);
@@ -1130,7 +1529,7 @@ pub async fn sync_now(db: &Mutex<Connection>) -> Result<SyncReport> {
     }
 
     Ok(SyncReport {
-        backend: cfg.backend,
+        backend: backend.into(),
         pulled_shows,
         merged_progress,
         merged_notes,
@@ -1144,6 +1543,59 @@ pub async fn sync_now(db: &Mutex<Connection>) -> Result<SyncReport> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_keeps_richer_content_newer_ai_config_and_local_keys() {
+        let mut local = SyncSnapshot::default();
+        let mut remote = SyncSnapshot::default();
+        local.episode_content.insert("yt:a".into(), HashMap::from([("summary".into(), "short".into())]));
+        remote.episode_content.insert("yt:a".into(), HashMap::from([("summary".into(), "a much longer guide".into())]));
+        remote.episode_content.insert("guid-b".into(), HashMap::from([("chat".into(), "[]".into())]));
+        local.ai_config = serde_json::json!({"defaultProvider": "ollama"});
+        local.ai_config_at = 10;
+        remote.ai_config = serde_json::json!({"defaultProvider": "deepseek"});
+        remote.ai_config_at = 20;
+        local.api_keys.insert("deepseek".into(), "local-key".into());
+        remote.api_keys.insert("deepseek".into(), "remote-key".into());
+        remote.api_keys.insert("openai".into(), "remote-openai".into());
+
+        let m = merge_snapshots(&local, &remote);
+        assert_eq!(m.episode_content["yt:a"]["summary"], "a much longer guide");
+        assert!(m.episode_content.contains_key("guid-b"));
+        assert_eq!(m.ai_config["defaultProvider"], "deepseek");
+        assert_eq!(m.ai_config_at, 20);
+        assert_eq!(m.api_keys["deepseek"], "local-key");
+        assert_eq!(m.api_keys["openai"], "remote-openai");
+    }
+
+    #[test]
+    fn legacy_single_backend_becomes_its_switch() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);").unwrap();
+        crate::db::set_setting(&conn, "sync", r#"{"backend":"webdav","webdavUrl":"https://dav.example.com/dav/"}"#).unwrap();
+        let cfg = load_config(&conn);
+        assert!(cfg.webdav_enabled && !cfg.cloud_enabled && !cfg.icloud_enabled);
+        assert_eq!(enabled_backends(&cfg), vec!["webdav"]);
+        // 新版里显式关掉的不会被迁移逻辑重新打开
+        crate::db::set_setting(&conn, "sync", r#"{"backend":"webdav","webdavEnabled":false}"#).unwrap();
+        assert!(enabled_backends(&load_config(&conn)).is_empty());
+    }
+
+    #[test]
+    fn webdav_base_joins_server_and_folder() {
+        let mut cfg = SyncConfig { webdav_url: "https://dav.jianguoyun.com/dav/".into(), ..Default::default() };
+        assert_eq!(webdav_base(&cfg), "https://dav.jianguoyun.com/dav");
+        cfg.webdav_path = "/Subpodcast/".into();
+        assert_eq!(webdav_base(&cfg), "https://dav.jianguoyun.com/dav/Subpodcast");
+    }
+
+    #[test]
+    fn old_snapshots_without_new_fields_still_parse() {
+        let snap: SyncSnapshot = serde_json::from_str(r#"{"version":1,"updatedAt":5}"#).unwrap();
+        assert!(snap.episode_content.is_empty() && snap.api_keys.is_empty() && snap.ai_config.is_null());
+        let cfg: SyncConfig = serde_json::from_str(r#"{"backend":"cloud"}"#).unwrap();
+        assert!(cfg.sync_progress && cfg.sync_content && cfg.auto_sync && !cfg.sync_ai_config && !cfg.sync_api_keys);
+    }
 
     #[test]
     fn base32_and_recovery_code_roundtrip() {
@@ -1205,6 +1657,7 @@ mod tests {
                 heard_at: 200,
                 show_feed: "https://a.com/rss".into(),
                 title: "Ep 1".into(),
+                watched_override: None,
             },
         );
         local.app_blobs.insert(
@@ -1231,6 +1684,7 @@ mod tests {
                 heard_at: 300,
                 show_feed: "https://a.com/rss".into(),
                 title: "Ep 1".into(),
+                watched_override: None,
             },
         );
         remote.app_blobs.insert(

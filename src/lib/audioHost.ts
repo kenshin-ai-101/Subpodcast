@@ -1,7 +1,7 @@
 /**
  * [INPUT]: Episode、api.audioStream/localMediaUrl/refreshShow/getEpisode、offline.*、ytHost、store、playback、playbackLog、timemap、volume
  * [OUTPUT]: prepareAudio / takeAudioEngine / pauseAudioHost / releaseAudioHost / resumeAudioIfWanted / getAudioEl / recoverStuckPlay / syncAudioDsp
- * [POS]: 单例 Audio；支持 loopback 代理路由、Web Audio DSP（人声增强/静音加速）、2s 断流看门狗、睡眠/断网恢复、过期签链刷新与播毕清缓存
+ * [POS]: 单例 Audio；支持 loopback 代理路由、Web Audio DSP（人声增强/静音加速）、2s 断流看门狗、睡眠/断网恢复、过期签链刷新与播毕清缓存；换集走 loopback 时先停旧源并以 srcPending 挡住 play()，新源落位再起播，杜绝上一集续响
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 import { convertFileSrc } from "@tauri-apps/api/core";
@@ -45,6 +45,11 @@ let fellBackRemoteFor: string | null = null;
 let preferProxyFor: string | null = null;
 let refreshedUrlFor: string | null = null;
 let wantPlay = false;
+/**
+ * 换集后 loopback 地址尚在异步解析：元素里仍挂着上一集的源。
+ * 期间禁止 play()（否则会把上一集接着放出来），只记下起播意图，等新源落位后再起播。
+ */
+let srcPending = false;
 let playLogId: string | null = null;
 let sampleRaf = 0;
 let lastSampleAt = 0;
@@ -289,6 +294,8 @@ export function syncAudioDsp() {
 
 async function upgradeCurrentToLoopback(ep: Episode, resume: boolean) {
   const gen = ++srcGen;
+  const wanted = () =>
+    resume || wantPlay || useStore.getState().playWhenReady === ep.id;
   const st = useOffline.getState();
   const local = st.saved[ep.id] ?? st.cached[ep.id];
   const remote = remoteAudioSrc(ep);
@@ -303,11 +310,25 @@ async function upgradeCurrentToLoopback(ep: Episode, resume: boolean) {
       route = "proxy";
     }
   } catch {
+    url = null;
+  }
+  if (gen !== srcGen || !el || epId !== ep.id) return;
+  if (!url) {
+    // loopback 起不来：退回直连 / 本地源，至少别卡在 pending
+    if (!srcPending) return;
+    srcPending = false;
+    const direct = audioSrc(ep);
+    if (!direct) return;
+    assignSrc(el, direct);
+    applyDspRouting();
+    if (wanted()) playNow(el);
     return;
   }
-  if (!url || gen !== srcGen || !el || epId !== ep.id) return;
+  const hadPending = srcPending;
+  srcPending = false;
   if (boundSrc && sameSrc(boundSrc, url)) {
     applyDspRouting();
+    if (hadPending && wanted() && el.paused) playNow(el);
     return;
   }
   const subAt =
@@ -319,7 +340,7 @@ async function upgradeCurrentToLoopback(ep: Episode, resume: boolean) {
   assignSrc(el, url);
   pendingSeek = subAt > 0.5 ? { sub: subAt } : null;
   applyDspRouting();
-  if (resume) playNow(el);
+  if (wanted()) playNow(el);
 }
 
 function stopStallWatchdog() {
@@ -491,7 +512,7 @@ async function recoverRemoteError(a: HTMLAudioElement, cur: Episode) {
 }
 
 function adoptLocalIfReady() {
-  if (mutedSrcSwap) return;
+  if (mutedSrcSwap || srcPending) return;
   const a = el;
   const cur = useStore.getState().current;
   if (!a || !cur || epId !== cur.id) return;
@@ -522,7 +543,8 @@ function sampleClock(a: HTMLAudioElement) {
   if (a.readyState === 0 || pendingSeek != null) return;
   const gapEnd = track(cur, a.currentTime, a.duration);
   noteListening(cur, !a.paused);
-  if (gapEnd && useStore.getState().settings.skipAds && !a.paused) {
+  const st = useStore.getState();
+  if (gapEnd && st.settings.skipAds && !a.paused && st.align?.status !== "working") {
     try {
       a.currentTime = gapEnd;
     } catch {
@@ -560,10 +582,10 @@ function wire(a: HTMLAudioElement) {
   a.addEventListener("pause", () => {
     stopSample();
     stopStallWatchdog();
-    if (!mutedSrcSwap) wantPlay = false;
+    if (!mutedSrcSwap && !srcPending) wantPlay = false;
     useStore.getState().set({ playing: false });
     const cur = useStore.getState().current;
-    if (cur && epId === cur.id && a.readyState > 0 && pendingSeek == null) {
+    if (cur && epId === cur.id && !srcPending && a.readyState > 0 && pendingSeek == null) {
       flushProgress(cur, toContent(currentMap(cur.id), a.currentTime).at);
     }
     adoptLocalIfReady();
@@ -599,7 +621,9 @@ function wire(a: HTMLAudioElement) {
     const cur = useStore.getState().current;
     if (!cur || epId !== cur.id) return;
     endPlayLog(playLogId);
-    flushProgress(cur, toContent(currentMap(cur.id), a.duration || a.currentTime).at);
+    const endSec = toContent(currentMap(cur.id), a.duration || a.currentTime).at;
+    flushProgress(cur, endSec);
+    void import("./watched").then((m) => m.markEnded(cur, endSec));
     // 单集播毕后自动释放对齐临时缓存（用户主动离线下载的 downloads/ 保留）
     if (!isSaved(cur.id) && useOffline.getState().cached[cur.id]) {
       void clearAudioCache(cur.id).catch(() => {});
@@ -608,7 +632,7 @@ function wire(a: HTMLAudioElement) {
   });
   a.addEventListener("error", () => {
     const cur = useStore.getState().current;
-    if (!epId || !cur || cur.id !== epId) return;
+    if (!epId || !cur || cur.id !== epId || srcPending) return;
     if (fallbackToRemote(a)) return;
     void recoverRemoteError(a, cur);
   });
@@ -617,6 +641,8 @@ function wire(a: HTMLAudioElement) {
 function playNow(a: HTMLAudioElement) {
   wantPlay = true;
   waiting(true);
+  // 新集源未落位：元素里还是上一集，记下意图交给 upgradeCurrentToLoopback 起播
+  if (srcPending) return;
   const gen = ++playGen;
   void a
     .play()
@@ -687,7 +713,7 @@ function bindHandle(a: HTMLAudioElement, id: string) {
     },
     setRate(r) {
       useStore.getState().set({ rate: r });
-      void useStore.getState().saveSettings({ playbackRate: r });
+      void useStore.getState().saveSettings({ playbackRate: r }, true);
       if (dsp) dsp.spedUp = false;
       a.playbackRate = r;
     },
@@ -808,6 +834,11 @@ export function prepareAudio(ep: Episode, opts?: PrepareAudioOpts): boolean {
     (!isLocalAssetSrc(src) && !!remote && shouldProxyRemote(remote, ep.id));
 
   if (needLoopback) {
+    if (epId !== ep.id || !boundSrc) {
+      // 换集：上一集的源要等 loopback 解析完才会被替换，先静音停掉，禁止 playSoon 把它续出来
+      srcPending = true;
+      if (!a.paused) a.pause();
+    }
     bindHandle(a, ep.id);
     a.playbackRate = useStore.getState().rate;
     if (subTime > 0.5) pendingSeek = { sub: subTime };
@@ -818,6 +849,7 @@ export function prepareAudio(ep: Episode, opts?: PrepareAudioOpts): boolean {
     return true;
   }
 
+  srcPending = false;
   const same =
     !opts?.force &&
     !mediaError &&
@@ -888,6 +920,7 @@ export function pauseAudioHost() {
 export function releaseAudioHost() {
   playGen += 1;
   srcGen += 1;
+  srcPending = false;
   pendingSeek = null;
   recoverCount = 0;
   stallCount = 0;
@@ -907,6 +940,11 @@ export function releaseAudioHost() {
   refreshedUrlFor = null;
   // 若未开启 DSP 且曾挂载过 Web Audio，释放 AudioContext 并重建干净 Audio 元素
   if (dsp && !dspWanted()) {
+    try {
+      el?.pause();
+    } catch {
+      /* ignore */
+    }
     teardownDsp(true);
     return;
   }

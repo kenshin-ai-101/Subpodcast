@@ -1,6 +1,6 @@
 /**
- * [INPUT]: store.settings.shortcuts；lib/shortcuts
- * [OUTPUT]: ShortcutSettings 可录制快捷键表
+ * [INPUT]: store.settings.shortcuts / skipBack / skipForward；lib/shortcuts；lib/settings.SKIP_CHOICES
+ * [OUTPUT]: ShortcutSettings 可录制快捷键表（后退/前进行内选秒数 SkipLabel）
  * [POS]: 设置 › 通用 › 快捷键折叠区
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -8,6 +8,7 @@ import { useEffect, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { Plus, RotateCcw, X } from "lucide-react";
 import { useT } from "../lib/i18n";
+import { SKIP_CHOICES, skipBackOf, skipForwardOf } from "../lib/settings";
 import { ACTIONS, checkCombo, comboOf, keymap, prettyCombo, type ActionId } from "../lib/shortcuts";
 import { useStore } from "../store";
 
@@ -100,7 +101,7 @@ export function ShortcutSettings() {
           <p className="setup-title">{t(g)}</p>
           {ACTIONS.filter((a) => a.group === g).map((a) => (
             <div key={a.id} className="shortcut-row">
-              <span className="shortcut-label">{t(a.label)}</span>
+              <span className="shortcut-label">{a.id === "back" || a.id === "forward" ? <SkipLabel id={a.id} /> : t(a.label)}</span>
               <span className="shortcut-keys">
                 {map[a.id].map((k, i) => (
                   <button
@@ -158,5 +159,29 @@ export function ShortcutSettings() {
         </section>
       ))}
     </div>
+  );
+}
+
+/** 「后退 / 前进」行内直接选秒数，快捷键、播放条、悬浮球与系统媒体键同步生效。 */
+function SkipLabel({ id }: { id: "back" | "forward" }) {
+  const t = useT();
+  const { settings, saveSettings } = useStore(useShallow((s) => ({ settings: s.settings, saveSettings: s.saveSettings })));
+  const back = id === "back";
+  const value = back ? skipBackOf(settings) : skipForwardOf(settings);
+  return (
+    <span className="skip-label">
+      {back ? t("后退") : t("前进")}
+      <select
+        value={value}
+        aria-label={t("秒数")}
+        onChange={(e) => void saveSettings(back ? { skipBack: Number(e.target.value) } : { skipForward: Number(e.target.value) })}
+      >
+        {SKIP_CHOICES[id].map((n) => (
+          <option key={n} value={n}>
+            {t("{n} 秒", { n })}
+          </option>
+        ))}
+      </select>
+    </span>
   );
 }

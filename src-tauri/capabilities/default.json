@@ -18,6 +18,9 @@
     "allow-get-episode",
     "allow-remove-show",
     "allow-set-progress",
+    "allow-set-watched",
+    "allow-mark-show-watched",
+    "allow-youtube-channel-feed",
     "allow-search-podcasts",
     "allow-youtube-subscriptions",
     "allow-youtube-subscriptions-from-cookies",
@@ -61,6 +64,12 @@
     "allow-set-api-key",
     "allow-has-api-key",
     "allow-llm-chat",
+    "allow-detect-agents",
+    "allow-aligner-status",
+    "allow-aligner-ensure",
+    "allow-aligner-cancel",
+    "allow-probe-agent",
+    "allow-agent-models",
     "allow-translate-batch",
     "allow-translate-texts",
     "allow-cloud-transcribe",
@@ -129,7 +138,10 @@
     "allow-sync-cloud-create",
     "allow-sync-cloud-join",
     "allow-sync-cloud-info",
-    "allow-sync-cloud-leave"
+    "allow-sync-cloud-leave",
+    "allow-sync-cloud-wipe",
+    "allow-sync-set-options",
+    "allow-sync-configure"
   ],
   "remote": {
     "urls": [

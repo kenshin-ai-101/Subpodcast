@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Unix 秒时间戳、时长秒、可选 HTML 简介
- * [OUTPUT]: date / duration / clock / parseClock / groupLabel / monthName / monthLabel / plainText
+ * [OUTPUT]: date / duration / clock / parseClock / groupLabel / monthName / monthLabel / plainText / sizeMb
  * [POS]: 展示格式化，无业务状态；月份文案供 MonthFilter 与单集分组共用
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -97,3 +97,6 @@ export function plainText(html?: string | null, max = 1500): string {
   );
   return (doc.body.textContent || "").replace(/\n{3,}/g, "\n\n").trim().slice(0, max);
 }
+
+/** 以 MB 计的体积 → 「960 MB」/「1.5 GB」 */
+export const sizeMb = (mb: number) => (mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${Math.round(mb)} MB`);

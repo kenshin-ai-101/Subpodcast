@@ -1,5 +1,5 @@
 /**
- * [INPUT]: api.translateTexts / getEpisode；jobs 字幕与译文；highlights.createManualClip；QuotePosterDialog；VideoClipDialog
+ * [INPUT]: lib/quoteActions（复制/翻译/收藏共享实现）；api.getEpisode；jobs 字幕与译文；highlights.createManualClip；QuotePosterDialog；VideoClipDialog
  * [OUTPUT]: SelectionTools 浮动条（复制带出处 / 翻译 / 生成海报 / 剪成视频）
  * [POS]: 字幕与文本选区操作；任意字幕段框选支持复制、翻译、生成海报、剪成视频（视频与纯音频播客全覆盖）
  * [PROTOCOL]: 变更时更新此头部，然后检查 src/CLAUDE.md
@@ -8,12 +8,10 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { BookmarkPlus, Copy, Image as ImageIcon, Languages, Loader2, Scissors, Sparkles } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { api, type Episode } from "../lib/api";
-import { writeClipboardText } from "../lib/clipboard";
 import { createManualClip } from "../lib/highlights";
 import { useT } from "../lib/i18n";
 import { useJobs } from "../lib/jobs";
-import { addNote } from "../lib/notes";
-import { showName } from "../lib/picks";
+import { copyQuote, saveQuote, translateQuote } from "../lib/quoteActions";
 import { useStore } from "../store";
 import { openQuotePosterDialog } from "./QuotePosterDialog";
 import { openVideoClipDialog } from "./VideoClipDialog";
@@ -112,7 +110,9 @@ export function SelectionTools() {
   const t = useT();
   const [sel, setSel] = useState<Sel | null>(null);
   const [tr, setTr] = useState<string | null>(null);
-  const { view, current } = useStore(useShallow((s) => ({ view: s.view, current: s.current })));
+  const { view, current, clipTools } = useStore(
+    useShallow((s) => ({ view: s.view, current: s.current, clipTools: s.settings.clipTools !== false })),
+  );
   const [canClip, setCanClip] = useState(false);
   const timer = useRef<number | undefined>(undefined);
   const barRef = useRef<HTMLDivElement>(null);
@@ -211,30 +211,13 @@ export function SelectionTools() {
 
   const copy = async () => {
     if (!sel) return;
-    const ep = await episode();
-    const clean = sel.text.replace(/\s+/g, " ").trim();
-    const src = ep
-      ? `——《${ep.title}》${ep.showTitle ? ` · ${showName(ep.showTitle)}` : ""}${sel.ts ? ` · ${sel.ts}` : ""}${ep.link ? `\n${ep.link}` : ""}`
-      : "";
-    try {
-      await writeClipboardText(`“${clean}”\n${src}`);
-      useStore.getState().notify(t("已复制，带出处"));
-    } catch {
-      useStore.getState().notify(t("复制失败"));
-    }
+    await copyQuote(await episode(), sel.text, sel.ts);
   };
 
   const translate = async () => {
     if (!sel) return;
     setTr("…");
-    const clean = sel.text.replace(/\s+/g, " ").trim();
-    const looksZh = /[\u4e00-\u9fff]/.test(clean) && !/[a-z]{4}/i.test(clean);
-    try {
-      const out = await api.translateTexts([clean], looksZh ? "en" : "zh-CN");
-      setTr(out[0] || t("没有翻译结果"));
-    } catch {
-      setTr(t("翻译服务暂时连不上，稍后再试"));
-    }
+    setTr(await translateQuote(sel.text));
   };
 
   const makePoster = async () => {
@@ -290,24 +273,9 @@ export function SelectionTools() {
     const picked = sel;
     const ep = await episode();
     if (!ep) return;
-    const jobs = useJobs.getState();
-    const trData = jobs.transcripts[ep.id];
-    const zhItems = jobs.translations[ep.id]?.items;
-    const seg = picked.startIdx != null ? trData?.segments[picked.startIdx] : undefined;
-    const zhLine = picked.startIdx != null ? zhItems?.[picked.startIdx] ?? undefined : undefined;
     setSel(null);
     window.getSelection()?.removeAllRanges();
-    await addNote({
-      ep,
-      quote: picked.text.replace(/\s+/g, " ").trim(),
-      translation: zhLine && !picked.text.includes(zhLine) ? zhLine : undefined,
-      time: seg?.start ?? null,
-      segIdx: picked.startIdx ?? null,
-    });
-    useStore.getState().notify(t("已记入个人笔记"), {
-      label: t("查看笔记"),
-      run: () => useStore.getState().go({ kind: "notes" }),
-    });
+    await saveQuote(ep, picked);
   };
 
   const askAi = () => {
@@ -347,7 +315,7 @@ export function SelectionTools() {
         <button type="button" onClick={() => void makePoster()}>
           <ImageIcon size={13} /> {t("生成海报")}
         </button>
-        {canClip && sel.startIdx != null && (
+        {clipTools && canClip && sel.startIdx != null && (
           <button type="button" onClick={() => void clipVideo()}>
             <Scissors size={13} /> {t("剪成视频")}
           </button>

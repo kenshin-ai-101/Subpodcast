@@ -589,7 +589,6 @@ export function ShadowBar({ onExit }: { onExit: () => void }) {
   } = useShadow();
   const scoringOn = useStore((s) => !!s.settings.shadowScoring);
   const saveSettings = useStore((s) => s.saveSettings);
-  const setStore = useStore((s) => s.set);
   const [waitLeft, setWaitLeft] = useState(0);
 
   useEffect(() => {
@@ -661,7 +660,7 @@ export function ShadowBar({ onExit }: { onExit: () => void }) {
             <button
               type="button"
               className="link-btn small"
-              onClick={() => setStore({ settingsOpen: true, settingsSection: "asr" })}
+              onClick={() => useStore.getState().openSettings("asr")}
             >
               <Settings size={11} /> {t("去下载语音模型")}
             </button>

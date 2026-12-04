@@ -38,7 +38,6 @@ export function QuotesPanel({ episode }: { episode: Episode }) {
   const error = useQuotes((s) => s.error[episode.id]);
   const needsSetup = useQuotes((s) => !!s.needsSetup[episode.id]);
   const notify = useStore((s) => s.notify);
-  const set = useStore((s) => s.set);
 
   const segments = transcript?.segments ?? [];
 
@@ -109,7 +108,7 @@ export function QuotesPanel({ episode }: { episode: Episode }) {
             <button
               type="button"
               className="btn"
-              onClick={() => set({ settingsOpen: true, settingsSection: "ai" })}
+              onClick={() => useStore.getState().openSettings("ai")}
             >
               {t("去设置")}
             </button>

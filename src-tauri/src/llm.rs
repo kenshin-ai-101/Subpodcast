@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 net、secrets（API Key）
- * [OUTPUT]: OpenAI 兼容 / Anthropic 一次性与流式对话；ChatOpts（max_tokens / json_mode / quick；400/422 自动回退与 <think> 过滤）
+ * [OUTPUT]: OpenAI 兼容 / Anthropic / 本机 AI（cli，经 agents.rs）一次性与流式对话；ChatOpts（max_tokens / json_mode / quick；400/422 自动回退与 <think> 过滤）
  * [POS]: AI 问答、导读、高光抽取与切片文案的模型出口
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -9,6 +9,7 @@ use anyhow::{anyhow, Result};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::atomic::AtomicBool;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -220,6 +221,9 @@ pub async fn chat_once_opts(
     messages: &[ChatMessage],
     opts: &ChatOpts,
 ) -> Result<String> {
+    if cfg.protocol == "cli" {
+        return agent_chat(cfg, messages, opts, &AtomicBool::new(false), |_| {}).await;
+    }
     if cfg.protocol == "anthropic" {
         return anthropic_once(cfg, messages, opts).await;
     }
@@ -487,6 +491,20 @@ async fn anthropic_once(
     finalize_reply(out, saw_reasoning, hit_limit)
 }
 
+/// 本机 AI（protocol = cli）：base_url 存代理人种类（claude / codex），无 Key、无 HTTP。
+async fn agent_chat(
+    cfg: &LlmConfig,
+    messages: &[ChatMessage],
+    opts: &ChatOpts,
+    cancel: &AtomicBool,
+    on_delta: impl FnMut(String),
+) -> Result<String> {
+    let kind = crate::agents::Kind::parse(cfg.base_url.trim()).ok_or_else(|| anyhow!("未知的本机 AI：{}", cfg.base_url))?;
+    let (system, user) = crate::agents::flatten(messages);
+    let req = crate::agents::Request { system: &system, user: &user, model: &cfg.model, json: opts.json_mode };
+    crate::agents::complete(kind, req, cancel, on_delta).await
+}
+
 /// 流式 OpenAI 兼容；每块文本通过回调送出。
 pub async fn chat_stream_opts(
     cfg: &LlmConfig,
@@ -496,6 +514,9 @@ pub async fn chat_stream_opts(
     mut on_delta: impl FnMut(String),
 ) -> Result<String> {
     use std::sync::atomic::Ordering;
+    if cfg.protocol == "cli" {
+        return agent_chat(cfg, messages, opts, cancel, on_delta).await;
+    }
     if cfg.protocol == "anthropic" {
         let full = anthropic_once(cfg, messages, opts).await?;
         if cancel.load(Ordering::Relaxed) {

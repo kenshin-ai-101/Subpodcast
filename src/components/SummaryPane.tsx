@@ -1,5 +1,5 @@
 /**
- * [INPUT]: guides.ensureGuide/runGuide；jobs.llmReady；store.load/seekSoon；ReadAloud；Illustrations；Markdown
+ * [INPUT]: guides.ensureGuide/runGuide；jobs.llmReady；modelResolve 导读槽位；store.load/seekSoon；ReadAloud；Illustrations；Markdown
  * [OUTPUT]: 右侧「导读」Tab（连模型 / 查共享 / 生成中 / 成稿+朗读脚注）
  * [POS]: 右栏「导读」Tab；任务态在 lib/guides，切 tab 不丢流
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
@@ -18,21 +18,22 @@ import { PageArt, PlugArt } from "./Illustrations";
 import { Markdown } from "./Markdown";
 import { ReadAloud } from "./ReadAloud";
 import { openVideoClipDialog } from "./VideoClipDialog";
+import { resolveTaskModel, resolveTaskProvider } from "../lib/modelResolve";
 
 function useConnected() {
   const settings = useStore((s) => s.settings);
   const open = useStore((s) => s.settingsOpen);
   const [ok, setOk] = useState<boolean | null>(null);
   useEffect(() => {
-    if (!open) void llmReady("chat").then(setOk);
+    if (!open) void llmReady("guide").then(setOk);
   }, [settings, open]);
   return ok;
 }
 
 function ConnectCard({ onLater }: { onLater: () => void }) {
   const t = useT();
-  const { saveSettings, set } = useStore(
-    useShallow((s) => ({ saveSettings: s.saveSettings, set: s.set })),
+  const { saveSettings } = useStore(
+    useShallow((s) => ({ saveSettings: s.saveSettings })),
   );
   return (
     <div className="connect-card">
@@ -45,8 +46,8 @@ function ConnectCard({ onLater }: { onLater: () => void }) {
           className="btn primary"
           onClick={() => {
             const s = useStore.getState();
-            void saveSettings({ chatProvider: s.settings.chatProvider || "deepseek" });
-            set({ settingsOpen: true, settingsSection: "ai" });
+            if (!s.settings.defaultProvider) void saveSettings({ defaultProvider: "deepseek" });
+            useStore.getState().openSettings("ai");
           }}
         >
           {t("连接模型")}
@@ -90,8 +91,7 @@ export function SummaryPane({ episode }: { episode: Episode }) {
   const connected = useConnected();
   const seek = useSeek(episode);
   const settings = useStore((s) => s.settings);
-  const provider = settings.providers[settings.chatProvider];
-  const set = useStore((s) => s.set);
+  const provider = resolveTaskProvider(settings, "guide");
   const [skipConnect, setSkipConnect] = useState(false);
   const job = useGuides(
     useShallow((s) => {
@@ -177,7 +177,7 @@ export function SummaryPane({ episode }: { episode: Episode }) {
           <button
             type="button"
             className="btn"
-            onClick={() => set({ settingsOpen: true, settingsSection: "ai" })}
+            onClick={() => useStore.getState().openSettings("ai")}
           >
             {t("去设置")}
           </button>
@@ -204,7 +204,7 @@ export function SummaryPane({ episode }: { episode: Episode }) {
             {job.shared
               ? t("来自共享导读，没有花你的额度")
               : provider
-                ? `${provider.name} · ${shortModel(provider.model)}`
+                ? `${provider.name} · ${shortModel(resolveTaskModel(settings, "guide", provider))}`
                 : ""}
           </span>
           <ReadAloud text={() => plainText(text)} />

@@ -1,5 +1,5 @@
 /**
- * [INPUT]: chats.loadChat/askChat；jobs.transcript；settings.quickPrompts；ChatTools
+ * [INPUT]: chats.loadChat/askChat/takeChatSeed（字幕行「问 AI」投递代发；空种子=只切 Tab 聚焦输入框）；jobs.transcript；settings.quickPrompts；ChatTools
  * [OUTPUT]: 右侧问答面板（提示词、模型切换、会话持久化、历史；编辑/删除撤销/回到底部）
  * [POS]: 理解层；会话态在 lib/chats，切 tab 不丢流
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
@@ -15,6 +15,8 @@ import {
   saveArchive,
   saveChat,
   stopChat,
+  takeChatSeed,
+  useChatSeed,
   useChats,
   type ArchivedChat,
 } from "../lib/chats";
@@ -27,17 +29,20 @@ import { useStore } from "../store";
 import { ChatPrefsDialog, ModelPicker, PromptMenu, useFixedUpMenu } from "./ChatTools";
 import { Markdown } from "./Markdown";
 import { openVideoClipDialog } from "./VideoClipDialog";
+import { resolveTaskProvider } from "../lib/modelResolve";
 
 const NO_MESSAGES: ChatMessage[] = [];
 
 export function ChatPane({ episode }: { episode: Episode }) {
   const t = useT();
   const transcript = useJobs((s) => s.transcripts[episode.id]);
-  const { settings, set } = useStore(
-    useShallow((s) => ({ settings: s.settings, set: s.set })),
+  const { settings } = useStore(
+    useShallow((s) => ({ settings: s.settings })),
   );
   const messages = useChats((s) => s[episode.id]?.messages ?? NO_MESSAGES);
   const streaming = useChats((s) => s[episode.id]?.streaming ?? null);
+  const loaded = useChats((s) => s[episode.id]?.loaded ?? false);
+  const seed = useChatSeed((s) => (s?.episodeId === episode.id ? s.nonce : null));
   const [input, setInput] = useState("");
   const [editAt, setEditAt] = useState<number | null>(null);
   const [setupError, setSetupError] = useState<string | null>(null);
@@ -53,7 +58,7 @@ export function ChatPane({ episode }: { episode: Episode }) {
   const histStyle = useFixedUpMenu(histOpen, histBtn, 280, "right");
   const prompts = useMemo(() => quickPrompts(settings).filter((p) => p.enabled), [settings]);
   const shown = allPrompts ? prompts : prompts.slice(0, 4);
-  const provider = settings.providers[settings.chatProvider];
+  const provider = resolveTaskProvider(settings, "chat");
   const busy = streaming != null;
   const blocked = !transcript?.segments.length;
 
@@ -97,9 +102,28 @@ export function ChatPane({ episode }: { episode: Episode }) {
     setAtBottom(true);
     void askChat(episode, [...base, { role: "user", content: q }]).catch((e: Error & { setup?: boolean }) => {
       setSetupError(e.message);
-      if (e.setup) set({ settingsOpen: true, settingsSection: "ai" });
+      if (e.setup) useStore.getState().openSettings("ai");
     });
   };
+
+  // 外部投递（字幕行「问 AI」）：等历史载入后再发，避免用空历史覆盖已存会话；正在流式时先放进输入框
+  useEffect(() => {
+    if (seed == null || !loaded) return;
+    const q = takeChatSeed(episode.id);
+    // 空种子 = 只切 Tab（如「收藏的句子」的在单集中追问）：聚焦输入框，绝不代发
+    if (q === "") {
+      window.setTimeout(() => box.current?.focus(), 0);
+      return;
+    }
+    if (!q) return;
+    if (busy || blocked) {
+      setInput(q);
+      window.setTimeout(() => box.current?.focus(), 0);
+    } else {
+      send(q);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅在种子或载入态变化时触发一次
+  }, [seed, loaded]);
 
   const pairStart = (i: number) =>
     messages[i]?.role === "assistant" && messages[i - 1]?.role === "user" ? i - 1 : i;
@@ -252,7 +276,7 @@ export function ChatPane({ episode }: { episode: Episode }) {
           {setupError && (
             <div className="setup-note">
               <span>{setupError}</span>
-              <button type="button" className="btn primary sm" onClick={() => set({ settingsOpen: true, settingsSection: "ai" })}>
+              <button type="button" className="btn primary sm" onClick={() => useStore.getState().openSettings("ai")}>
                 {t("去设置")}
               </button>
             </div>

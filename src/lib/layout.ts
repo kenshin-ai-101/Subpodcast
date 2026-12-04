@@ -13,6 +13,8 @@ interface Layout {
   sidebar: number;
   sideOpen: boolean;
   subsOpen: boolean;
+  /** 侧栏「乔木精读」推荐分组是否展开 */
+  curatedOpen: boolean;
   /** 订阅超过 12 档时是否展开完整列表（否则只显示前 8 + 当前打开） */
   subsAll: boolean;
   panel: number;
@@ -33,6 +35,7 @@ function sanitize(raw: Partial<Layout>): Layout {
     sidebar: clamp(raw.sidebar, SIDEBAR.min, SIDEBAR.max, SIDEBAR.def),
     sideOpen: raw.sideOpen !== false,
     subsOpen: raw.subsOpen !== false,
+    curatedOpen: raw.curatedOpen !== false,
     subsAll: raw.subsAll === true,
     panel: clamp(raw.panel, PANEL.min, PANEL.max, PANEL.def),
     panelOpen: raw.panelOpen !== false,
@@ -47,6 +50,7 @@ const read = (): Layout => {
       sidebar: SIDEBAR.def,
       sideOpen: true,
       subsOpen: true,
+      curatedOpen: true,
       subsAll: false,
       panel: PANEL.def,
       panelOpen: true,
@@ -58,6 +62,7 @@ const read = (): Layout => {
       sidebar: SIDEBAR.def,
       sideOpen: true,
       subsOpen: true,
+      curatedOpen: true,
       subsAll: false,
       panel: PANEL.def,
       panelOpen: true,
@@ -76,6 +81,7 @@ export const useLayout = create<Layout & { put: (p: Partial<Layout>) => void }>(
     // 布尔项允许显式 false，不受 sanitize 里「缺省 true」影响
     if ("sideOpen" in p) next.sideOpen = !!p.sideOpen;
     if ("subsOpen" in p) next.subsOpen = !!p.subsOpen;
+    if ("curatedOpen" in p) next.curatedOpen = !!p.curatedOpen;
     if ("subsAll" in p) next.subsAll = !!p.subsAll;
     if ("panelOpen" in p) next.panelOpen = !!p.panelOpen;
     if ("transcriptBelow" in p) next.transcriptBelow = !!p.transcriptBelow;
@@ -84,11 +90,11 @@ export const useLayout = create<Layout & { put: (p: Partial<Layout>) => void }>(
     set(next);
     window.clearTimeout(saveTimer);
     saveTimer = window.setTimeout(() => {
-      const { sidebar, sideOpen, subsOpen, subsAll, panel, panelOpen, transcriptBelow } = get();
+      const { sidebar, sideOpen, subsOpen, curatedOpen, subsAll, panel, panelOpen, transcriptBelow } = get();
       try {
         localStorage.setItem(
           KEY,
-          JSON.stringify({ sidebar, sideOpen, subsOpen, subsAll, panel, panelOpen, transcriptBelow }),
+          JSON.stringify({ sidebar, sideOpen, subsOpen, curatedOpen, subsAll, panel, panelOpen, transcriptBelow }),
         );
       } catch {
         /* private mode */

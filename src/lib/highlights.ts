@@ -1,5 +1,5 @@
 /**
- * [INPUT]: api（blob / llmChat）、jobs.llmReady、settings.Provider、store（seek/play）、format.clock
+ * [INPUT]: api（blob / llmChat）、jobs.llmReady、modelResolve 全局默认、settings.Provider、store（seek/play）、format.clock
  * [OUTPUT]: HighlightClip/Bundle、抽取 runHighlights、试看、文案、手动 clip、saveClipExport（记住导出路径）
  * [POS]: 高光领域模型；分窗与原站同构 + quick/75s 超时 + progress；blob `highlights`；剪视频工作室消费同一 Clip
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
@@ -9,7 +9,7 @@ import { api, errText, type Episode, type Segment } from "./api";
 import { clock } from "./format";
 import { resolveLocale, tNow } from "./i18n";
 import { llmReady } from "./jobs";
-import { resolveChatModel } from "./modelResolve";
+import { resolveTaskModel, resolveTaskProvider } from "./modelResolve";
 import type { Provider } from "./settings";
 import { seekSoon, useStore } from "../store";
 
@@ -430,9 +430,9 @@ export function deduplicateHighlights(clips: HighlightClip[], maxCount: number):
 
 function chatProvider(): Provider | null {
   const settings = useStore.getState().settings;
-  const p = settings.providers[settings.chatProvider];
+  const p = resolveTaskProvider(settings, "default");
   if (!p) return null;
-  return { ...p, model: resolveChatModel(settings, p) };
+  return { ...p, model: resolveTaskModel(settings, "default", p) };
 }
 
 const WINDOW_TIMEOUT_MS = 75_000;
@@ -469,7 +469,7 @@ async function llmJson(opts: {
   signal?: AbortSignal;
 }): Promise<string> {
   if (opts.signal?.aborted) throw new Error(tNow("（已停止）"));
-  const model = resolveChatModel(useStore.getState().settings, opts.provider);
+  const model = resolveTaskModel(useStore.getState().settings, "default", opts.provider);
   const jobId = `llm-json-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   const onAbort = () => {
     void api.cancelJob(jobId).catch(() => {});
@@ -746,7 +746,7 @@ export async function runHighlights(
   aborts.set(ep.id, ctl);
   try {
     if (!segments.length) throw new Error(tNow("需要先有字幕才能提取高光"));
-    const ready = await llmReady("chat");
+    const ready = await llmReady("default");
     if (!ready || !provider?.model) {
       throw Object.assign(new Error(tNow("请先在设置里连接 AI 模型")), { setup: true });
     }
@@ -848,7 +848,7 @@ export async function polishClipCopy(opts: {
 }): Promise<PolishedClipCopy> {
   const { ep, segments, zh, startIdx, endIdx, signal } = opts;
   const ranges = opts.ranges?.length ? opts.ranges : [{ startIdx, endIdx }];
-  const ready = await llmReady("chat");
+  const ready = await llmReady("default");
   const provider = chatProvider();
   if (!ready || !provider?.model) {
     throw Object.assign(new Error(tNow("请先在设置里连接 AI 模型")), { setup: true });

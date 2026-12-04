@@ -1,21 +1,25 @@
 /**
- * [INPUT]: 页内 episode；store；jobs；offline；YtEngine；SeekHighlights；pieces；SubtitleOverlay
- * [OUTPUT]: 媒体切换 + 封面/视频槽（含 .video-cq 容器与全屏 idle/theater-bar）+ AudioSubtitles（now/next）+ ControlsBar
+ * [INPUT]: 页内 episode；store（含 skipBack/skipForward 秒数）；jobs；offline；YtEngine；SeekHighlights；pieces；SubtitleOverlay
+ * [OUTPUT]: 媒体切换 + 封面/视频槽（含 .video-cq 容器与全屏 idle/theater-bar）+ AudioSubtitles（now/next）+ ControlsBar（含倍速设置条弹层）
  * [POS]: 单集左栏播控；页 episode 与 store.current 正交；全屏时 2.5s 静默隐退底栏与 Aa
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
+import { skipBackOf, skipForwardOf } from "../lib/settings";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Check,
+  ChevronUp,
   HardDriveDownload,
   ListMusic,
   Loader2,
   Maximize2,
   Minimize2,
+  Minus,
   Pause,
   Play,
+  Plus,
   RotateCcw,
   RotateCw,
   SlidersHorizontal,
@@ -145,6 +149,7 @@ function AudioSubtitles({
   progressFallback: number;
 }) {
   const t = useT();
+  const origFirst = useStore((s) => s.settings.subtitleOrder === "orig-first");
   const readIndex = useSubtitleRead((s) => (s.episodeId === episodeId ? s.lineIndex : null));
   const gapLeft = useStore((s) =>
     s.current?.id === episodeId && s.gapEnd && s.rawTime != null
@@ -185,7 +190,7 @@ function AudioSubtitles({
       </div>
     );
   }
-  if (!segs.length || pos.i < 0) return null;
+  if (mode === "off" || !segs.length || pos.i < 0) return null;
   const { i, k } = pos;
   const seg = segs[i]!;
   const origPs = pieces(seg.text, isCjk(seg.text));
@@ -238,18 +243,19 @@ function AudioSubtitles({
     const showZh = Boolean(l.zh && mode !== "original");
     const showOrig = mode !== "translation" || !l.zh;
     if (!showZh && !showOrig) return null;
+    const zhEl = showZh ? <p key="zh" className="sub-zh">{l.zh}</p> : null;
+    const origEl = showOrig ? (
+      <p key="orig" className="sub-orig">
+        {role === "now" && l.words?.length && readIndex == null ? (
+          <KaraokeText words={l.words} episodeId={episodeId} fallback={l.orig} />
+        ) : (
+          l.orig
+        )}
+      </p>
+    ) : null;
     return (
       <div key={key} className={`asub-line ${role}`} aria-hidden={role === "next"}>
-        {showZh && <p className="sub-zh">{l.zh}</p>}
-        {showOrig && (
-          <p className="sub-orig">
-            {role === "now" && l.words?.length && readIndex == null ? (
-              <KaraokeText words={l.words} episodeId={episodeId} fallback={l.orig} />
-            ) : (
-              l.orig
-            )}
-          </p>
-        )}
+        {origFirst ? [origEl, zhEl] : [zhEl, origEl]}
       </div>
     );
   };
@@ -265,7 +271,193 @@ function AudioSubtitles({
   );
 }
 
-const RATES = [0.75, 1, 1.25, 1.5, 1.75, 2];
+const RATE_MIN = 0.5;
+const RATE_MAX = 2;
+const RATE_STEP = 0.05;
+const RATE_PRESETS = [0.75, 1, 1.25, 1.5, 1.75, 2] as const;
+const RATE_TICKS = [0.5, 1, 1.5, 2] as const;
+const formatRate = (r: number) => `${Number(r.toFixed(2))}×`;
+
+/** 倍速控制：点击展开带明显滑条与刻度/预设档位的浮层，不再盲点循环切换。 */
+function PlaybackRateControl({
+  episode,
+  rate,
+  disabled,
+}: {
+  episode?: Episode;
+  rate: number;
+  disabled: boolean;
+}) {
+  const t = useT();
+  const [open, setOpen] = useState(false);
+  const boxRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (disabled && open) setOpen(false);
+  }, [disabled, open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: PointerEvent) => {
+      if (!boxRef.current?.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", onDown);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      document.removeEventListener("pointerdown", onDown);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  }, [open]);
+
+  const clampedRate = Math.round(Math.min(RATE_MAX, Math.max(RATE_MIN, rate)) * 100) / 100;
+  const fillPct = ((clampedRate - RATE_MIN) / (RATE_MAX - RATE_MIN)) * 100;
+  const isCustom = Math.abs(clampedRate - 1) > 0.001;
+
+  const applyRate = (next: number) => {
+    const clamped = Math.round(Math.min(RATE_MAX, Math.max(RATE_MIN, next)) * 100) / 100;
+    const st = useStore.getState();
+    st.player?.setRate(clamped);
+    if (episode?.showId) {
+      void st.saveSettings(
+        {
+          playbackRate: clamped,
+          showRates: { ...(st.settings.showRates ?? {}), [episode.showId]: clamped },
+        },
+        true,
+      );
+    } else {
+      void st.saveSettings({ playbackRate: clamped }, true);
+    }
+  };
+
+  return (
+    <div className="media-pop-wrap rate-pop-wrap" ref={boxRef}>
+      <button
+        type="button"
+        className={`rate-btn${open ? " open" : ""}${isCustom ? " active" : ""}${clampedRate >= 2 ? " fast" : ""}`}
+        title={t("播放速度（按节目记忆）")}
+        aria-label={t("倍速 {rate}×", { rate: Number(clampedRate.toFixed(2)) })}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        disabled={disabled}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <span>{formatRate(clampedRate)}</span>
+        <ChevronUp size={12} className="rate-caret" aria-hidden />
+      </button>
+      {open && (
+        <div
+          className="rate-pop"
+          role="dialog"
+          aria-label={t("播放速度")}
+          onWheel={(e) => {
+            if (!e.deltaY) return;
+            e.preventDefault();
+            applyRate(clampedRate + (e.deltaY < 0 ? RATE_STEP : -RATE_STEP));
+          }}
+        >
+          <div className="rate-pop-head">
+            <span className="rate-pop-title">{t("播放速度")}</span>
+            <div className="rate-pop-val">
+              <span className={`rate-pop-num num${isCustom ? " on" : ""}`}>
+                {formatRate(clampedRate)}
+              </span>
+              {isCustom && (
+                <button
+                  type="button"
+                  className="rate-reset-btn"
+                  title={t("恢复原速")}
+                  onClick={() => applyRate(1)}
+                >
+                  {t("原速")}
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="rate-slider-row">
+            <button
+              type="button"
+              className="rate-step-btn"
+              title={t("减慢播放")}
+              aria-label={t("减慢播放")}
+              disabled={clampedRate <= RATE_MIN}
+              onClick={() => applyRate(clampedRate - RATE_STEP)}
+            >
+              <Minus size={13} />
+            </button>
+            <div className="rate-track-wrap">
+              <input
+                className="rate-slider"
+                type="range"
+                min={RATE_MIN}
+                max={RATE_MAX}
+                step={RATE_STEP}
+                value={clampedRate}
+                style={{ "--fill": `${fillPct}%` } as React.CSSProperties}
+                aria-label={t("播放速度")}
+                aria-valuetext={formatRate(clampedRate)}
+                onChange={(e) => applyRate(Number(e.target.value))}
+              />
+              <div className="rate-ticks" aria-hidden>
+                {RATE_TICKS.map((tick) => {
+                  const left = ((tick - RATE_MIN) / (RATE_MAX - RATE_MIN)) * 100;
+                  const reached = clampedRate + 0.001 >= tick;
+                  return (
+                    <span
+                      key={tick}
+                      className={`rate-tick${reached ? " reached" : ""}${tick === 1 ? " base" : ""}`}
+                      style={{ left: `${left}%` }}
+                    >
+                      <i className="rate-tick-mark" />
+                      <span className="rate-tick-label">{tick}×</span>
+                    </span>
+                  );
+                })}
+              </div>
+            </div>
+            <button
+              type="button"
+              className="rate-step-btn"
+              title={t("加快播放")}
+              aria-label={t("加快播放")}
+              disabled={clampedRate >= RATE_MAX}
+              onClick={() => applyRate(clampedRate + RATE_STEP)}
+            >
+              <Plus size={13} />
+            </button>
+          </div>
+
+          <fieldset className="rate-presets" aria-label={t("常用倍速")}>
+            {RATE_PRESETS.map((preset) => {
+              const active = Math.abs(clampedRate - preset) < 0.005;
+              return (
+                <button
+                  key={preset}
+                  type="button"
+                  className={`rate-preset${active ? " on" : ""}`}
+                  aria-pressed={active}
+                  onClick={() => applyRate(preset)}
+                >
+                  {preset}×
+                </button>
+              );
+            })}
+          </fieldset>
+
+          {episode?.showId && <div className="rate-pop-foot">{t("播放速度（按节目记忆）")}</div>}
+        </div>
+      )}
+    </div>
+  );
+}
 
 /** 视频全屏：布局 theater + 窗口全屏。macOS WebView 不启用 element Fullscreen API。 */
 export function toggleTheater(on?: boolean) {
@@ -521,16 +713,19 @@ function ControlsBar({
   showDsp?: boolean;
 }) {
   const t = useT();
+  const skipBack = useStore((s) => skipBackOf(s.settings));
+  const skipForward = useStore((s) => skipForwardOf(s.settings));
   const queueLen = useQueue((s) => s.items.length);
+  const clipTools = useStore((s) => s.settings.clipTools !== false);
   const fill = `${shownLength ? Math.min(100, (shownBarTime / shownLength) * 100) : 0}%`;
   return (
     <div className={`controls${compact ? " compact" : ""}`}>
       <button
         type="button"
         className="icon-btn"
-        title={t("后退 15 秒")}
+        title={t("后退 {n} 秒", { n: skipBack })}
         disabled={!live}
-        onClick={() => useStore.getState().player?.seek(Math.max(0, shownSubTime - 15))}
+        onClick={() => useStore.getState().player?.seek(Math.max(0, shownSubTime - skipBack))}
       >
         <RotateCcw size={16} />
       </button>
@@ -553,15 +748,15 @@ function ControlsBar({
       <button
         type="button"
         className="icon-btn"
-        title={t("前进 30 秒")}
+        title={t("前进 {n} 秒", { n: skipForward })}
         disabled={!live}
-        onClick={() => useStore.getState().player?.seek(shownSubTime + 30)}
+        onClick={() => useStore.getState().player?.seek(shownSubTime + skipForward)}
       >
         <RotateCw size={16} />
       </button>
       <span className="time">{clock(shownBarTime)}</span>
       <div className="seek-wrap">
-        {!compact && live && (
+        {!compact && live && clipTools && (
           <SeekHighlights
             episodeId={episodeId}
             length={shownLength}
@@ -635,27 +830,7 @@ function ControlsBar({
       )}
       {showDsp && !compact && <DspControl />}
       <VolumeControl />
-      <button
-        type="button"
-        className={`rate-btn${rate >= 2 ? " fast" : ""}`}
-        title={t("播放速度（按节目记忆）")}
-        disabled={!live}
-        onClick={() => {
-          const next = RATES[(RATES.indexOf(rate) + 1) % RATES.length] ?? 1;
-          const st = useStore.getState();
-          st.player?.setRate(next);
-          if (episode?.showId) {
-            void st.saveSettings({
-              playbackRate: next,
-              showRates: { ...(st.settings.showRates ?? {}), [episode.showId]: next },
-            });
-          } else {
-            void st.saveSettings({ playbackRate: next });
-          }
-        }}
-      >
-        {rate}x
-      </button>
+      <PlaybackRateControl episode={episode} rate={rate} disabled={!live} />
     </div>
   );
 }
@@ -964,6 +1139,7 @@ export function PlayerBar({ episode }: { episode: Episode }) {
               <div className="theater-bar" onClick={(e) => e.stopPropagation()}>
                 <p className="theater-title clamp1">{source.title}</p>
                 <ControlsBar
+                  episode={source}
                   episodeId={source.id}
                   live={live}
                   busy={busy}

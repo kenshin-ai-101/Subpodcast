@@ -55,16 +55,17 @@ function ensureAlignListen() {
     if (stage === "video" && !isYt) return;
     if (stage !== "video" && isYt) return;
     const prev = s.align?.id === episodeId ? s.align : null;
+    const stillWorking = prev?.status === "working" && stage !== "video";
     s.set({
       align: {
         id: episodeId,
-        status: stage === "quick" && prev?.status === "working" ? "working" : "aligned",
+        status: stillWorking ? "working" : "aligned",
         map,
         path: prev?.path ?? null,
-        localBytes: prev?.localBytes ?? map.playBytes ?? 0,
+        localBytes: map.playBytes || prev?.localBytes || 0,
       },
     });
-    if (!isYt) audioBridge?.onMapUpdated(episodeId, null, prev?.localBytes ?? map.playBytes ?? 0);
+    if (!isYt) audioBridge?.onMapUpdated(episodeId, null, map.playBytes || prev?.localBytes || 0);
   });
 }
 
@@ -271,7 +272,9 @@ export async function alignCurrent(force = false) {
     if (!isYt) audioBridge?.onMapUpdated(ep.id, r.path, r.localBytes);
     if (force) {
       if (r.status === "aligned") {
-        useStore.getState().notify(tNow("字幕已按你听到的音频重新对齐"));
+        useStore
+          .getState()
+          .notify(isYt ? tNow("字幕已按视频重新对齐") : tNow("字幕已按你听到的音频重新对齐"));
       } else if (r.status === "same") {
         useStore.getState().notify(tNow("字幕和你听到的音频是同一个版本，不用对齐"));
       } else {
@@ -296,24 +299,32 @@ export async function alignCurrent(force = false) {
   }
 }
 
-/** 手调后立刻生效、同步 UI 时钟并落盘。 */
+/** 手调后立刻生效、同步 UI 时钟并落盘（兼容音频 tmap 与视频 tmap-video）。 */
 export async function setManualMap(map: TimeMap) {
   const s = useStore.getState();
   if (!s.current) return;
   const epId = s.current.id;
+  const isYt = usesYtEngine(s.current, s.audioOnly);
   const was = s.align?.id === epId ? s.align : null;
   const empty = !map.pieces.length;
+  const effectiveMap = empty ? null : map;
+  const raw = audioBridge?.getRawTime(epId) ?? s.rawTime ?? s.time;
   s.set({
     align: {
       id: epId,
       status: empty ? "same" : "aligned",
-      map: empty ? null : map,
+      map: effectiveMap,
       path: was?.path ?? null,
       localBytes: was?.localBytes ?? map.playBytes,
     },
+    ...(isYt ? { time: toContent(effectiveMap, raw).at } : {}),
   });
-  audioBridge?.onMapUpdated(epId, null, was?.localBytes ?? map.playBytes);
-  await api.saveTimeMap(epId, map).catch(() => {});
+  if (isYt) {
+    await api.setBlob(epId, "tmap-video", JSON.stringify(map)).catch(() => {});
+  } else {
+    audioBridge?.onMapUpdated(epId, null, was?.localBytes ?? map.playBytes);
+    await api.saveTimeMap(epId, map).catch(() => {});
+  }
 }
 
 /** 从当前句起整体平移 secs（负=字幕更早出现）。 */

@@ -6,7 +6,7 @@
  */
 import { useCallback, useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { Check, Loader2, LogIn, LogOut, RefreshCw, Youtube } from "lucide-react";
+import { Check, Loader2, LogIn, RefreshCw } from "lucide-react";
 import { api, errText } from "../lib/api";
 import { useT } from "../lib/i18n";
 import { useStore } from "../store";
@@ -111,34 +111,21 @@ export function YouTubeAccount({
     );
   }
 
+  // 设置 › 高级功能：与参考端同构的一行——左侧状态文字，右侧单个动作
   return (
-    <div className="yt-acct-row">
-      <div className="yt-acct-info">
-        <span className="yt-acct-title">
-          <Youtube size={15} /> {t("YouTube 账号")}
+    <div className="field">
+      <span>{t("YouTube 账号")}</span>
+      <div className="key-row">
+        <span className="small yt-account-state">
+          {signedIn ? t("已在声译里登录") : opening ? t("在弹出的窗口里登录…") : t("未登录")}
         </span>
-        <span className="muted small">
-          {signedIn
-            ? t("已在应用内登录，可用于导入订阅与自动绕过机器人验证。")
-            : t("登录态仅保存在本机 WebView 中，用于一键导入订阅和解除风控限制。")}
-        </span>
-      </div>
-      <div className="yt-acct-actions">
         {signedIn ? (
-          <>
-            <span className="pill ok">
-              <Check size={12} /> {t("已登录")}
-            </span>
-            <button type="button" className="btn sm" onClick={() => void signIn()} disabled={opening}>
-              {t("切换账号")}
-            </button>
-            <button type="button" className="btn sm ghost" onClick={() => void signOut()}>
-              <LogOut size={13} /> {t("退出")}
-            </button>
-          </>
+          <button type="button" className="btn sm" onClick={() => void signOut()}>
+            {t("退出")}
+          </button>
         ) : (
-          <button type="button" className="btn sm primary" onClick={() => void signIn()} disabled={opening}>
-            {opening ? <Loader2 size={13} className="spin" /> : <LogIn size={13} />} {t("登录 YouTube")}
+          <button type="button" className="btn sm" onClick={() => void signIn()} disabled={opening}>
+            {t("登录 YouTube")}
           </button>
         )}
       </div>

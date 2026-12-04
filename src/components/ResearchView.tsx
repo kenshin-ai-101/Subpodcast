@@ -1,582 +1,682 @@
 /**
- * [INPUT]: api.searchLibrary / llmChat / getBlob / setBlob / getEpisode；Markdown；exportMd；store
- * [OUTPUT]: ResearchView — 跨节目研究工作台（双语查词扩展 + 检索迹 + [E1 @ mm:ss] 可点引用 + 多轮会话历史 + MD 导出）
- * [POS]: 全局 Mod+Shift+F 或侧栏「研究」进入，基于已转写字幕、个人笔记、AI 金句与导读做跨播客综合检索问答
+ * [INPUT]: lib/research 的会话持久化与三段式流水线（expandTerms → searchEvidence → answerWithEvidence）；
+ *          api.libraryStats（可检索节目/单集计数与按节目清单）/ getEpisode；playback.seekEpisode；
+ *          ChatTools.ModelPicker；ResearchTurn 的 UserTurn / AssistantTurn；exportMd；clipboard；store
+ * [OUTPUT]: ResearchView —— 跨播客研究对话工作台
+ * [POS]: 侧栏「跨播客研究」或全局 ⌘⇧F 进入（笔记页/划词条可带 prompt 预填）。单栏对话：
+ *        顶栏（会话标题 + 已索引胶囊 + 历史研究弹层 + 新对话）→ 消息流（空态示例问 / 回合列表 / 回到底部）→
+ *        复合输入框（编辑重发横幅 + 生效筛选胶囊 + 检索范围弹层 + 模型选择 + 发送/停止）
  * [PROTOCOL]: 变更时更新此头部，然后检查 src/CLAUDE.md
  */
-import { useEffect, useRef, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
-import { useShallow } from "zustand/react/shallow";
+
 import {
+  ArrowDown,
+  ArrowUp,
+  Check,
   ChevronDown,
-  Copy,
-  Download,
-  Loader2,
-  Plus,
-  Search,
-  Send,
+  History,
+  SlidersHorizontal,
   Sparkles,
   Square,
+  SquarePen,
   Trash2,
+  X,
 } from "lucide-react";
-import { api, errText, type LibraryHit } from "../lib/api";
-import { copyMarkdown, exportMarkdownFile } from "../lib/exportMd";
-import { clock } from "../lib/format";
-import { resolveLocale, useT } from "../lib/i18n";
-import { llmReady } from "../lib/jobs";
-import { resolveChatModel } from "../lib/modelResolve";
+import { type ReactNode, type RefObject, useEffect, useMemo, useRef, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
+import { api, type ChatMessage, errText, type LibraryHit, type LibraryStats } from "../lib/api";
+import { writeClipboardText } from "../lib/clipboard";
+import { exportMarkdownFile } from "../lib/exportMd";
+import { useT } from "../lib/i18n";
 import { showName } from "../lib/picks";
 import { seekEpisode } from "../lib/playback";
+import {
+  answerWithEvidence,
+  chatProviderLabel,
+  chatTarget,
+  compactThreads,
+  expandTerms,
+  loadThreads,
+  newThread,
+  type ResearchScope,
+  type ResearchThread,
+  type ResearchTurn,
+  type RunHandle,
+  saveThreads,
+  searchEvidence,
+  stopRun,
+  turnMarkdown,
+} from "../lib/research";
 import { useStore } from "../store";
-import { Markdown } from "./Markdown";
+import { ModelPicker } from "./ChatTools";
+import { LibraryAskArt } from "./Illustrations";
+import { AssistantTurn, UserTurn } from "./ResearchTurn";
+import { Tooltip } from "./Tooltip";
 
-interface ResearchTurn {
-  id: string;
-  question: string;
-  answer: string;
-  hits: LibraryHit[];
-  expandedTerms: string[];
-  createdAt: number;
+// ============================================================
+// 轻量锚定弹层：点外部 / Esc 关闭
+// ============================================================
+
+function Pop({
+  open,
+  onClose,
+  anchor,
+  className,
+  children,
+}: {
+  open: boolean;
+  onClose: () => void;
+  anchor: RefObject<HTMLElement | null>;
+  className: string;
+  children: ReactNode;
+}) {
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: PointerEvent) => {
+      if (!anchor.current?.contains(e.target as Node)) onClose();
+    };
+    const esc = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    document.addEventListener("pointerdown", away);
+    window.addEventListener("keydown", esc);
+    return () => {
+      document.removeEventListener("pointerdown", away);
+      window.removeEventListener("keydown", esc);
+    };
+  }, [open, onClose, anchor]);
+  return open ? <div className={`rc-pop ${className}`}>{children}</div> : null;
 }
 
-interface ResearchThread {
-  id: string;
-  title: string;
-  turns: ResearchTurn[];
-  updatedAt: number;
-}
-
-const THREADS_KEY_EP = "_app";
-const THREADS_KEY_KIND = "research-threads";
-
-const KIND_LABELS: Record<LibraryHit["kind"], string> = {
-  note: "笔记",
-  quote: "金句",
-  summary: "导读",
-  "deep-read": "精读",
-  article: "长文",
-  "official-doc": "精校稿",
-  transcript: "字幕",
-  episode: "单集",
-};
-
-const RANGE_OPTIONS = [
-  { id: "all", label: "全部时间", days: 0 },
-  { id: "30d", label: "近 30 天", days: 30 },
-  { id: "90d", label: "近 90 天", days: 90 },
-  { id: "365d", label: "近 1 年", days: 365 },
-] as const;
+// ============================================================
+// 主视图
+// ============================================================
 
 export function ResearchView({ initialPrompt }: { initialPrompt?: string }) {
   const t = useT();
-  const { shows, settings, openEpisode, set } = useStore(
+  const { settings, notify, openEpisode, openSettings } = useStore(
     useShallow((s) => ({
-      shows: s.shows,
       settings: s.settings,
+      notify: s.notify,
       openEpisode: s.openEpisode,
-      set: s.set,
+      openSettings: s.openSettings,
     })),
   );
 
+  const [stats, setStats] = useState<LibraryStats | null>(null);
   const [threads, setThreads] = useState<ResearchThread[]>([]);
-  const [activeId, setActiveId] = useState<string | null>(null);
-  const [query, setQuery] = useState(initialPrompt ?? "");
-  const [selectedShowId, setSelectedShowId] = useState<string>("all");
-  const [rangeId, setRangeId] = useState<(typeof RANGE_OPTIONS)[number]["id"]>("all");
-  const [mode, setMode] = useState<"all" | "transcripts" | "notes">("all");
+  const [thread, setThread] = useState<ResearchThread>(() => newThread());
+  const [question, setQuestion] = useState(initialPrompt ?? "");
   const [running, setRunning] = useState(false);
-  const [stage, setStage] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const [openTrace, setOpenTrace] = useState<Record<string, boolean>>({});
-  const jobIdRef = useRef<string | null>(null);
-  const streamBufRef = useRef("");
-  const scrollRef = useRef<HTMLDivElement>(null);
+  const [editIdx, setEditIdx] = useState<number | null>(null);
+  const [scopeOpen, setScopeOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [atBottom, setAtBottom] = useState(true);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const runRef = useRef<RunHandle | null>(null);
+  const scopeBox = useRef<HTMLDivElement>(null);
+  const historyBox = useRef<HTMLDivElement>(null);
+  const scroller = useRef<HTMLDivElement>(null);
+  const endRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+
+  const focusInput = () => window.setTimeout(() => inputRef.current?.focus(), 0);
 
   useEffect(() => {
-    if (initialPrompt) setQuery(initialPrompt);
+    void api
+      .libraryStats()
+      .then(setStats)
+      .catch(() => {});
+    void loadThreads().then(setThreads);
+    return () => stopRun(runRef.current);
+  }, []);
+
+  // 外部带问题进入（笔记页 / 划词条）：开新会话并预填
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 只由外部投递的 prompt 驱动
+  useEffect(() => {
+    if (!initialPrompt) return;
+    stopRun(runRef.current);
+    setThread(newThread());
+    setEditIdx(null);
+    setQuestion(initialPrompt);
+    focusInput();
   }, [initialPrompt]);
 
+  const last = thread.turns[thread.turns.length - 1];
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 回合数、流式正文与阶段变化都要贴底
   useEffect(() => {
-    let live = true;
-    void api
-      .getBlob(THREADS_KEY_EP, THREADS_KEY_KIND)
-      .then((raw) => {
-        if (!live || !raw) return;
-        try {
-          const parsed = JSON.parse(raw) as ResearchThread[];
-          if (Array.isArray(parsed)) {
-            setThreads(parsed);
-            if (parsed.length && !activeId) setActiveId(parsed[0].id);
-          }
-        } catch {
-          /* ignore */
-        }
-      })
-      .catch(() => {});
-    return () => {
-      live = false;
-    };
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+    if (atBottom) endRef.current?.scrollIntoView({ block: "end" });
+  }, [thread.turns.length, last?.content, last?.status, atBottom]);
 
-  const persistThreads = (next: ResearchThread[]) => {
-    setThreads(next);
-    void api.setBlob(THREADS_KEY_EP, THREADS_KEY_KIND, JSON.stringify(next.slice(0, 24))).catch(() => {});
+  // 输入框随内容长高（上限交给 CSS max-height）
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 依赖 question 触发重新测量
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${el.scrollHeight}px`;
+  }, [question]);
+
+  const onScroll = () => {
+    const el = scroller.current;
+    if (el) setAtBottom(el.scrollHeight - el.scrollTop - el.clientHeight < 72);
   };
 
-  const activeThread = threads.find((th) => th.id === activeId) ?? null;
+  // ---------- 会话写入：当前会话 + 历史列表 + 落盘 ----------
 
-  const jumpHit = async (hit: LibraryHit, overrideSec?: number) => {
+  const commit = (next: ResearchThread) => {
+    setThread(next);
+    if (!next.turns.length) return;
+    setThreads((prev) => {
+      const list = compactThreads([next, ...prev.filter((x) => x.id !== next.id)]);
+      saveThreads(list);
+      return list;
+    });
+  };
+
+  const removeThread = (id: string) => {
+    setThreads((prev) => {
+      const list = prev.filter((x) => x.id !== id);
+      saveThreads(list);
+      return list;
+    });
+  };
+
+  // ---------- 跳转原片 ----------
+
+  const jumpToHit = async (hit: LibraryHit, at?: number) => {
     const ep = await api.getEpisode(hit.episodeId).catch(() => null);
-    if (!ep) return;
+    if (!ep) {
+      notify(t("找不到这期节目，可能已取消订阅"));
+      return;
+    }
     openEpisode(ep);
-    const sec = overrideSec ?? hit.time;
-    if (sec != null && sec >= 0) {
-      window.setTimeout(() => seekEpisode(ep, sec), 120);
-    }
+    const sec = at ?? hit.time;
+    if (typeof sec === "number" && sec >= 0) seekEpisode(ep, sec);
   };
 
-  const expandBilingualTerms = async (q: string): Promise<string[]> => {
-    const hasCjk = /[\u4e00-\u9fff]/.test(q);
-    try {
-      const target = hasCjk ? "en" : "zh-CN";
-      const [translated] = await api.translateTexts([q], target);
-      if (!translated?.trim() || translated.trim().toLowerCase() === q.trim().toLowerCase()) return [];
-      const pieces = translated
-        .split(/[\s,，、;；/]+/)
-        .map((s) => s.trim())
-        .filter((s) => s.length >= 2);
-      return Array.from(new Set([translated.trim(), ...pieces])).slice(0, 6);
-    } catch {
-      return [];
-    }
-  };
+  // ---------- 研究流水线 ----------
 
-  const stopRun = () => {
-    if (jobIdRef.current) {
-      void api.cancelJob(jobIdRef.current).catch(() => {});
-      jobIdRef.current = null;
-    }
-    setRunning(false);
-    setStage("");
-  };
-
-  const runQuery = async (override?: string) => {
-    const q = (override ?? query).trim();
+  const runResearch = async (raw?: string, baseOverride?: ResearchTurn[]) => {
+    const q = (raw ?? question).trim();
     if (!q || running) return;
-    setQuery("");
-    setError(null);
+    const target = chatTarget(settings);
+    if (!target) {
+      openSettings("ai");
+      return;
+    }
+
+    const base = baseOverride ?? (editIdx != null ? thread.turns.slice(0, editIdx) : thread.turns);
+    setEditIdx(null);
+    if (raw == null) setQuestion("");
+
+    const now = Date.now();
+    const asstId = `a-${now.toString(36)}`;
+    let working: ResearchThread = {
+      ...thread,
+      title: base.length ? thread.title : q.slice(0, 48),
+      updatedAt: now,
+      turns: [
+        ...base,
+        { id: `u-${now.toString(36)}`, role: "user", content: q, ts: now },
+        {
+          id: asstId,
+          role: "assistant",
+          content: "",
+          hits: [],
+          terms: [],
+          model: chatProviderLabel(target),
+          status: "expand",
+          ts: now,
+        },
+      ],
+    };
+    commit(working);
+    setAtBottom(true);
     setRunning(true);
-    setStage(t("正在扩展双语检索词并检索资料库…"));
 
-    const range = RANGE_OPTIONS.find((r) => r.id === rangeId);
-    const sinceMs = range && range.days > 0 ? Date.now() - range.days * 86400_000 : undefined;
-    const showIds = selectedShowId !== "all" ? [selectedShowId] : undefined;
+    stopRun(runRef.current);
+    const run: RunHandle = { stopped: false };
+    runRef.current = run;
 
-    let unlisten: (() => void) | undefined;
-    try {
-      const expandedTerms = await expandBilingualTerms(q);
-      const hits = await api.searchLibrary({
-        query: q,
-        limit: 22,
-        showIds,
-        sinceMs,
-        mode,
-        extraTerms: expandedTerms,
-      });
-
-      const turnId = `turn-${Date.now().toString(36)}`;
-      const baseTurn: ResearchTurn = {
-        id: turnId,
-        question: q,
-        answer: "",
-        hits,
-        expandedTerms,
-        createdAt: Date.now(),
+    const patch = (p: Partial<ResearchTurn>) => {
+      working = {
+        ...working,
+        updatedAt: Date.now(),
+        turns: working.turns.map((x) => (x.id === asstId ? { ...x, ...p } : x)),
       };
+      commit(working);
+    };
+    const contextHint = base
+      .filter((m) => m.role === "user")
+      .slice(-2)
+      .map((m) => m.content)
+      .join("\n");
+    const history: ChatMessage[] = base
+      .filter((m) => m.content.trim() && m.status !== "error")
+      .map((m) => ({ role: m.role, content: m.content }));
 
-      let threadId = activeId;
-      let nextThreads = [...threads];
-      if (!threadId || !nextThreads.some((th) => th.id === threadId)) {
-        threadId = `th-${Date.now().toString(36)}`;
-        nextThreads = [
-          { id: threadId, title: q.slice(0, 32), turns: [baseTurn], updatedAt: Date.now() },
-          ...nextThreads,
-        ];
-        setActiveId(threadId);
-      } else {
-        nextThreads = nextThreads.map((th) =>
-          th.id === threadId ? { ...th, turns: [...th.turns, baseTurn], updatedAt: Date.now() } : th,
-        );
-      }
-      setThreads(nextThreads);
-      setOpenTrace((m) => ({ ...m, [turnId]: !hits.length }));
+    try {
+      const terms = await expandTerms(target, q, contextHint, run);
+      if (run.stopped) throw new Error("stopped");
+      patch({ terms, status: "search" });
 
+      const hits = await searchEvidence(working, q, terms);
+      if (run.stopped) throw new Error("stopped");
       if (!hits.length) {
-        const emptyAnswer = t("本地资料库里暂未检索到与该问题直接相关的字幕、笔记或金句。可以先为相关节目生成字幕，或放宽筛选范围。");
-        const updated = nextThreads.map((th) =>
-          th.id === threadId
-            ? {
-                ...th,
-                turns: th.turns.map((tu) => (tu.id === turnId ? { ...tu, answer: emptyAnswer } : tu)),
-              }
-            : th,
-        );
-        persistThreads(updated);
-        return;
-      }
-
-      const ready = await llmReady("chat");
-      const provider = settings.providers[settings.chatProvider];
-      const model = provider ? resolveChatModel(settings, provider) : "";
-      if (!ready || !provider || !model) {
-        const fallback = t("已检索到 {n} 条相关资料（见下方来源迹）。配置 AI 模型后可自动跨节目综合回答。", {
-          n: hits.length,
-        });
-        const updated = nextThreads.map((th) =>
-          th.id === threadId
-            ? {
-                ...th,
-                turns: th.turns.map((tu) => (tu.id === turnId ? { ...tu, answer: fallback } : tu)),
-              }
-            : th,
-        );
-        persistThreads(updated);
-        setOpenTrace((m) => ({ ...m, [turnId]: true }));
-        return;
-      }
-
-      setStage(t("已命中 {n} 条资料，正在跨节目综合分析…", { n: hits.length }));
-      const evidence = hits
-        .map((h, idx) => {
-          const id = `E${idx + 1}`;
-          const stamp = h.time != null ? ` @ ${clock(h.time)}` : "";
-          return `[${id}${stamp}] (${KIND_LABELS[h.kind]} · ${showName(h.showTitle)} · 《${h.episodeTitle}》)\n${h.snippet}`;
-        })
-        .join("\n\n");
-
-      const loc = resolveLocale(settings.uiLang);
-      const outLang = loc === "en" ? "English" : loc === "zh-TW" ? "繁體中文" : "简体中文";
-      const system = `你是用户的跨播客研究助手。请严格基于下面给出的本地检索证据回答问题，不要编造证据之外的事实。
-输出语言：${outLang}
-引用规则：
-1. 每引用一条观点或事实，必须在句末标注来源编号，格式为 [E1] 或带时间戳 [E1 @ mm:ss]（若证据提供了时间戳）。
-2. 当多期节目存在共识、演进或分歧时，主动对比不同节目的视角。
-3. 结构清晰、信息密度高，用 Markdown 排版。`;
-
-      const prevTurns = (nextThreads.find((th) => th.id === threadId)?.turns ?? [])
-        .filter((tu) => tu.id !== turnId && tu.answer)
-        .slice(-3);
-      const messages: { role: "system" | "user" | "assistant"; content: string }[] = [
-        { role: "system", content: system },
-        ...prevTurns.flatMap((tu) => [
-          { role: "user" as const, content: tu.question },
-          { role: "assistant" as const, content: tu.answer },
-        ]),
-        { role: "user", content: `问题：${q}\n\n本地检索证据：\n${evidence}` },
-      ];
-
-      const jobId = `research-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      jobIdRef.current = jobId;
-      streamBufRef.current = "";
-      unlisten = await listen<{ requestId?: string; delta?: string }>("llm-delta", (ev) => {
-        if (ev.payload.requestId !== jobId || !ev.payload.delta) return;
-        streamBufRef.current += ev.payload.delta;
-        const partial = streamBufRef.current;
-        setThreads((cur) =>
-          cur.map((th) =>
-            th.id === threadId
-              ? {
-                  ...th,
-                  turns: th.turns.map((tu) => (tu.id === turnId ? { ...tu, answer: partial } : tu)),
-                }
-              : th,
+        patch({
+          status: "done",
+          content: t(
+            "在当前筛选范围的已收听文字稿、笔记与金句中，没有找到相关片段。可以先将更多单集转写或扩大筛选范围再试。",
           ),
-        );
-      });
-
-      const full = await api.llmChat({
-        provider: provider.id,
-        baseUrl: provider.baseUrl,
-        model,
-        protocol: provider.protocol,
-        stream: true,
-        thinkingMode: settings.thinkingMode ?? "auto",
-        jobId,
-        messages,
-      });
-      const finalAnswer = full || streamBufRef.current;
-      const saved = nextThreads.map((th) =>
-        th.id === threadId
-          ? {
-              ...th,
-              updatedAt: Date.now(),
-              turns: th.turns.map((tu) => (tu.id === turnId ? { ...tu, answer: finalAnswer } : tu)),
-            }
-          : th,
-      );
-      persistThreads(saved);
-    } catch (e) {
-      const msg = errText(e);
-      if (!/取消|cancel|停止/i.test(msg)) setError(msg);
-    } finally {
-      unlisten?.();
-      jobIdRef.current = null;
-      setRunning(false);
-      setStage("");
-      scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
-    }
-  };
-
-  const threadToMd = (th: ResearchThread): string => {
-    const out: string[] = [`# ${th.title}`, ""];
-    for (const turn of th.turns) {
-      out.push(`## ${turn.question}`, "", turn.answer, "");
-      if (turn.hits.length) {
-        out.push(`### ${t("参考来源")}`, "");
-        turn.hits.forEach((h, i) => {
-          const stamp = h.time != null ? ` @ ${clock(h.time)}` : "";
-          out.push(`- [E${i + 1}${stamp}] **${showName(h.showTitle)}** · 《${h.episodeTitle}》：${h.snippet}`);
         });
-        out.push("");
+        return;
       }
+      patch({ hits, status: "answer" });
+
+      const full = await answerWithEvidence({
+        settings,
+        target,
+        question: q,
+        hits,
+        history,
+        run,
+        onDelta: (text) => patch({ content: text }),
+      });
+      if (run.stopped) throw new Error("stopped");
+      patch({ content: full.trim() ? full : t("模型没有返回内容，请重试或换一个模型"), status: "done" });
+    } catch (e) {
+      const cur = working.turns.find((x) => x.id === asstId)?.content ?? "";
+      if (run.stopped) {
+        patch({ content: cur ? `${cur}\n\n${t("（已停止）")}` : t("（已停止）"), status: "done" });
+      } else {
+        patch({ content: t("出错了：{msg}", { msg: errText(e) }), status: "error" });
+      }
+    } finally {
+      if (runRef.current === run) runRef.current = null;
+      setRunning(false);
     }
-    return out.join("\n");
   };
+
+  // ---------- 回合操作 ----------
+
+  const retry = (asstIdx: number) => {
+    const prev = thread.turns[asstIdx - 1];
+    if (running || prev?.role !== "user") return;
+    void runResearch(prev.content, thread.turns.slice(0, asstIdx - 1));
+  };
+
+  /** 删除一问一答：点在任一侧都整对移除；删空则从历史中撤下。 */
+  const deletePair = (idx: number) => {
+    if (running) return;
+    const start =
+      thread.turns[idx]?.role === "assistant" && thread.turns[idx - 1]?.role === "user" ? idx - 1 : idx;
+    const count = thread.turns[start + 1]?.role === "assistant" ? 2 : 1;
+    const turns = [...thread.turns.slice(0, start), ...thread.turns.slice(start + count)];
+    const next = { ...thread, turns, updatedAt: Date.now() };
+    if (turns.length) commit(next);
+    else {
+      setThread(next);
+      removeThread(next.id);
+    }
+  };
+
+  const copy = async (id: string, text: string) => {
+    try {
+      await writeClipboardText(text);
+      setCopiedId(id);
+      window.setTimeout(() => setCopiedId((v) => (v === id ? null : v)), 1500);
+      notify(t("已复制"));
+    } catch (e) {
+      notify(errText(e));
+    }
+  };
+
+  const exportTurn = (turn: ResearchTurn, idx: number) => {
+    const prev = thread.turns[idx - 1];
+    const q = prev?.role === "user" ? prev.content : thread.title || t("跨播客研究");
+    void exportMarkdownFile(q.slice(0, 40) || "Subpodcast-Research", turnMarkdown(q, turn));
+  };
+
+  const startNew = () => {
+    stopRun(runRef.current);
+    setEditIdx(null);
+    setQuestion("");
+    setThread(newThread());
+    focusInput();
+  };
+
+  // ---------- 检索范围 ----------
+
+  const setScope = (scope: ResearchScope) => commit({ ...thread, scope, updatedAt: Date.now() });
+  const toggleShow = (id: string) => {
+    const showIds = thread.showIds.includes(id) ? thread.showIds.filter((x) => x !== id) : [...thread.showIds, id];
+    commit({ ...thread, showIds, updatedAt: Date.now() });
+  };
+
+  const showTitles = useMemo(() => new Map((stats?.indexed ?? []).map((s) => [s.id, s.title])), [stats]);
+  const empty = thread.turns.length === 0;
+  const scopeLabel =
+    thread.scope === "highlights" ? t("仅笔记与精读") : thread.scope === "recent30" ? t("近 30 天") : null;
+  const filterCount = (thread.scope !== "all" ? 1 : 0) + thread.showIds.length;
+  const starters = [
+    t("关于 AI Agent，最近不同嘉宾有哪些相反的判断？"),
+    t("我收藏和收听的节目里，哪些提到了具体可落地的产品思路？"),
+    t("总结几期对话里最反复出现的核心洞察和书籍推荐"),
+    t("大家在聊技术商业化和护城河时，举过哪些最反直觉的真实案例？"),
+  ];
+  const indexLine = stats
+    ? t("已索引 {shows} 档节目共 {eps} 期（文稿、导读、金句与收藏笔记）", {
+        shows: stats.indexedShows,
+        eps: stats.indexedEpisodes,
+      })
+    : t("跨越所有已转写单集、导读、精选金句与收藏笔记进行综合检索与对比研究");
 
   return (
-    <div className="page research-page">
-      <div className="research-layout">
-        <aside className="research-side">
-          <div className="research-side-head">
-            <span className="small muted">{t("研究会话")}</span>
-            <button
-              type="button"
-              className="btn ghost sm"
-              onClick={() => {
-                setActiveId(null);
-                setError(null);
-              }}
-            >
-              <Plus size={12} /> {t("新会话")}
-            </button>
-          </div>
-          <div className="research-thread-list">
-            {threads.map((th) => (
-              <div
-                key={th.id}
-                className={`research-thread-item${th.id === activeId ? " on" : ""}`}
-                onClick={() => setActiveId(th.id)}
+    <div className="research-chat">
+      <header className="rc-head">
+        <div className="rc-head-left">
+          <h1 className="rc-title clamp1">{thread.title || t("跨播客研究")}</h1>
+          {stats && (
+            <Tooltip label={t("跨越所有已转写单集、导读、精选金句与收藏笔记进行综合检索与对比研究")}>
+              <span className="rc-index-pill">
+                {t("{shows} 档节目 · {eps} 期已索引", { shows: stats.indexedShows, eps: stats.indexedEpisodes })}
+              </span>
+            </Tooltip>
+          )}
+        </div>
+        <div className="rc-head-acts">
+          <div className="rc-pop-wrap" ref={historyBox}>
+            <Tooltip label={t("历史研究")} disabled={historyOpen}>
+              <button
+                type="button"
+                className={`icon-btn${historyOpen ? " on" : ""}`}
+                aria-label={t("历史研究")}
+                aria-haspopup="menu"
+                aria-expanded={historyOpen}
+                disabled={running}
+                onClick={() => setHistoryOpen((v) => !v)}
               >
-                <span className="clamp1">{th.title}</span>
-                <button
-                  type="button"
-                  className="icon-btn sm"
-                  title={t("删除会话")}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    const next = threads.filter((x) => x.id !== th.id);
-                    persistThreads(next);
-                    if (activeId === th.id) setActiveId(next[0]?.id ?? null);
-                  }}
-                >
-                  <Trash2 size={12} />
-                </button>
+                <History size={16} />
+              </button>
+            </Tooltip>
+            <Pop
+              open={historyOpen}
+              onClose={() => setHistoryOpen(false)}
+              anchor={historyBox}
+              className="rc-history-pop"
+            >
+              <div className="rc-pop-head">
+                <span>{t("历史研究")}</span>
+                <span className="muted small">{threads.length}</span>
               </div>
-            ))}
-            {!threads.length && (
-              <p className="muted small" style={{ padding: "8px 10px" }}>
-                {t("提出跨节目问题后会自动保存会话记录")}
-              </p>
-            )}
+              <div className="rc-history-list" role="menu">
+                {threads.length === 0 ? (
+                  <p className="muted small rc-history-empty">{t("还没有历史研究记录")}</p>
+                ) : (
+                  threads.map((th) => (
+                    <div key={th.id} className={`rc-history-row${th.id === thread.id ? " on" : ""}`}>
+                      <button
+                        type="button"
+                        className="rc-history-open"
+                        role="menuitem"
+                        onClick={() => {
+                          setThread(th);
+                          setEditIdx(null);
+                          setHistoryOpen(false);
+                        }}
+                      >
+                        <span className="clamp1 rc-history-title">{th.title || t("未命名研究")}</span>
+                        <span className="muted small">{t("{n} 轮", { n: Math.ceil(th.turns.length / 2) })}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn sm rc-history-del"
+                        aria-label={t("删除")}
+                        title={t("删除")}
+                        onClick={() => {
+                          removeThread(th.id);
+                          if (th.id === thread.id) setThread(newThread());
+                        }}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+            </Pop>
           </div>
-        </aside>
+          <Tooltip label={t("新对话")}>
+            <button type="button" className="icon-btn" aria-label={t("新对话")} onClick={startNew}>
+              <SquarePen size={16} />
+            </button>
+          </Tooltip>
+        </div>
+      </header>
 
-        <section className="research-main">
-          <div className="research-filters">
-            <select
-              value={selectedShowId}
-              onChange={(e) => setSelectedShowId(e.target.value)}
-              aria-label={t("筛选节目")}
-            >
-              <option value="all">{t("全部节目")}</option>
-              {shows.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {showName(s.title)}
-                </option>
-              ))}
-            </select>
-            <select
-              value={rangeId}
-              onChange={(e) => setRangeId(e.target.value as (typeof RANGE_OPTIONS)[number]["id"])}
-              aria-label={t("时间范围")}
-            >
-              {RANGE_OPTIONS.map((r) => (
-                <option key={r.id} value={r.id}>
-                  {t(r.label)}
-                </option>
-              ))}
-            </select>
-            <select
-              value={mode}
-              onChange={(e) => setMode(e.target.value as "all" | "transcripts" | "notes")}
-              aria-label={t("检索范围")}
-            >
-              <option value="all">{t("全部内容")}</option>
-              <option value="transcripts">{t("仅双语字幕")}</option>
-              <option value="notes">{t("仅笔记与金句")}</option>
-            </select>
-            <span className="spacer" />
-            {activeThread && (
-              <>
-                <button
-                  type="button"
-                  className="btn ghost sm"
-                  onClick={() => void copyMarkdown(threadToMd(activeThread))}
-                >
-                  <Copy size={12} /> {t("复制")}
-                </button>
-                <button
-                  type="button"
-                  className="btn ghost sm"
-                  onClick={() => void exportMarkdownFile(activeThread.title, threadToMd(activeThread))}
-                >
-                  <Download size={12} /> {t("导出 MD")}
-                </button>
-              </>
-            )}
-          </div>
-
-          <div className="research-scroll" ref={scrollRef}>
-            {!activeThread ? (
-              <div className="research-empty">
-                <Sparkles size={24} className="muted" />
-                <h2>{t("跨节目研究工作台")}</h2>
-                <p className="muted">
-                  {t("同时检索全部订阅节目的双语字幕、个人笔记、AI 金句与导读，自动双语扩展关键词，给出带 [E1 @ mm:ss] 可回跳引用的综合回答。")}
-                </p>
-                <div className="research-prompts">
-                  {[
-                    "不同嘉宾对 AI Agent 工程化落地有哪些共识与分歧？",
-                    "整理我记过的关于产品增长与留存的要点",
-                    "最近几期节目里提到哪些值得关注的开源工具？",
-                  ].map((s) => (
-                    <button key={s} type="button" className="hl-chip" onClick={() => void runQuery(t(s))}>
-                      {t(s)}
+      <div className="rc-stage">
+        <div className="rc-scroll" ref={scroller} onScroll={onScroll}>
+          <div className="rc-col">
+            {empty ? (
+              <div className="rc-empty">
+                <LibraryAskArt className="rc-empty-art" />
+                <h2>{t("向你的播客知识库提问")}</h2>
+                <p className="muted">{indexLine}</p>
+                <div className="rc-suggestions">
+                  {starters.map((s) => (
+                    <button key={s} type="button" onClick={() => void runResearch(s)}>
+                      <Sparkles size={14} className="rc-sug-ic" />
+                      <span>{s}</span>
                     </button>
                   ))}
                 </div>
               </div>
             ) : (
-              <div className="research-turns">
-                {activeThread.turns.map((turn) => {
-                  const traceOpen = !!openTrace[turn.id];
-                  return (
-                    <article key={turn.id} className="research-turn">
-                      <h3 className="research-q">{turn.question}</h3>
-                      {turn.hits.length > 0 && (
-                        <div className="research-trace">
-                          <button
-                            type="button"
-                            className="research-trace-head"
-                            onClick={() => setOpenTrace((m) => ({ ...m, [turn.id]: !traceOpen }))}
-                          >
-                            <Search size={12} />
-                            <span>
-                              {t("检索迹：命中 {n} 条证据", { n: turn.hits.length })}
-                              {turn.expandedTerms.length > 0 &&
-                                ` · ${t("双语扩展")}：${turn.expandedTerms.slice(0, 3).join(", ")}`}
-                            </span>
-                            <ChevronDown
-                              size={13}
-                              style={{ transform: traceOpen ? "rotate(180deg)" : undefined }}
-                            />
-                          </button>
-                          {traceOpen && (
-                            <div className="research-hits">
-                              {turn.hits.map((h, i) => (
-                                <button
-                                  key={`${h.episodeId}-${h.kind}-${i}`}
-                                  type="button"
-                                  className="research-hit-row"
-                                  onClick={() => void jumpHit(h)}
-                                >
-                                  <span className="cite-pill">
-                                    E{i + 1}
-                                    {h.time != null ? ` · ${clock(h.time)}` : ""}
-                                  </span>
-                                  <span className="research-hit-meta">
-                                    <span className="research-hit-kind">{t(KIND_LABELS[h.kind])}</span>
-                                    <strong className="clamp1">
-                                      {showName(h.showTitle)} · {h.episodeTitle}
-                                    </strong>
-                                    <span className="muted small clamp2">{h.snippet}</span>
-                                  </span>
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      )}
-                      <div className="research-a">
-                        {turn.answer ? (
-                          <Markdown
-                            text={turn.answer}
-                            onSeek={() => {}}
-                            onCite={(idx, sec) => {
-                              const hit = turn.hits[idx - 1];
-                              if (hit) void jumpHit(hit, sec);
-                            }}
-                          />
-                        ) : (
-                          <p className="muted small">
-                            <Loader2 size={13} className="spin" /> {stage || t("正在生成回答…")}
-                          </p>
-                        )}
-                      </div>
-                    </article>
-                  );
-                })}
+              <div className="rc-turns">
+                {thread.turns.map((turn, idx) =>
+                  turn.role === "user" ? (
+                    <UserTurn
+                      key={turn.id}
+                      turn={turn}
+                      busy={running}
+                      copied={copiedId === turn.id}
+                      onCopy={() => void copy(turn.id, turn.content)}
+                      onEdit={() => {
+                        setEditIdx(idx);
+                        setQuestion(turn.content);
+                        focusInput();
+                      }}
+                      onDelete={() => deletePair(idx)}
+                    />
+                  ) : (
+                    <AssistantTurn
+                      key={turn.id}
+                      turn={turn}
+                      isLast={idx === thread.turns.length - 1}
+                      copied={copiedId === turn.id}
+                      onJump={(hit, at) => void jumpToHit(hit, at)}
+                      onCopy={() => void copy(turn.id, turn.content)}
+                      onExport={() => exportTurn(turn, idx)}
+                      onRetry={() => retry(idx)}
+                      onDelete={() => deletePair(idx)}
+                    />
+                  ),
+                )}
               </div>
             )}
+            <div ref={endRef} />
           </div>
-
-          {error && (
-            <div className="research-err">
-              <span className="error-text">{error}</span>
-              <button
-                type="button"
-                className="btn ghost sm"
-                onClick={() => set({ settingsOpen: true, settingsSection: "ai" })}
-              >
-                {t("检查 AI 设置")}
-              </button>
-            </div>
-          )}
-
-          <form
-            className="research-compose"
-            onSubmit={(e) => {
-              e.preventDefault();
-              void runQuery();
+        </div>
+        {!atBottom && !empty && (
+          <button
+            type="button"
+            className="to-bottom"
+            aria-label={t("回到底部")}
+            title={t("回到底部")}
+            onClick={() => {
+              endRef.current?.scrollIntoView({ block: "end", behavior: "smooth" });
+              setAtBottom(true);
             }}
           >
-            <input
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder={t("向你的全部播客资料库提问…（⌘⇧F 快速打开）")}
-              disabled={running}
-            />
+            <ArrowDown size={16} />
+          </button>
+        )}
+      </div>
+
+      <div className="rc-composer-wrap">
+        {editIdx != null && (
+          <div className="edit-banner rc-edit-banner">
+            <span>{t("正在编辑历史提问，发送后将从此处重新生成")}</span>
+            <button
+              type="button"
+              className="link-btn small"
+              onClick={() => {
+                setEditIdx(null);
+                setQuestion("");
+              }}
+            >
+              {t("取消")}
+            </button>
+          </div>
+        )}
+        <form
+          className="composer rc-composer"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void runResearch();
+          }}
+        >
+          {(scopeLabel || thread.showIds.length > 0) && (
+            <div className="rc-active-filters">
+              {scopeLabel && (
+                <span className="rc-filter-chip">
+                  <span>{scopeLabel}</span>
+                  <button type="button" aria-label={t("清除")} onClick={() => setScope("all")}>
+                    <X size={11} />
+                  </button>
+                </span>
+              )}
+              {thread.showIds.map((sid) => (
+                <span key={sid} className="rc-filter-chip">
+                  <span className="clamp1">{showName(showTitles.get(sid) ?? sid)}</span>
+                  <button type="button" aria-label={t("移除")} onClick={() => toggleShow(sid)}>
+                    <X size={11} />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+          <textarea
+            ref={inputRef}
+            value={question}
+            rows={1}
+            disabled={running}
+            onChange={(e) => setQuestion(e.target.value)}
+            placeholder={
+              empty
+                ? t("输入跨节目研究问题，例如：各位嘉宾对 Agent 商业化有哪些不同看法？")
+                : t("继续追问，或换个角度对比更多节目…")
+            }
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                void runResearch();
+              }
+            }}
+          />
+          <div className="composer-bar rc-composer-bar">
+            <div className="rc-pop-wrap" ref={scopeBox}>
+              <Tooltip label={t("限定检索范围")} disabled={scopeOpen}>
+                <button
+                  type="button"
+                  className={`rc-scope-btn${filterCount ? " on" : ""}`}
+                  aria-haspopup="dialog"
+                  aria-expanded={scopeOpen}
+                  onClick={() => setScopeOpen((v) => !v)}
+                >
+                  <SlidersHorizontal size={13} />
+                  <span>{t("检索范围")}</span>
+                  {filterCount > 0 && <span className="rc-scope-badge">{filterCount}</span>}
+                  <ChevronDown size={11} className={scopeOpen ? "flip" : ""} />
+                </button>
+              </Tooltip>
+              <Pop open={scopeOpen} onClose={() => setScopeOpen(false)} anchor={scopeBox} className="rc-scope-pop">
+                <div className="rc-pop-head">
+                  <span>{t("检索范围")}</span>
+                  {filterCount > 0 && (
+                    <button
+                      type="button"
+                      className="link-btn small"
+                      onClick={() => commit({ ...thread, scope: "all", showIds: [], updatedAt: Date.now() })}
+                    >
+                      {t("重置")}
+                    </button>
+                  )}
+                </div>
+                <div className="seg-control rc-scope-seg">
+                  {(
+                    [
+                      ["all", t("全部索引")],
+                      ["highlights", t("仅笔记与精读")],
+                      ["recent30", t("近 30 天")],
+                    ] as const
+                  ).map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      className={thread.scope === id ? "on" : ""}
+                      onClick={() => setScope(id)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                {stats && stats.indexed.length > 0 && (
+                  <>
+                    <p className="rc-pop-sub">{t("按节目筛选")}</p>
+                    <div className="rsp-list">
+                      {stats.indexed.map((s) => {
+                        const on = thread.showIds.includes(s.id);
+                        return (
+                          <button
+                            key={s.id}
+                            type="button"
+                            className={`rsp-row${on ? " on" : ""}`}
+                            onClick={() => toggleShow(s.id)}
+                          >
+                            <span className="rsp-check">{on && <Check size={12} />}</span>
+                            <span className="clamp1 rsp-name">{showName(s.title)}</span>
+                            <span className="muted small">{s.count}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
+              </Pop>
+            </div>
+            <span className="spacer" />
+            <ModelPicker disabled={running} />
             {running ? (
-              <button type="button" className="btn ghost" onClick={stopRun}>
-                <Square size={13} fill="currentColor" /> {t("停止")}
-              </button>
+              <Tooltip label={t("停止")}>
+                <button
+                  type="button"
+                  className="send"
+                  aria-label={t("停止")}
+                  onClick={() => stopRun(runRef.current)}
+                >
+                  <Square size={12} fill="currentColor" />
+                </button>
+              </Tooltip>
             ) : (
-              <button type="submit" className="btn primary" disabled={!query.trim()}>
-                <Send size={13} /> {t("提问")}
-              </button>
+              <Tooltip label={t("发送")} kbd="Enter">
+                <button type="submit" className="send" aria-label={t("发送")} disabled={!question.trim()}>
+                  <ArrowUp size={15} />
+                </button>
+              </Tooltip>
             )}
-          </form>
-        </section>
+          </div>
+        </form>
       </div>
     </div>
   );

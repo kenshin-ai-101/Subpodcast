@@ -1,5 +1,5 @@
 /**
- * [INPUT]: settings.providers / chatProvider / quickPrompts；api.hasApiKey
+ * [INPUT]: settings.providers / quickPrompts；modelResolve 问答槽位；api.hasApiKey
  * [OUTPUT]: ModelPicker、PromptMenu、ChatPrefsDialog、useFixedUpMenu
  * [POS]: 问答面板附属控件；菜单用 fixed 锚定避开 ep-right overflow 裁切
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
@@ -20,6 +20,8 @@ import { api } from "../lib/api";
 import { useT } from "../lib/i18n";
 import { BUILTIN_PROMPTS, PROMPT_HINTS, quickPrompts, type QuickPrompt } from "../lib/settings";
 import { useStore } from "../store";
+import { resolveTaskModel, resolveTaskProvider } from "../lib/modelResolve";
+import { agentProviderId, detectAgents, useAgents } from "../lib/agents";
 
 /** 向上弹出的 fixed 菜单位置：躲开父级 overflow:hidden 裁切。 */
 export function useFixedUpMenu(
@@ -92,12 +94,16 @@ export function ModelPicker({ disabled }: { disabled?: boolean }) {
   );
   const [open, setOpen] = useState(false);
   const [keys, setKeys] = useState<Record<string, boolean>>({});
+  // 本机 AI 的「default」= 跟随 CLI 自己的模型设置
+  const modelLabel = (m: string) => (m === "default" ? t("默认模型") : shortModel(m));
   const [tab, setTab] = useState<"all" | "recent" | "local">("all");
   const [recents, setRecents] = useState<RecentModelItem[]>(() => readRecentModels());
   const btn = useRef<HTMLButtonElement>(null);
   const menuStyle = useFixedUpMenu(open, btn, 272, "left");
-  const provider = settings.providers[settings.chatProvider];
-  const activeModel = settings.chatModel || provider?.model || "";
+  // 问答槽位实际落到的服务商与模型（留空时即全局默认）
+  const provider = resolveTaskProvider(settings, "chat");
+  const activeId = provider?.id ?? "";
+  const activeModel = provider ? resolveTaskModel(settings, "chat", provider) : "";
 
   useEffect(() => {
     const list = Object.values(settings.providers).filter((p) => p.needsKey);
@@ -106,14 +112,23 @@ export function ModelPicker({ disabled }: { disabled?: boolean }) {
     );
   }, [settings.providers, open]);
 
+  const agents = useAgents((a) => a.found);
+  useEffect(() => {
+    if (open && agents == null) void detectAgents();
+  }, [open, agents]);
   const options = useMemo(() => {
     return Object.values(settings.providers).filter((p) => {
       if (!p.model && !p.models?.length) return false;
-      if (tab === "local" && p.group !== "local") return false;
+      // 「本机」= 本机模型服务 + 本机 AI（Claude Code / Codex）
+      if (tab === "local" && p.group !== "local" && p.group !== "agent") return false;
+      if (p.protocol === "cli") {
+        const f = agents?.find((x) => agentProviderId(x.kind) === p.id);
+        return (!!f && f.login !== "needsLogin") || p.id === activeId;
+      }
       if (!p.needsKey) return true;
-      return !!keys[p.id] || p.id === settings.chatProvider;
+      return !!keys[p.id] || p.id === activeId;
     });
-  }, [settings.providers, settings.chatProvider, keys, tab]);
+  }, [settings.providers, activeId, keys, tab, agents]);
 
   const choose = (providerId: string, model: string) => {
     setRecents(pushRecentModel(providerId, model));
@@ -132,7 +147,7 @@ export function ModelPicker({ disabled }: { disabled?: boolean }) {
         title={t("切换问答模型")}
         aria-expanded={open}
       >
-        {activeModel ? shortModel(activeModel) : t("选模型")}
+        {activeModel ? modelLabel(activeModel) : t("选模型")}
         <ChevronDown size={12} />
       </button>
       {open && menuStyle && (
@@ -160,7 +175,7 @@ export function ModelPicker({ disabled }: { disabled?: boolean }) {
                 recents.map((r) => {
                   const p = settings.providers[r.providerId];
                   if (!p) return null;
-                  const on = p.id === settings.chatProvider && r.model === activeModel;
+                  const on = p.id === activeId && r.model === activeModel;
                   return (
                     <button
                       key={`${r.providerId}:${r.model}`}
@@ -168,7 +183,7 @@ export function ModelPicker({ disabled }: { disabled?: boolean }) {
                       className={on ? "on" : ""}
                       onClick={() => choose(p.id, r.model)}
                     >
-                      <span className="mp-name">{shortModel(r.model)}</span>
+                      <span className="mp-name">{modelLabel(r.model)}</span>
                       <span className="mp-model">{t(p.name)}</span>
                     </button>
                   );
@@ -186,7 +201,7 @@ export function ModelPicker({ disabled }: { disabled?: boolean }) {
                     <div key={p.id} className="mp-group">
                       <div className="mp-group-head">{t(p.name)}</div>
                       {list.map((m) => {
-                        const on = p.id === settings.chatProvider && m === activeModel;
+                        const on = p.id === activeId && m === activeModel;
                         return (
                           <button
                             key={`${p.id}:${m}`}
@@ -194,7 +209,7 @@ export function ModelPicker({ disabled }: { disabled?: boolean }) {
                             className={on ? "on" : ""}
                             onClick={() => choose(p.id, m)}
                           >
-                            <span className="mp-name">{shortModel(m)}</span>
+                            <span className="mp-name">{modelLabel(m)}</span>
                             {on && <span className="mp-model">{t("当前")}</span>}
                           </button>
                         );

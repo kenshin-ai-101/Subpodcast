@@ -10,9 +10,9 @@ import { api, type Episode } from "../lib/api";
 import { useT } from "../lib/i18n";
 import { clearQueue, playAll, useQueue } from "../lib/queue";
 import { useLibrary } from "../lib/library";
+import { isWatched, useWatched } from "../lib/watched";
 import { useStore } from "../store";
 import { EpFeed, EpisodeRow } from "./HomeView";
-import { LibraryShell } from "./LibraryShell";
 
 function EpisodeList({ episodes }: { episodes: Episode[] | null }) {
   const t = useT();
@@ -50,11 +50,11 @@ export function RecentView() {
     };
   }, [favorites]);
 
-  const playable = (saved ?? []).filter((e) => !e.duration || e.progress < e.duration * 0.97);
+  const watchPatches = useWatched((s) => s.patches);
+  const playable = (saved ?? []).filter((e) => !isWatched(e, watchPatches[e.id]));
 
   return (
     <div className="page">
-      <LibraryShell active="recent" />
       <div className="page-head row-actions">
         <h1 className="page-title">{t("接下来听")}</h1>
         <div className="seg-control" role="tablist">

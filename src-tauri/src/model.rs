@@ -52,6 +52,9 @@ pub struct Episode {
     pub has_transcript: bool,
     #[serde(default)]
     pub show_title: Option<String>,
+    /// 手动/播毕覆写的已看状态："done" | "unseen" | None（按进度自动判定）。
+    #[serde(default)]
+    pub watched_override: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

@@ -21,7 +21,12 @@ function SubtitleLine({
   episodeId: string;
   interactive: boolean;
 }) {
-  const mode = useStore((s) => s.settings.subtitleMode);
+  const { mode, origFirst } = useStore(
+    useShallow((s) => ({
+      mode: s.settings.subtitleMode,
+      origFirst: s.settings.subtitleOrder === "orig-first",
+    })),
+  );
   const readIndex = useSubtitleRead((s) => (s.episodeId === episodeId ? s.lineIndex : null));
   const { transcript, items } = useJobs(
     useShallow((s) => ({
@@ -75,7 +80,7 @@ function SubtitleLine({
     }),
   );
 
-  if (cue.i < 0) return null;
+  if (mode === "off" || cue.i < 0) return null;
 
   const showZh = Boolean(cue.zh && mode !== "original");
   // 「中文」模式若当前句尚未译出，临时回退原文，译出后自动切换为纯中文
@@ -137,8 +142,17 @@ function SubtitleLine({
         onPointerCancel={interactive ? finishDrag : undefined}
         onDoubleClick={interactive ? onDoubleClick : undefined}
       >
-        {showZh && <p className="sub-zh">{cue.zh}</p>}
-        {showOrig && <p className="sub-orig">{cue.orig}</p>}
+        {origFirst ? (
+          <>
+            {showOrig && <p className="sub-orig">{cue.orig}</p>}
+            {showZh && <p className="sub-zh">{cue.zh}</p>}
+          </>
+        ) : (
+          <>
+            {showZh && <p className="sub-zh">{cue.zh}</p>}
+            {showOrig && <p className="sub-orig">{cue.orig}</p>}
+          </>
+        )}
       </div>
     </div>
   );

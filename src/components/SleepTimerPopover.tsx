@@ -1,6 +1,6 @@
 /**
  * [INPUT]: sleepTimer store
- * [OUTPUT]: SleepTimerPopover — 15/30/45/60 分钟与本集结束睡眠定时菜单
+ * [OUTPUT]: SleepTimerPopover — 15/30/45/60 分钟与本集结束睡眠定时菜单（可选 onOpenChange 通知宿主开合）
  * [POS]: PlayerBar 与 MiniPlayer 悬浮抽屉共用
  * [PROTOCOL]: 变更时更新此头部，然后检查 src/CLAUDE.md
  */
@@ -13,7 +13,14 @@ import { useSleepTimer } from "../lib/sleepTimer";
 
 const PRESETS = [15, 30, 45, 60];
 
-export function SleepTimerPopover({ compact = false }: { compact?: boolean }) {
+export function SleepTimerPopover({
+  compact = false,
+  onOpenChange,
+}: {
+  compact?: boolean;
+  /** 菜单开合回调：MiniPlayer 据此在菜单打开期间保持胶囊展开 */
+  onOpenChange?: (open: boolean) => void;
+}) {
   const t = useT();
   const { mode, remainingSec, startMinutes, startEndOfEpisode, cancel } = useSleepTimer(
     useShallow((s) => ({
@@ -26,6 +33,11 @@ export function SleepTimerPopover({ compact = false }: { compact?: boolean }) {
   );
   const [open, setOpen] = useState(false);
   const boxRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    onOpenChange?.(open);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 只跟随开合态
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;

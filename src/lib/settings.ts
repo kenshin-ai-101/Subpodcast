@@ -1,6 +1,6 @@
 /**
  * [INPUT]: api.getSettings / setSettings
- * [OUTPUT]: Settings、LearnLevel、PRESETS、TTS_SERVICES、ASR_SERVICES、BUILTIN_PROMPTS、quickPrompts、clipExportDir、读写与迁移
+ * [OUTPUT]: Settings（含 learnSide / modelChosen / autoPicked）、SettingsSection（8 分区 + agents/shortcuts/storage/network 直达锚点）、LearnLevel、PRESETS（含 7 个本机 AI 与 B 站翻译等服务商）、ASR_SHARED_KEY / hasCloudAsrKey、TTS_SERVICES、ASR_SERVICES、BUILTIN_PROMPTS、quickPrompts、clipExportDir、读写与迁移
  * [POS]: 用户偏好；Key 在钥匙串；含问答/朗读/学英语与高光导出目录
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -11,11 +11,12 @@ export interface Provider {
   name: string;
   baseUrl: string;
   model: string;
-  protocol: "openai" | "anthropic";
+  /** cli = 本机 AI（Claude Code / Codex），经 Rust agents.rs 启动子进程，无 HTTP、无 Key。 */
+  protocol: "openai" | "anthropic" | "cli";
   needsKey: boolean;
   keyUrl?: string;
   models?: string[];
-  group?: "relay" | "provider" | "local";
+  group?: "relay" | "provider" | "local" | "agent";
 }
 
 /** 云端识别（MVP 仅 OpenAI 兼容 /audio/transcriptions）。 */
@@ -31,8 +32,22 @@ export interface CloudAsr {
   needsKey: boolean;
 }
 
-export type SubtitleMode = "bilingual" | "original" | "translation";
-export type SettingsSection = "subtitles" | "asr" | "ai" | "tts" | "general" | "learn" | "sync" | "agents";
+export type SubtitleMode = "bilingual" | "original" | "translation" | "off";
+export type SubtitleOrder = "zh-first" | "orig-first";
+export type SettingsSection =
+  | "subtitles"
+  | "asr"
+  | "ai"
+  | "tts"
+  | "learn"
+  | "general"
+  | "sync"
+  | "advanced"
+  /** 以下为直达锚点：落到所属分区并自动展开/滚动到对应分组 */
+  | "agents"
+  | "shortcuts"
+  | "storage"
+  | "network";
 export type LangSetting = "auto" | "zh-CN" | "zh-TW" | "en";
 export type ThemeSetting = "system" | "light" | "dark";
 export type LearnLevel = "cet4" | "cet6" | "ky" | "ielts";
@@ -47,23 +62,62 @@ export interface QuickPrompt {
 
 export interface Settings {
   providers: Record<string, Provider>;
+  /* ──────────────────────────────────────────────────────────────
+   * 模型分配：一个「全局默认」兜底 + 五个功能槽位。
+   * 槽位的服务商/模型留空 = 跟随全局默认（含未来新增的 AI 功能）。
+   * 统一经 lib/modelResolve 解析，禁止直接读这些字段拼 provider。
+   * ────────────────────────────────────────────────────────────── */
+  /** 用户亲手选过模型（之后本机 AI 自动启用不再介入）。 */
+  modelChosen?: boolean;
+  /** 自动启用的本机 AI 服务商 id（AI 页顶部给出说明）。 */
+  autoPicked?: string;
+  /** 模型槽位数据版本；缺失 = 旧版「chatProvider 即默认」，加载时迁移一次并落盘。 */
+  modelSlots?: 1;
+  /** 全局默认服务商。 */
+  defaultProvider: string;
+  /** 全局默认模型；留空用服务商自身的 model。 */
+  defaultModel?: string;
+  /** 问答（单集对话与跨播客研究）；留空跟随全局默认。 */
   chatProvider: string;
-  /** 导读服务商；留空跟随 chatProvider。 */
+  /** AI 精读长文；留空跟随全局默认。 */
+  articleProvider?: string;
+  articleModel?: string;
+  /** 导读；留空跟随全局默认。 */
   guideProvider?: string;
+  /** AI 章节划分；留空跟随全局默认。 */
+  chaptersProvider?: string;
+  chaptersModel?: string;
+  /** 字幕翻译；留空跟随全局默认。 */
   translateProvider: string;
   /** auto：跟默认模型；google：始终谷歌；llm：始终模型（迁移为 auto）。 */
   translateMode: "auto" | "google" | "llm";
   translateQuality: "fast" | "best";
+  /** 边听边精修：快翻上屏后，后台按场景改写 → 评审 → 修订，离屏再替换。缺省时「精翻」视同开启。 */
+  refine?: boolean;
+  /** 精修并发（1–8；缺省按服务商自动）。 */
+  refineConcurrency?: number;
+  /** 评审环节的思考深度（缺省关闭，最快）。 */
+  refineThinking?: ThinkingMode;
+  /** 精修 / 评审专用模型；缺省跟随翻译模型。 */
+  refineModel?: string;
+  reviewModel?: string;
   proxy: string;
   /** local，或某个 cloudAsr id。 */
   asrEngine: string;
   asrModel: string;
+  /** 重新识别 / 语音识别默认语种（auto / zh / en / ja / ko）。 */
+  asrLanguage?: string;
+  /** 时间轴精对齐（Qwen3-ForcedAligner 词级时间）；默认开，Rust 端 wordalign 同步该开关。 */
+  asrAlign?: boolean;
   cloudAsr: Record<string, CloudAsr>;
   chatModel: string;
   /** 导读专用模型；留空跟随导读服务商默认模型。 */
   guideModel?: string;
   /** 字幕翻译专用模型；留空跟随翻译服务商默认模型。 */
   translateModel?: string;
+  /** 后退 / 前进的秒数（快捷键、播放条、悬浮球、系统媒体键共用）。 */
+  skipBack?: number;
+  skipForward?: number;
   /** 推理思考深度：auto | off | high。 */
   thinkingMode?: ThinkingMode;
   /** 问答全局指令；chatPromptOn 关闭时不注入。 */
@@ -72,6 +126,8 @@ export interface Settings {
   /** null = 用内置提示词。 */
   quickPrompts: QuickPrompt[] | null;
   subtitleMode: SubtitleMode;
+  /** 双语字幕上下顺序：zh-first（中文在上）| orig-first（原文在上）。 */
+  subtitleOrder?: SubtitleOrder;
   subtitleSize?: "s" | "m" | "l" | "xl";
   /** 中文字幕缩放倍率（0.7 ~ 2.0）；未设时回退 subtitleSize 四档。 */
   subtitleScale?: number;
@@ -82,6 +138,8 @@ export interface Settings {
   subtitleFont?: "system" | "serif" | "kai" | "sans";
   subtitleLook?: "box" | "outline";
   chatSize?: "m" | "l";
+  /** AI 问答与导读连续缩放倍率（0.85 ~ 1.4）；未设时回退 chatSize。 */
+  chatScale?: number;
   audioNextLine?: boolean;
   /** 有 TimeMap 时自动跳过仅播放文件有的空隙（多半是广告）。 */
   skipAds?: boolean;
@@ -91,11 +149,13 @@ export interface Settings {
   trimSilence?: boolean;
   /** 观看满 10 分钟后后台自动缓存高清视频到本地。 */
   autoVideoCache?: boolean;
-  /** 视频缓存上限（GB，与高光切片共享配额）。 */
+  /** 视频缓存上限（GB，与高光切片共享配额；0 表示不限）。 */
   videoCacheLimitGb?: number;
   /** 视频缓存最高清晰度（720 | 1080）。 */
   videoCacheQuality?: number;
   autoNext?: boolean;
+  /** 播完单集后自动清理该集离线下载/缓存。 */
+  autoCacheClean?: boolean;
   /** 播放倍速（与控制条同步）。 */
   playbackRate?: number;
   /** 按节目记忆的专属播放倍速。 */
@@ -109,8 +169,14 @@ export interface Settings {
   shortcuts?: Partial<Record<import("./shortcuts").ActionId, string[]>>;
   uiLang: LangSetting;
   theme?: ThemeSetting;
+  /** 外文节目名是否译为中文（默认保留原名）。 */
+  translateShowNames?: boolean;
+  /** 是否显示高光与剪视频功能（默认开）。 */
+  clipTools?: boolean;
   youtubePromo: boolean;
   homeBannerHidden: boolean;
+  /** 在侧栏显示「乔木精读」推荐分组（默认关）。 */
+  sideCurated?: boolean;
   /** 匿名分享字幕、译文与导读（默认关，用户显式开启后生效；私有源永不上传）。 */
   shareTranscripts: boolean;
   shareTranscriptsAsked?: boolean;
@@ -128,9 +194,12 @@ export interface Settings {
   learnLevel: LearnLevel;
   learnMark: boolean;
   learnCard: boolean;
+  /** 查词弹出词卡时自动暂停播放，关掉词卡后继续。 */
+  learnPauseCard?: boolean;
   /** 用默认模型解释「在这句里」的意思。 */
   learnAi: boolean;
-  learnSide: boolean;
+  /** 开着学英语时，侧栏单独显示「生词本」入口（默认开）。 */
+  learnSide?: boolean;
   /** 每天新学词数。 */
   learnDaily: number;
   learnRemind: boolean;
@@ -208,6 +277,8 @@ export const PRESETS: Provider[] = [
     "deepseek-ai/DeepSeek-V3",
     "Qwen/Qwen2.5-72B-Instruct",
   ]),
+  o("tokendance", "TokenDance", "relay", "https://tokendance.space/gateway/v1", "https://tokendance.space/keys", ["deepseek-v4-flash", "qwen3.8-flash", "kimi-k3"]),
+  o("opencode-go", "OpenCode Go", "relay", "https://opencode.ai/zen/go/v1", "https://opencode.ai/auth", ["deepseek-v4.1-flash", "glm-5.3-flash", "kimi-k3"]),
   o("openrouter", "OpenRouter", "relay", "https://openrouter.ai/api/v1", "https://openrouter.ai/settings/keys", [
     "anthropic/claude-sonnet-4",
   ]),
@@ -233,10 +304,34 @@ export const PRESETS: Provider[] = [
   o("zhipu", "智谱 GLM", "provider", "https://open.bigmodel.cn/api/paas/v4", "https://open.bigmodel.cn/usercenter/apikeys"),
   o("qwen-cn", "通义千问（百炼）", "provider", "https://dashscope.aliyuncs.com/compatible-mode/v1", "https://bailian.console.aliyun.com/?apiKey=1"),
   o("doubao", "豆包（火山方舟）", "provider", "https://ark.cn-beijing.volces.com/api/v3", "https://ai.volcengine.com/console/apikey"),
+  o("google-gemini", "Google Gemini", "provider", "https://generativelanguage.googleapis.com/v1beta/openai", "https://aistudio.google.com/app/apikey", ["gemini-3.5-flash", "gemini-3.1-flash-lite", "gemini-3.1-pro-preview"]),
+  o("minimax-cn", "MiniMax", "provider", "https://api.minimaxi.com/v1", "https://platform.minimaxi.com/user-center/basic-information/interface-key"),
+  o("stepfun", "阶跃星辰", "provider", "https://api.stepfun.com/v1", "https://platform.stepfun.com/interface-key"),
+  o("qianfan", "百度千帆", "provider", "https://qianfan.baidubce.com/v2", "https://console.bce.baidu.com/iam/#/iam/apikey/list"),
+  o("hunyuan", "腾讯混元", "provider", "https://api.hunyuan.cloud.tencent.com/v1", "https://console.cloud.tencent.com/hunyuan/api-key"),
+  o("mimo", "小米 MiMo", "provider", "https://api.xiaomimimo.com/v1", "https://platform.xiaomimimo.com/"),
+  o("xai", "xAI", "provider", "https://api.x.ai/v1", "https://console.x.ai", ["grok-4.5", "grok-4.3"]),
+  o("mistral", "Mistral", "provider", "https://api.mistral.ai/v1", "https://console.mistral.ai/api-keys"),
+  o("perplexity", "Perplexity", "provider", "https://api.perplexity.ai", "https://www.perplexity.ai/settings/api", ["sonar", "sonar-pro"]),
+  o("nvidia", "NVIDIA", "provider", "https://integrate.api.nvidia.com/v1", "https://build.nvidia.com/settings/api-keys"),
+  o("together", "Together AI", "provider", "https://api.together.xyz/v1", "https://api.together.xyz/settings/api-keys"),
+  o("fireworks", "Fireworks AI", "provider", "https://api.fireworks.ai/inference/v1", "https://fireworks.ai/account/api-keys"),
+  o("cerebras", "Cerebras", "provider", "https://api.cerebras.ai/v1", "https://cloud.cerebras.ai/"),
+  // 免费：B 站开放的字幕翻译模型，不要 Key
+  o("bilibili", "B 站翻译（免费）", "provider", "https://index-translate.bilibili.com/v1", "https://index-translate.bilibili.com/site/home.html", ["Index-Translate-35B-A3B"], false),
   o("groq", "Groq", "provider", "https://api.groq.com/openai/v1", "https://console.groq.com/keys"),
   o("ollama", "Ollama", "local", "http://127.0.0.1:11434/v1", undefined, ["qwen2.5", "llama3.2"], false),
   o("lmstudio", "LM Studio", "local", "http://127.0.0.1:1234/v1", undefined),
+  o("magpie", "Magpie", "local", "http://127.0.0.1:3425/v1", "https://github.com/yetone/magpie"),
   o("custom", "其他（OpenAI 兼容）", "provider", "", undefined, [], true),
+  /* ── 本机 AI：用户自己的订阅，不要 Key；model「default」= 跟随 CLI 自己的设置 ── */
+  { id: "agent-claude", name: "Claude Code", group: "agent", protocol: "cli", baseUrl: "", model: "default", needsKey: false, models: ["default", "sonnet", "opus", "haiku"] },
+  { id: "agent-codex", name: "Codex", group: "agent", protocol: "cli", baseUrl: "", model: "default", needsKey: false, models: ["default"] },
+  { id: "agent-antigravity", name: "Antigravity CLI", group: "agent", protocol: "cli", baseUrl: "", model: "default", needsKey: false, models: ["default", "gemini-3.8-flash-medium", "gemini-3.8-flash-high", "gemini-3.8-flash-low"] },
+  { id: "agent-gemini", name: "Gemini CLI", group: "agent", protocol: "cli", baseUrl: "", model: "default", needsKey: false, models: ["default"] },
+  { id: "agent-qwen", name: "Qwen Code", group: "agent", protocol: "cli", baseUrl: "", model: "default", needsKey: false, models: ["default"] },
+  { id: "agent-kimi", name: "Kimi Code", group: "agent", protocol: "cli", baseUrl: "", model: "default", needsKey: false, models: ["default"] },
+  { id: "agent-opencode", name: "OpenCode", group: "agent", protocol: "cli", baseUrl: "", model: "default", needsKey: false, models: ["default"] },
 ];
 
 export const GROUPS: { id: NonNullable<G>; name: string; note: string }[] = [
@@ -245,9 +340,32 @@ export const GROUPS: { id: NonNullable<G>; name: string; note: string }[] = [
   { id: "local", name: "本机运行", note: "不需要 Key" },
 ];
 
-export const CLOUD_ASR_MAIN = ["openai", "groq", "siliconflow"];
+export const CLOUD_ASR_MAIN = ["deepseek", "openai", "groq", "siliconflow"];
+
+/** 与 AI 服务商共用 Key 的云端识别（Rust 端同样回落）。 */
+export const ASR_SHARED_KEY: Record<string, { account: string; name: string }> = {
+  deepseek: { account: "deepseek", name: "DeepSeek" },
+};
+
+/** 云端识别有没有可用的 Key：自己的，或可回落的共用 Key。 */
+export async function hasCloudAsrKey(id: string): Promise<boolean> {
+  if (await api.hasApiKey(`asr.${id}`).catch(() => false)) return true;
+  const shared = ASR_SHARED_KEY[id];
+  return shared ? api.hasApiKey(shared.account).catch(() => false) : false;
+}
 
 export const ASR_SERVICES: CloudAsr[] = [
+  {
+    id: "deepseek",
+    name: "DeepSeek",
+    note: "和问答共用同一个 DeepSeek Key",
+    protocol: "openai",
+    baseUrl: "https://api.deepseek.com",
+    model: "asr",
+    models: ["asr"],
+    keyUrl: "https://platform.deepseek.com/api_keys",
+    needsKey: true,
+  },
   {
     id: "openai",
     name: "OpenAI",
@@ -320,6 +438,8 @@ export interface TtsService {
   keyUrl?: string;
   resource?: string;
   sharedAccounts?: string[];
+  /** 一句话卖点，设置 › 朗读 在服务下方展示 */
+  note?: string;
 }
 
 export const TTS_CLOUD_MAIN = ["doubao", "deepseek", "mimo", "qwen", "openai", "edge"];
@@ -330,7 +450,7 @@ function voiceOptions(names: (string | [string, string])[]): TtsVoice[] {
 
 function cloudTts(
   id: string, name: string, protocol: TtsService["protocol"], names: (string | [string, string])[],
-  config: Pick<TtsService, "baseUrl" | "models" | "keyUrl" | "sharedAccounts" | "resource"> = {},
+  config: Pick<TtsService, "baseUrl" | "models" | "keyUrl" | "sharedAccounts" | "resource" | "note"> = {},
 ): TtsService {
   const voices = voiceOptions(names);
   return {
@@ -349,61 +469,69 @@ export const TTS_SERVICES: TtsService[] = [
     ]),
   },
   cloudTts("doubao", "豆包语音", "doubao", VOICES, {
-    resource: "seed-tts-2.0", keyUrl: "https://console.volcengine.com/speech/new/setting/apikeys?projectName=default",
+    note: "中文自然度最好，支持复刻音色", resource: "seed-tts-2.0", keyUrl: "https://console.volcengine.com/speech/new/setting/apikeys?projectName=default",
     sharedAccounts: ["asr.doubao", "doubao"],
   }),
   cloudTts("deepseek", "DeepSeek", "deepseek", [["stella", "Stella"], ["tide", "Tide"]], {
-    keyUrl: "https://platform.deepseek.com/api_keys", sharedAccounts: ["deepseek", "asr.deepseek"],
+    note: "中英文都能读，和 AI 模型用同一个 Key", keyUrl: "https://platform.deepseek.com/api_keys", sharedAccounts: ["deepseek", "asr.deepseek"],
   }),
   cloudTts("mimo", "小米 MiMo", "mimo", [
     ["mimo_default", "默认"], "冰糖", "茉莉", "苏打", "白桦", "Mia", "Chloe", "Milo", "Dean",
   ], {
-    models: ["mimo-v2.5-tts"], keyUrl: "https://platform.xiaomimimo.com/", sharedAccounts: ["mimo"],
+    note: "播客式自然语调，和 AI 模型用同一个 Key", models: ["mimo-v2.5-tts"], keyUrl: "https://platform.xiaomimimo.com/", sharedAccounts: ["mimo"],
   }),
   cloudTts("qwen", "通义 Qwen-TTS", "qwen", ["Cherry", "Ethan", "Chelsie", "Serena", "Dylan", "Jada", "Sunny"], {
-    models: ["qwen3-tts-flash", "qwen-tts"], keyUrl: "https://bailian.console.aliyun.com/?apiKey=1", sharedAccounts: ["qwen-cn"],
+    note: "阿里云百炼出品，吐字清晰，和通义千问用同一个 Key", models: ["qwen3-tts-flash", "qwen-tts"], keyUrl: "https://bailian.console.aliyun.com/?apiKey=1", sharedAccounts: ["qwen-cn"],
   }),
   cloudTts("openai", "OpenAI", "openai", ["alloy", "ash", "coral", "echo", "nova", "onyx", "sage", "shimmer"], {
-    models: ["gpt-4o-mini-tts", "tts-1", "tts-1-hd"], keyUrl: "https://platform.openai.com/api-keys", sharedAccounts: ["openai", "asr.openai"],
+    note: "OpenAI 官方语音，和 OpenAI 模型用同一个 Key", models: ["gpt-4o-mini-tts", "tts-1", "tts-1-hd"], keyUrl: "https://platform.openai.com/api-keys", sharedAccounts: ["openai", "asr.openai"],
   }),
   cloudTts("edge", "Edge 在线语音", "edge", [
     ["zh-CN-YunxiNeural", "云希"], ["zh-CN-XiaoxiaoNeural", "晓晓"], ["zh-CN-YunjianNeural", "云健"],
     ["zh-CN-XiaoyiNeural", "晓伊"], ["zh-CN-YunyangNeural", "云扬"], ["zh-TW-HsiaoChenNeural", "晓臻（台湾）"],
     ["zh-HK-HiuMaanNeural", "晓曼（粤语）"], ["en-US-AndrewMultilingualNeural", "Andrew"], ["en-US-EmmaMultilingualNeural", "Emma"],
-  ]),
+  ], { note: "不用 Key，高峰时段可能被限速" }),
   cloudTts("siliconflow", "硅基流动", "openai", ["anna", "alex", "bella", "benjamin", "claire", "charles", "diana", "david"], {
-    models: ["FunAudioLLM/CosyVoice2-0.5B", "fnlp/MOSS-TTSD-v0.5"], keyUrl: "https://cloud.siliconflow.cn/account/ak",
+    note: "CosyVoice2 / MOSS，便宜，和硅基流动模型用同一个 Key", models: ["FunAudioLLM/CosyVoice2-0.5B", "fnlp/MOSS-TTSD-v0.5"], keyUrl: "https://cloud.siliconflow.cn/account/ak",
     sharedAccounts: ["siliconflow", "asr.siliconflow"],
   }),
   cloudTts("minimax", "MiniMax", "minimax", [
     ["male-qn-qingse", "青涩青年"], ["female-shaonv", "少女"], ["male-qn-jingying", "精英青年"], ["female-yujie", "御姐"],
     ["presenter_male", "男主持"], ["presenter_female", "女主持"], ["audiobook_male_1", "有声书男声"], ["audiobook_female_1", "有声书女声"],
   ], {
-    models: ["speech-02-hd", "speech-02-turbo", "speech-2.6-hd"],
+    note: "Speech 02 / 2.6，抑扬顿挫自然", models: ["speech-02-hd", "speech-02-turbo", "speech-2.6-hd"],
     keyUrl: "https://platform.minimaxi.com/user-center/basic-information/interface-key", sharedAccounts: ["minimax-cn"],
   }),
   cloudTts("elevenlabs", "ElevenLabs", "elevenlabs", [
     ["JBFqnCBsd6RMkjVDRZzb", "George"], ["21m00Tcm4TlvDq8ikWAM", "Rachel"], ["EXAVITQu4vr4xnSDxMaL", "Sarah"],
     ["pNInz6obpgDQGcFmaJgB", "Adam"], ["Xb7hH8MSUJpSbSDYk0k2", "Alice"],
   ], {
-    models: ["eleven_multilingual_v2", "eleven_flash_v2_5", "eleven_turbo_v2_5"], keyUrl: "https://elevenlabs.io/app/settings/api-keys",
+    note: "多语种拟真人声，英文尤其出色", models: ["eleven_multilingual_v2", "eleven_flash_v2_5", "eleven_turbo_v2_5"], keyUrl: "https://elevenlabs.io/app/settings/api-keys",
     sharedAccounts: ["elevenlabs"],
   }),
-  cloudTts("custom", "其他（OpenAI 兼容）", "openai", [], { baseUrl: "http://127.0.0.1:8880/v1", models: ["tts-1"] }),
+  cloudTts("custom", "其他（OpenAI 兼容）", "openai", [], { note: "任何支持 /audio/speech 的云端或本机服务", baseUrl: "http://127.0.0.1:8880/v1", models: ["tts-1"] }),
 ];
 
 export const TTS_RATES = [0.8, 0.9, 1, 1.1, 1.25, 1.5] as const;
 
 export const DEFAULTS: Settings = {
   providers: Object.fromEntries(PRESETS.map((p) => [p.id, p])),
-  chatProvider: "deepseek",
+  modelSlots: 1,
+  defaultProvider: "deepseek",
+  defaultModel: "",
+  chatProvider: "",
+  articleProvider: "",
+  articleModel: "",
   guideProvider: "",
-  translateProvider: "deepseek",
+  chaptersProvider: "",
+  chaptersModel: "",
+  translateProvider: "",
   translateMode: "auto",
   translateQuality: "fast",
   proxy: "",
   asrEngine: "local",
   asrModel: "qwen3-asr",
+  asrLanguage: "auto",
   cloudAsr: Object.fromEntries(ASR_SERVICES.map((a) => [a.id, a])),
   chatModel: "",
   guideModel: "",
@@ -413,23 +541,29 @@ export const DEFAULTS: Settings = {
   chatPromptOn: true,
   quickPrompts: null,
   subtitleMode: "bilingual",
+  subtitleOrder: "zh-first",
   subtitleSize: "m",
   subtitleFont: "sans",
   subtitleLook: "outline",
   chatSize: "m",
+  chatScale: 1,
   audioNextLine: false,
   skipAds: false,
   voiceBoost: false,
   trimSilence: false,
   autoVideoCache: true,
-  videoCacheLimitGb: 8,
+  videoCacheLimitGb: 20,
   videoCacheQuality: 1080,
   autoNext: false,
+  autoCacheClean: false,
   playbackRate: 1,
   uiLang: "auto",
   theme: "system",
+  translateShowNames: false,
+  clipTools: true,
   youtubePromo: true,
   homeBannerHidden: false,
+  sideCurated: false,
   shareTranscripts: false,
   shareTranscriptsAsked: false,
   agentsOffered: false,
@@ -441,8 +575,8 @@ export const DEFAULTS: Settings = {
   learnLevel: "cet6",
   learnMark: true,
   learnCard: true,
+  learnPauseCard: false,
   learnAi: true,
-  learnSide: true,
   learnDaily: 20,
   learnRemind: false,
   learnSounds: true,
@@ -473,7 +607,9 @@ export async function loadSettings(): Promise<Settings> {
         ...p,
         ...(parsed.providers?.[p.id] ?? {}),
         keyUrl: p.keyUrl,
-        models: p.models,
+        // 本机 AI 的可选模型是用户勾出来的，保留；其余服务商以预设为准
+        models: p.group === "agent" ? (parsed.providers?.[p.id]?.models ?? p.models) : p.models,
+        protocol: p.protocol,
         needsKey: p.needsKey,
         name: p.name,
         group: p.group,
@@ -509,7 +645,7 @@ export async function loadSettings(): Promise<Settings> {
     const subtitleMode: SubtitleMode =
       rawMode === "zh" || rawMode === "translation"
         ? "translation"
-        : rawMode === "original" || rawMode === "bilingual"
+        : rawMode === "original" || rawMode === "bilingual" || rawMode === "off"
           ? rawMode
           : DEFAULTS.subtitleMode;
 
@@ -540,7 +676,8 @@ export async function loadSettings(): Promise<Settings> {
       ? Math.min(1.5, Math.max(0.8, savedRate))
       : DEFAULTS.ttsRate;
 
-    return {
+    const migrated = migrateModelSlots(parsed);
+    const result: Settings = {
       ...DEFAULTS,
       ...prefs,
       ttsEngine: Object.hasOwn(ttsServices, ttsEngine) ? ttsEngine : DEFAULTS.ttsEngine,
@@ -551,12 +688,44 @@ export async function loadSettings(): Promise<Settings> {
       asrEngine,
       translateMode,
       subtitleMode,
-      translateProvider: parsed.translateProvider ?? parsed.chatProvider ?? DEFAULTS.translateProvider,
+      ...migrated,
     };
+    // 迁移只做一次：立刻落盘，Rust 端（MCP / CLI）读到的也是新语义
+    if (migrated.modelSlots) void saveSettings(result).catch(() => {});
+    return result;
   } catch {
     return structuredClone(DEFAULTS);
   }
 }
+
+/* ──────────────────────────────────────────────────────────────
+ * 旧版只有 chatProvider 一路「默认」：把它提升为全局默认，
+ * 问答与翻译若与之相同则改为「跟随」，行为前后一致。
+ * ────────────────────────────────────────────────────────────── */
+function migrateModelSlots(parsed: Partial<Settings>): Partial<Settings> {
+  // 以自家版本号为准，而不是「有没有 defaultProvider」：外部同步可能带进一个本端从未生效过的值
+  if (parsed.modelSlots === 1) return {};
+  const def = parsed.chatProvider?.trim() || DEFAULTS.defaultProvider;
+  const trans = (parsed.translateProvider ?? parsed.chatProvider ?? "").trim();
+  return {
+    modelSlots: 1,
+    defaultProvider: def,
+    defaultModel: parsed.chatModel?.trim() ?? "",
+    chatProvider: "",
+    chatModel: "",
+    // 旧版没有精读/章节槽位：外部同步带进来的值从未生效过，清掉以保持行为不变
+    articleProvider: "",
+    articleModel: "",
+    chaptersProvider: "",
+    chaptersModel: "",
+    translateProvider: trans === def && !parsed.translateModel?.trim() ? "" : trans,
+  };
+}
+
+/** 后退 / 前进秒数可选档位与默认值。 */
+export const SKIP_CHOICES = { back: [5, 10, 15, 30], forward: [10, 15, 30, 60] } as const;
+export const skipBackOf = (s: Pick<Settings, "skipBack">) => s.skipBack ?? 15;
+export const skipForwardOf = (s: Pick<Settings, "skipForward">) => s.skipForward ?? 30;
 
 export async function saveSettings(s: Settings): Promise<void> {
   await api.setSettings(JSON.stringify(s));

@@ -5,7 +5,7 @@
  * [PROTOCOL]: 变更时更新此头部，然后检查 src/CLAUDE.md
  */
 import { api, type Segment } from "./api";
-import { resolveChatModel } from "./modelResolve";
+import { resolveTaskModel, resolveTaskProvider } from "./modelResolve";
 import { llmReady } from "./jobs";
 import { useStore } from "../store";
 import type { SubContent } from "./videoClipCanvas";
@@ -154,9 +154,9 @@ export async function aiLineBreaks(
   if (signal?.aborted) return {};
   const items = texts.filter((x) => isCjk(x.text) && x.text.trim());
   if (!items.length) return {};
-  if (!(await llmReady("chat"))) return {};
+  if (!(await llmReady("default"))) return {};
   const settings = useStore.getState().settings;
-  const provider = settings.providers[settings.chatProvider];
+  const provider = resolveTaskProvider(settings, "default");
   if (!provider?.model) return {};
 
   const system = `你是短视频字幕编辑。把每条口语字幕加上标点，再切成适合竖屏阅读的短句。
@@ -169,7 +169,7 @@ export async function aiLineBreaks(
   const raw = await api.llmChat({
     provider: provider.id,
     baseUrl: provider.baseUrl,
-    model: resolveChatModel(settings, provider),
+    model: resolveTaskModel(settings, "default", provider),
     protocol: provider.protocol,
     messages: [
       { role: "system", content: system },

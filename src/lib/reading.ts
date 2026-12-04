@@ -16,8 +16,17 @@ export const SUB_FONTS = { system: "system", serif: "serif", kai: "kai", sans: "
 
 export const SCALE_MIN = 0.7;
 export const SCALE_MAX = 2.0;
+export const CHAT_MIN = 0.85;
+export const CHAT_MAX = 1.4;
 export const LIFT_MIN = -4;
 export const LIFT_MAX = 70;
+
+export function resolveChatScale(s: Pick<Settings, "chatScale" | "chatSize">): number {
+  if (typeof s.chatScale === "number" && Number.isFinite(s.chatScale)) {
+    return Math.min(CHAT_MAX, Math.max(CHAT_MIN, Math.round(s.chatScale * 20) / 20));
+  }
+  return s.chatSize === "l" ? 1.12 : 1;
+}
 
 export function clampScale(value: number): number {
   const bounded = Math.min(SCALE_MAX, Math.max(SCALE_MIN, value));
@@ -97,6 +106,7 @@ export function useReadingSettings() {
       subtitleFont: x.settings.subtitleFont,
       subtitleLook: x.settings.subtitleLook,
       chatSize: x.settings.chatSize,
+      chatScale: x.settings.chatScale,
       audioNextLine: x.settings.audioNextLine,
       theme: x.settings.theme ?? "system",
       uiLang: x.settings.uiLang,
@@ -108,7 +118,7 @@ export function useReadingSettings() {
     root.setProperty("--sub-scale", String(resolveSubScale(s)));
     root.setProperty("--sub-orig-scale", String(resolveOrigScale(s)));
     root.setProperty("--sub-lift", `${s.subtitleLift ?? 0}cqh`);
-    root.setProperty("--chat-scale", s.chatSize === "l" ? "1.12" : "1");
+    root.setProperty("--chat-scale", String(resolveChatScale(s)));
     const f = SUB_FONT_DEFS.find((x) => x.id === (s.subtitleFont ?? "sans"));
     if (f?.css) void loadCss(f.css).catch(() => {});
     root.setProperty("--sub-font", f && f.id !== "system" ? `${f.family}, var(--font)` : "inherit");

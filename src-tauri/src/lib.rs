@@ -4,6 +4,7 @@
  * [POS]: Rust 侧总控；新命令需同步 build.rs COMMANDS 与 capabilities
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
+mod agents;
 mod align;
 mod anki;
 pub mod asr;
@@ -35,6 +36,7 @@ mod translate;
 mod tts;
 mod ui;
 mod vad;
+mod wordalign;
 mod video_duration;
 mod videoclip;
 mod yt_stream;
@@ -171,6 +173,56 @@ fn validate_outbound_base_url(raw: &str) -> Res<String> {
 }
 
 /// 从已持久化 settings 中解析 provider 对应的 baseUrl，阻断前端单次传参把密钥发往任意第三方域名。
+/// 服务商 → LlmConfig 的唯一构造点。本机 AI（protocol = cli）不走 HTTP：base_url 换成代理人种类，不取 Key。
+fn llm_config(state: &AppState, provider: &str, base_url: &str, model: String, protocol: String) -> Res<llm::LlmConfig> {
+    if protocol == "cli" {
+        let kind = agents::Kind::from_provider(provider).ok_or_else(|| format!("未知的本机 AI：{provider}"))?;
+        return Ok(llm::LlmConfig { base_url: kind.id().into(), model, protocol, api_key: String::new() });
+    }
+    let base_url = resolve_saved_base_url(state, "providers", provider, base_url)?;
+    let api_key = secrets::get_key(provider).map_err(e)?.unwrap_or_default();
+    if protocol == "anthropic" && api_key.is_empty() {
+        return Err("请先在设置里保存 API Key".to_string());
+    }
+    Ok(llm::LlmConfig { base_url, model, protocol, api_key })
+}
+
+// ── 时间轴精对齐（Qwen3-ForcedAligner）──────────────────────────
+#[tauri::command]
+fn aligner_status(state: State<'_, AppState>) -> wordalign::Status {
+    wordalign::status(&state.data)
+}
+
+/// 开着开关又缺模型就在后台开始下载（立即返回）；返回当前状态供界面轮询。
+#[tauri::command]
+async fn aligner_ensure(state: State<'_, AppState>, mirror_first: Option<bool>) -> Res<wordalign::Status> {
+    wordalign::start_download(state.data.clone(), mirror_first.unwrap_or(true));
+    Ok(wordalign::status(&state.data))
+}
+
+#[tauri::command]
+fn aligner_cancel() {
+    wordalign::cancel_download();
+}
+
+// ── 本机 AI（Claude Code / Codex）────────────────────────────────
+#[tauri::command]
+async fn detect_agents() -> Res<Vec<agents::Found>> {
+    Ok(agents::detect().await)
+}
+
+#[tauri::command]
+async fn probe_agent(kind: String) -> Res<String> {
+    let k = agents::Kind::parse(&kind).ok_or("未知的本机 AI")?;
+    agents::probe(k).await.map(str::to_string).map_err(e)
+}
+
+#[tauri::command]
+async fn agent_models(kind: String) -> Res<Vec<agents::AgentModel>> {
+    let k = agents::Kind::parse(&kind).ok_or("未知的本机 AI")?;
+    agents::models(k).await.map_err(e)
+}
+
 fn resolve_saved_base_url(
     state: &AppState,
     section: &str,
@@ -220,6 +272,14 @@ fn resolve_saved_base_url(
         "together.xyz",
         "fireworks.ai",
         "aliyuncs.com",
+        "stepfun.com",
+        "baidubce.com",
+        "tencent.com",
+        "nvidia.com",
+        "cerebras.ai",
+        "bilibili.com",
+        "tokendance.space",
+        "opencode.ai",
     ];
     let is_local = host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]";
     let is_known = KNOWN_SUFFIXES
@@ -616,15 +676,59 @@ fn get_episode(state: State<'_, AppState>, episode_id: String) -> Res<Option<Epi
 }
 
 #[tauri::command(async)]
-fn remove_show(state: State<'_, AppState>, show_id: String) -> Res<()> {
+fn remove_show(
+    state: State<'_, AppState>,
+    show_id: String,
+    keep_episode_id: Option<String>,
+) -> Res<()> {
     let conn = state.db.lock().map_err(e)?;
-    db::delete_show(&conn, &show_id).map_err(e)
+    db::delete_show(&conn, &show_id, keep_episode_id.as_deref()).map_err(e)
 }
 
 #[tauri::command(async)]
 fn set_progress(state: State<'_, AppState>, episode_id: String, progress: f64) -> Res<()> {
     let conn = state.db.lock().map_err(e)?;
     db::set_progress(&conn, &episode_id, progress).map_err(e)
+}
+
+#[tauri::command(async)]
+fn set_watched(
+    state: State<'_, AppState>,
+    episode_id: String,
+    watched: Option<String>,
+) -> Res<()> {
+    let conn = state.db.lock().map_err(e)?;
+    db::set_watched(&conn, &episode_id, watched.as_deref()).map_err(e)
+}
+
+#[tauri::command(async)]
+fn mark_show_watched(state: State<'_, AppState>, show_id: String) -> Res<usize> {
+    let conn = state.db.lock().map_err(e)?;
+    db::mark_show_watched(&conn, &show_id).map_err(e)
+}
+
+#[tauri::command]
+async fn youtube_channel_feed(state: State<'_, AppState>, video_id: String) -> Res<String> {
+    let vid = video_id.trim();
+    if vid.is_empty() {
+        return Err("视频 ID 为空".into());
+    }
+    let cache_key = format!("yt:{vid}");
+    if let Some(feed) = state
+        .db
+        .lock()
+        .map_err(e)
+        .and_then(|conn| db::get_blob(&conn, &cache_key, "youtube-channel-feed").map_err(e))?
+    {
+        if !feed.trim().is_empty() {
+            return Ok(feed);
+        }
+    }
+    let feed = feeds::youtube_channel_feed(vid).await.map_err(e)?;
+    if let Ok(conn) = state.db.lock() {
+        let _ = db::set_blob(&conn, &cache_key, "youtube-channel-feed", &feed);
+    }
+    Ok(feed)
 }
 
 #[tauri::command]
@@ -1319,6 +1423,7 @@ fn set_settings(state: State<'_, AppState>, value: String) -> Res<()> {
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&value) {
         let proxy = v.get("proxy").and_then(|x| x.as_str()).map(str::to_string);
         net::set_proxy(proxy).map_err(|err| format!("代理设置无效：{err}"))?;
+        wordalign::set_enabled(v.get("asrAlign").and_then(|x| x.as_bool()) != Some(false));
         // WebView 代理在窗口创建时锁定；改完后需重启才会套到 iframe。HTTP 客户端已即时生效。
     }
     let conn = state.db.lock().map_err(e)?;
@@ -1598,17 +1703,7 @@ struct ChatReq {
 
 #[tauri::command]
 async fn llm_chat(app: AppHandle, state: State<'_, AppState>, req: ChatReq) -> Res<String> {
-    let base_url = resolve_saved_base_url(&state, "providers", &req.provider, &req.base_url)?;
-    let key = secrets::get_key(&req.provider).map_err(e)?.unwrap_or_default();
-    if req.protocol == "anthropic" && key.is_empty() {
-        return Err("请先在设置里保存 API Key".to_string());
-    }
-    let cfg = llm::LlmConfig {
-        base_url,
-        model: req.model,
-        protocol: req.protocol,
-        api_key: key,
-    };
+    let cfg = llm_config(&state, &req.provider, &req.base_url, req.model, req.protocol)?;
     let opts = llm::ChatOpts {
         max_tokens: req.max_tokens,
         json_mode: req.json_mode.unwrap_or(false),
@@ -1662,23 +1757,13 @@ async fn translate_batch(state: State<'_, AppState>, req: TranslateReq) -> Res<V
     let quality = req.quality.unwrap_or_else(|| "fast".into());
     if engine == "llm" {
         let provider = req.provider.ok_or_else(|| "缺少 provider".to_string())?;
-        let base_url = resolve_saved_base_url(
+        let cfg = llm_config(
             &state,
-            "providers",
             &provider,
             req.base_url.as_deref().unwrap_or(""),
+            req.model.unwrap_or_default(),
+            req.protocol.unwrap_or_else(|| "openai".into()),
         )?;
-        let protocol = req.protocol.unwrap_or_else(|| "openai".into());
-        let key = secrets::get_key(&provider).map_err(e)?.unwrap_or_default();
-        if protocol == "anthropic" && key.is_empty() {
-            return Err("请先保存 API Key".to_string());
-        }
-        let cfg = llm::LlmConfig {
-            base_url,
-            model: req.model.unwrap_or_default(),
-            protocol,
-            api_key: key,
-        };
         translate::llm_batch_quality(&cfg, &req.texts, &target, &quality)
             .await
             .map_err(e)
@@ -1848,6 +1933,49 @@ async fn prepare_asr_audio(
     }
 }
 
+/// DeepSeek 语音识别：一段 WAV 进，纯文字出（无时间戳）。429/5xx 退避重试两次。
+async fn transcribe_deepseek_chunk(url: &str, key: &str, wav: Vec<u8>) -> anyhow::Result<String> {
+    let mut last = String::new();
+    for attempt in 0..3u64 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(2 * attempt)).await;
+        }
+        let part = reqwest::multipart::Part::bytes(wav.clone()).file_name("input.wav").mime_str("audio/wav")?;
+        let resp = net::client()
+            .post(url)
+            .bearer_auth(key)
+            .multipart(reqwest::multipart::Form::new().part("file", part))
+            .timeout(std::time::Duration::from_secs(180))
+            .send()
+            .await;
+        let resp = match resp {
+            Ok(r) => r,
+            Err(err) => {
+                last = err.to_string();
+                continue;
+            }
+        };
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if status.is_success() {
+            let v: serde_json::Value = serde_json::from_str(&body).map_err(|_| anyhow::anyhow!("DeepSeek 返回了无法解析的结果"))?;
+            if let Some(err) = v.get("error") {
+                anyhow::bail!("DeepSeek 识别失败：{}", err["message"].as_str().unwrap_or("未知错误"));
+            }
+            return Ok(v["text"].as_str().unwrap_or("").trim().to_string());
+        }
+        let detail: String = body.chars().take(200).collect();
+        if matches!(status.as_u16(), 401 | 403) {
+            anyhow::bail!("DeepSeek 拒绝了请求：Key 无效或没有权限（{detail}）");
+        }
+        if status.is_client_error() && status.as_u16() != 429 {
+            anyhow::bail!("DeepSeek 识别出错（{status}）：{detail}");
+        }
+        last = format!("{status} {detail}");
+    }
+    anyhow::bail!("DeepSeek 识别失败：{last}")
+}
+
 /// 识别单个 16kHz 音频分片（云端 OpenAI 兼容接口）；自动请求 word/segment 粒度，400/422 自动回退普通 JSON。
 async fn transcribe_cloud_chunk(
     url: &str,
@@ -1986,7 +2114,12 @@ async fn cloud_transcribe(
         }
     }
     let base_url = resolve_saved_base_url(&state, "cloudAsr", &req.provider, &req.base_url)?;
-    let key = secrets::get_key(&req.provider).map_err(e)?;
+    // DeepSeek 识别与问答共用一个 Key：没单独填就用「AI Provider」里的 DeepSeek Key
+    let is_deepseek = req.provider == "asr.deepseek";
+    let mut key = secrets::get_key(&req.provider).map_err(e)?;
+    if is_deepseek && key.as_deref().unwrap_or("").is_empty() {
+        key = secrets::get_key("deepseek").map_err(e)?;
+    }
     if key.as_deref().unwrap_or("").is_empty()
         && !req.provider.starts_with("asr.local")
         && req.provider != "local-server"
@@ -2053,7 +2186,12 @@ async fn cloud_transcribe(
             return Err("音频解码为空".into());
         }
 
-        let endpoint = format!("{}/audio/transcriptions", base_url.trim_end_matches('/'));
+        let endpoint = if is_deepseek {
+            // https://api-docs.deepseek.com/guides/asr：每次一段 ≤120 s 的 WAV，只返回文字
+            format!("{}/v1/tools/asr", base_url.trim_end_matches('/').trim_end_matches("/v1"))
+        } else {
+            format!("{}/audio/transcriptions", base_url.trim_end_matches('/'))
+        };
         let lower_url = endpoint.to_lowercase();
         let lower_model = req.model.to_lowercase();
         let is_siliconflow = lower_url.contains("siliconflow");
@@ -2063,8 +2201,13 @@ async fn cloud_transcribe(
         // gpt-4o* / 硅基流动 / GLM 不走 verbose_json；其余 Whisper 类模型尝试 verbose_json + word 粒度
         let use_verbose_json = !is_siliconflow && !is_bigmodel && !is_gpt4o && lower_model.contains("whisper");
         let omit_language = is_siliconflow;
-        let target_secs = if use_verbose_json { 110.0 } else { 25.0 };
-        let max_secs = if use_verbose_json { 145.0 } else { 35.0 };
+        let (target_secs, max_secs) = if is_deepseek {
+            (55.0, 110.0)
+        } else if use_verbose_json {
+            (110.0, 145.0)
+        } else {
+            (25.0, 35.0)
+        };
         let chunks = {
             let c = vad::split_audio_chunks(&samples, 16_000, target_secs, max_secs);
             if c.is_empty() {
@@ -2097,6 +2240,8 @@ async fn cloud_transcribe(
             let done_c = done_count.clone();
             let app_c = app.clone();
             let ep_id_c = ep.id.clone();
+            let data_c = state.data.clone();
+            let work_c = work.clone();
 
             handles.push(tokio::spawn(async move {
                 let _permit = sem
@@ -2118,6 +2263,17 @@ async fn cloud_transcribe(
                     Ok((None, Vec::new()))
                 } else {
                     let wav = asr::encode_wav_bytes(slice);
+                    if is_deepseek {
+                        match transcribe_deepseek_chunk(&endpoint_c, key_c.as_deref().unwrap_or(""), wav).await {
+                            // 只有文字：交给精对齐（或能量估算）给句子定时
+                            Ok(text) if !text.is_empty() => Ok((
+                                None,
+                                wordalign::time_text(&data_c, &work_c, &text, offset_sec, offset_sec + dur_sec, slice).await,
+                            )),
+                            Ok(_) => Ok((None, Vec::new())),
+                            Err(err) => Err(err),
+                        }
+                    } else {
                     transcribe_cloud_chunk(
                         &endpoint_c,
                         key_c.as_deref(),
@@ -2130,6 +2286,7 @@ async fn cloud_transcribe(
                         omit_language,
                     )
                     .await
+                    }
                 };
                 let finished = done_c.fetch_add(1, Ordering::Relaxed) + 1;
                 let pct = 0.16 + 0.82 * (finished as f64 / total_chunks.max(1) as f64);
@@ -2875,11 +3032,74 @@ async fn fetch_cover_data_url(url: String) -> Res<Option<String>> {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SyncConfigPatch {
+    /// 旧接口：选中某一种 = 打开它；"off" = 全部关闭
     backend: Option<String>,
+    cloud_enabled: Option<bool>,
+    icloud_enabled: Option<bool>,
+    webdav_enabled: Option<bool>,
     webdav_url: Option<String>,
+    webdav_path: Option<String>,
     webdav_user: Option<String>,
     webdav_password: Option<String>,
+    icloud_dir: Option<String>,
     cloud_relay_url: Option<String>,
+}
+
+/// 把界面的改动写进同步配置（密码只进钥匙串）；返回改后的配置。
+fn apply_sync_patch(state: &AppState, p: SyncConfigPatch) -> Res<sync::SyncConfig> {
+    if let Some(pw) = p.webdav_password {
+        secrets::set_key("sync.webdav", &pw).map_err(e)?;
+    }
+    let conn = state.db.lock().map_err(e)?;
+    let mut cfg = sync::load_config(&conn);
+    if let Some(b) = p.backend {
+        match b.as_str() {
+            "cloud" => cfg.cloud_enabled = true,
+            "icloud" => cfg.icloud_enabled = true,
+            "webdav" => cfg.webdav_enabled = true,
+            "off" => {
+                cfg.cloud_enabled = false;
+                cfg.icloud_enabled = false;
+                cfg.webdav_enabled = false;
+            }
+            _ => {}
+        }
+        cfg.backend = b;
+    }
+    if let Some(v) = p.cloud_enabled {
+        cfg.cloud_enabled = v;
+    }
+    if let Some(v) = p.icloud_enabled {
+        cfg.icloud_enabled = v;
+    }
+    if let Some(v) = p.webdav_enabled {
+        cfg.webdav_enabled = v;
+    }
+    if let Some(u) = p.webdav_url {
+        cfg.webdav_url = u;
+    }
+    if let Some(u) = p.webdav_path {
+        cfg.webdav_path = u;
+    }
+    if let Some(u) = p.webdav_user {
+        cfg.webdav_user = u;
+    }
+    if let Some(d) = p.icloud_dir {
+        cfg.icloud_dir = d;
+    }
+    if let Some(r) = p.cloud_relay_url {
+        cfg.cloud_relay_url = r;
+    }
+    sync::save_config(&conn, &cfg).map_err(e)?;
+    Ok(cfg)
+}
+
+/// 只保存同步配置（开关 / 地址 / 目录），不触发同步。
+#[tauri::command(async)]
+fn sync_configure(state: State<'_, AppState>, patch: SyncConfigPatch) -> Res<sync::SyncStatus> {
+    apply_sync_patch(&state, patch)?;
+    let conn = state.db.lock().map_err(e)?;
+    Ok(sync::status(&conn))
 }
 
 /// 读取跨设备同步状态（绝不返回密码或恢复码明文）。
@@ -2896,25 +3116,8 @@ async fn sync_now(
     patch: Option<SyncConfigPatch>,
 ) -> Res<sync::SyncReport> {
     if let Some(p) = patch {
-        if let Some(pw) = p.webdav_password {
-            secrets::set_key("sync.webdav", &pw).map_err(e)?;
-        }
-        let conn = state.db.lock().map_err(e)?;
-        let mut cfg = sync::load_config(&conn);
-        if let Some(b) = p.backend {
-            cfg.backend = b;
-        }
-        if let Some(u) = p.webdav_url {
-            cfg.webdav_url = u;
-        }
-        if let Some(u) = p.webdav_user {
-            cfg.webdav_user = u;
-        }
-        if let Some(r) = p.cloud_relay_url {
-            cfg.cloud_relay_url = r;
-        }
-        sync::save_config(&conn, &cfg).map_err(e)?;
-        if cfg.backend == "off" {
+        let cfg = apply_sync_patch(&state, p)?;
+        if !(cfg.cloud_enabled || cfg.icloud_enabled || cfg.webdav_enabled) {
             return Ok(sync::SyncReport {
                 backend: "off".into(),
                 pulled_shows: 0,
@@ -2932,8 +3135,9 @@ async fn sync_now(
 
 /// 检测本机 iCloud 云盘可用性与云端快照/占位符状态。
 #[tauri::command(async)]
-fn sync_icloud_check() -> sync::IcloudCheck {
-    sync::icloud_check()
+fn sync_icloud_check(state: State<'_, AppState>) -> sync::IcloudCheck {
+    let cfg = state.db.lock().map(|c| sync::load_config(&c)).unwrap_or_default();
+    sync::icloud_check(&cfg)
 }
 
 /// 测试 WebDAV 连通性与目录写权限。
@@ -2974,6 +3178,20 @@ fn sync_cloud_join(
 fn sync_cloud_info(state: State<'_, AppState>) -> Res<Option<sync::CloudSyncInfo>> {
     let conn = state.db.lock().map_err(e)?;
     sync::cloud_info(&conn).map_err(e)
+}
+
+/// 清空云端加密数据并退出本机配对（本机数据保留）。
+#[tauri::command]
+async fn sync_cloud_wipe(state: State<'_, AppState>) -> Res<()> {
+    sync::cloud_wipe(&state.db).await.map_err(e)
+}
+
+/// 同步内容开关：进度 / 单集内容 / AI 配置 / API Key / 自动同步。
+#[tauri::command(async)]
+fn sync_set_options(state: State<'_, AppState>, patch: serde_json::Value) -> Res<sync::SyncStatus> {
+    let conn = state.db.lock().map_err(e)?;
+    sync::set_options(&conn, &patch).map_err(e)?;
+    Ok(sync::status(&conn))
 }
 
 /// 退出当前加密云同步空间并清除钥匙串中的主密钥（保留全部本地数据）。
@@ -3597,6 +3815,10 @@ async fn align_audio(
         if let Some(ref_fp) = ref_fp {
             // 远端尚未缓存时：先抓播放头附近 45s Range 窗，~2s 内给出临时 window TimeMap
             if local.is_none() {
+                let _ = app.emit(
+                    "align",
+                    serde_json::json!({ "episodeId": episode_id, "progress": null, "stage": "quick" }),
+                );
                 let win_start = playhead
                     .unwrap_or(60.0)
                     .clamp(10.0, (est_secs - 55.0).max(10.0));
@@ -3613,7 +3835,8 @@ async fn align_audio(
                                     "align",
                                     serde_json::json!({
                                         "episodeId": episode_id,
-                                        "stage": "quick",
+                                        "progress": null,
+                                        "stage": "refine",
                                         "map": quick_map,
                                     }),
                                 );
@@ -3638,7 +3861,7 @@ async fn align_audio(
                     asr::download_audio_url(&audio_url, &part, &cancel, move |pct| {
                         let _ = app_dl.emit(
                             "align",
-                            serde_json::json!({ "episodeId": id_dl, "progress": pct }),
+                            serde_json::json!({ "episodeId": id_dl, "progress": pct, "stage": null }),
                         );
                     })
                     .await
@@ -3650,7 +3873,7 @@ async fn align_audio(
             };
             let _ = app.emit(
                 "align",
-                serde_json::json!({ "episodeId": episode_id, "progress": null }),
+                serde_json::json!({ "episodeId": episode_id, "progress": null, "stage": "refine" }),
             );
             let file_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             let path_for_fp = path.clone();
@@ -3711,6 +3934,10 @@ async fn align_audio(
     let mut probed: Vec<f64> = Vec::new();
 
     // Round 0：播放头附近快速探针，尽快校准当前正在听的位置
+    let _ = app.emit(
+        "align",
+        serde_json::json!({ "episodeId": episode_id, "progress": 0.1, "stage": "quick" }),
+    );
     if let Some(ph) = playhead.filter(|&p| p >= 0.0 && est_secs > 40.0) {
         let p0 = ph.clamp(10.0, (est_secs - align::PROBE_LEN_SECS - 2.0).max(10.0));
         let quick_starts = vec![p0];
@@ -3737,7 +3964,8 @@ async fn align_audio(
                     "align",
                     serde_json::json!({
                         "episodeId": episode_id,
-                        "stage": "quick",
+                        "progress": 0.5,
+                        "stage": "refine",
                         "map": quick_map,
                     }),
                 );
@@ -3746,6 +3974,10 @@ async fn align_audio(
     }
 
     // Round 1 & 2：全集跨度采样 + 偏移跳变边界加密
+    let _ = app.emit(
+        "align",
+        serde_json::json!({ "episodeId": episode_id, "progress": 0.5, "stage": "refine" }),
+    );
     let stride = if est_secs > 3600.0 { 180.0 } else { 120.0 };
     let mut starts: Vec<f64> = align::initial_probe_points(est_secs, stride)
         .into_iter()
@@ -4344,12 +4576,17 @@ pub fn run() {
     let db_path = dir.join(db::DB_FILE);
     let conn = db::open(&db_path).expect("open db");
     // 无论有无设置都初始化：留空 → 直连（禁用 reqwest 幽灵 system-proxy）
-    let startup_proxy = db::get_setting(&conn, "app")
+    let startup_settings = db::get_setting(&conn, "app")
         .ok()
         .flatten()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+    let startup_proxy = startup_settings
+        .as_ref()
         .and_then(|v| v.get("proxy").and_then(|x| x.as_str()).map(str::to_string));
     let _ = net::set_proxy(startup_proxy);
+    wordalign::set_enabled(
+        startup_settings.as_ref().and_then(|v| v.get("asrAlign")).and_then(|x| x.as_bool()) != Some(false),
+    );
     // 纯音频精读源：清掉历史上误绑的 1:1 封面片
     clear_audio_only_on_startup(&conn);
     if let Ok(Some(raw)) = db::get_setting(&conn, "app") {
@@ -4380,6 +4617,9 @@ pub fn run() {
             get_episode,
             remove_show,
             set_progress,
+            set_watched,
+            mark_show_watched,
+            youtube_channel_feed,
             search_podcasts,
             youtube_subscriptions,
             youtube_subscriptions_from_cookies,
@@ -4423,6 +4663,12 @@ pub fn run() {
             set_api_key,
             has_api_key,
             llm_chat,
+            detect_agents,
+            aligner_status,
+            aligner_ensure,
+            aligner_cancel,
+            probe_agent,
+            agent_models,
             translate_batch,
             translate_texts,
             cloud_transcribe,
@@ -4490,6 +4736,9 @@ pub fn run() {
             sync_cloud_join,
             sync_cloud_info,
             sync_cloud_leave,
+            sync_cloud_wipe,
+            sync_set_options,
+            sync_configure,
         ])
         .setup(|app| {
             // 开发：Vite；发行：http://localhost（YouTube 拒绝 tauri://）

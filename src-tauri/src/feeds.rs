@@ -728,6 +728,7 @@ fn parse_feed(xml: &str, feed_url: &str) -> Result<(Show, Vec<Episode>)> {
             progress: 0.0,
             has_transcript: false,
             show_title: Some(title.clone()),
+            watched_override: None,
         });
     }
 
@@ -799,6 +800,7 @@ fn parse_atom(doc: &Document, feed_url: &str) -> Result<(Show, Vec<Episode>)> {
             progress: 0.0,
             has_transcript: false,
             show_title: Some(title.clone()),
+            watched_override: None,
         });
     }
     let show = Show {
@@ -1198,6 +1200,7 @@ async fn itunes_episode_catalog(title: &str, feed_hint: &str) -> Option<Resolved
             progress: 0.0,
             has_transcript: false,
             show_title: Some(show_title.clone()),
+            watched_override: None,
         });
     }
     if episodes.is_empty() {
@@ -1359,6 +1362,7 @@ fn xyz_episode(e: &serde_json::Value, show_id: &str) -> Option<Episode> {
         progress: 0.0,
         has_transcript: false,
         show_title: e["podcast"]["title"].as_str().map(str::to_string),
+        watched_override: None,
     })
 }
 
@@ -1834,6 +1838,7 @@ async fn itunes_episode_catalog_by_id(cid: &str) -> Option<Resolved> {
             progress: 0.0,
             has_transcript: false,
             show_title: Some(show_title.clone()),
+            watched_override: None,
         });
     }
     if episodes.is_empty() {
@@ -2005,6 +2010,7 @@ pub async fn load_more_youtube_episodes(
             progress: 0.0,
             has_transcript: false,
             show_title: Some(show.title.clone()),
+            watched_override: None,
         });
         if added.len() >= want {
             break;
@@ -2012,6 +2018,24 @@ pub async fn load_more_youtube_episodes(
     }
     let has_more = raw_len >= want;
     Ok((added, has_more))
+}
+
+/// 由 YouTube 视频 ID 反查所属频道的官方 Atom RSS 订阅源。
+pub async fn youtube_channel_feed(video_id: &str) -> Result<String> {
+    let vid = video_id.trim();
+    if vid.is_empty() {
+        return Err(anyhow!("视频 ID 为空"));
+    }
+    let watch_url = format!("https://www.youtube.com/watch?v={vid}");
+    let channel_id = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        youtube_channel_id(&watch_url),
+    )
+    .await
+    .map_err(|_| anyhow!("没有在这个页面找到 YouTube 频道"))??;
+    Ok(format!(
+        "https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}"
+    ))
 }
 
 async fn youtube_channel_id(input: &str) -> Result<String> {

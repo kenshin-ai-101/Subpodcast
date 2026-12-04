@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 无外部业务依赖；随主题色（currentColor / CSS --ink --accent）上色
- * [OUTPUT]: WaveToTextArt / TrayArt / CassetteArt / PageArt / PlugArt / MoonArt / NightNote
- * [POS]: components 视觉小品；GenCard / 导读空态消费，与业务逻辑解耦
+ * [OUTPUT]: WaveToTextArt / TrayArt / CassetteArt / PageArt / PlugArt / MoonArt / NightNote / LibraryAskArt
+ * [POS]: components 视觉小品；GenCard / 导读空态 / 研究工作台空态消费，与业务逻辑解耦
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 import { useT } from "../lib/i18n";
@@ -126,9 +126,7 @@ export function CassetteArt({
       </g>
       <path className="s" d="M30 60l5-8h46l5 8" />
       <circle className="f ia-rec" cx="98" cy="16" r="2.2" />
-      {mode === "tangled" && (
-        <path className="ia-spill" d="M52 60c-8 6-4 16 4 15s5-10-1-9-3 11 5 10 12-5 10-12" />
-      )}
+      {mode === "tangled" && <path className="ia-spill" d="M52 60c-8 6-4 16 4 15s5-10-1-9-3 11 5 10 12-5 10-12" />}
     </svg>
   );
 }
@@ -150,5 +148,24 @@ export function NightNote() {
       <MoonArt />
       {t("夜深了，听完这期早点休息")}
     </p>
+  );
+}
+
+/** 三张错位的节目卡片被一枚放大镜扫过——「跨多期节目找答案」。 */
+export function LibraryAskArt({ className }: Art) {
+  return (
+    <svg {...svg(112, 72, "ia-ask", className)}>
+      <rect className="s" x="10" y="16" width="44" height="40" rx="6" />
+      <rect className="s" x="22" y="10" width="44" height="40" rx="6" />
+      <rect x="34" y="4" width="44" height="40" rx="6" />
+      <g className="ia-lines">
+        <path d="M43 16h22" />
+        <path className="s" d="M43 23h26" />
+        <path className="s" d="M43 30h16" />
+      </g>
+      <circle className="a" cx="80" cy="44" r="13" />
+      <path className="a" d="M89.5 53.5 101 65" />
+      <path className="a" d="M74 44h12M80 38v12" />
+    </svg>
   );
 }

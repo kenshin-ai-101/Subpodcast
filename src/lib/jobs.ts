@@ -1,7 +1,7 @@
 /**
- * [INPUT]: api、settings；event asr；asrModels；store.time（播放头优先机翻）；offline.loadDownloads
- * [OUTPUT]: ensureTranscript、autoTranslate、translateEpisode、stopTranslation、hasZhTranslation、shouldAutoTranslate、countMissingTranslations、generateTranscript、switchYoutubeTrack、llmReady
- * [POS]: 跨屏幕长任务；缓存→官方（含 twin 回填）→共享库→空态→用户触发识别；已有 zh 译文时跳过自动翻译；ASR 落盘后刷新离线清单；机翻播放头优先
+ * [INPUT]: api、settings；modelResolve（AiTask）；event asr；asrModels；store.time（播放头优先机翻）；offline.loadDownloads
+ * [OUTPUT]: RATE_LIMIT / FATAL、patchTranslation（供精修层写回）、llmReady（含本机 AI 可用性）、ensureTranscript、autoTranslate、translateEpisode、stopTranslation、polishTranscript、stopPolish、hasZhTranslation、shouldAutoTranslate、countMissingTranslations、generateTranscript、switchYoutubeTrack、restoreYoutubeTranscript
+ * [POS]: 跨屏幕长任务；缓存→官方（含 twin 回填）→共享库→空态→用户触发识别；已有 zh 译文时跳过自动翻译；无标点自动字幕首次翻译前自动成句；ASR 落盘后刷新离线清单；机翻播放头优先
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 import { listen } from "@tauri-apps/api/event";
@@ -9,18 +9,19 @@ import { create } from "zustand";
 import { api, errText, type Episode, type Segment, type Transcript } from "./api";
 import { useAsrModels } from "./asrModels";
 import { tNow } from "./i18n";
-import { resolveTaskModel, resolveTaskProvider } from "./modelResolve";
+import { agentUsable } from "./agents";
+import { type AiTask, resolveTaskModel, resolveTaskProvider } from "./modelResolve";
 import { loadDownloads } from "./offline";
-import { activeCloudAsr } from "./settings";
+import { activeCloudAsr, type SubtitleMode } from "./settings";
 import { loadAlign } from "./timemap";
 import { useStore } from "../store";
 
 export type OfficialState = "idle" | "searching" | "found" | "none" | "error";
 export type TranslateEngine = "google" | "llm" | "youtube" | "shared";
 
-const RATE_LIMIT = /429|rate.?limit|quota|too many|限流|超限/i;
+export const RATE_LIMIT = /429|rate.?limit|quota|too many|限流|超限/i;
 const TRANSIENT_SERVER = /50[0234]|timeout|timed out|超时|overloaded|temporarily/i;
-const FATAL = /401|403|invalid.?api|api.?key|未配置|没有.?key/i;
+export const FATAL = /401|403|invalid.?api|api.?key|未配置|没有.?key/i;
 const BATCH_FIRST = 12;
 const BATCH_MAIN = 24;
 
@@ -124,6 +125,8 @@ interface Jobs {
   asrRunning: Record<string, boolean>;
   asrProgress: Record<string, AsrProgress | undefined>;
   asrError: Record<string, string | undefined>;
+  polishing: Record<string, { progress: number } | undefined>;
+  transcriptUpdatedAt: Record<string, number>;
 }
 
 export const useJobs = create<Jobs>(() => ({
@@ -134,6 +137,8 @@ export const useJobs = create<Jobs>(() => ({
   asrRunning: {},
   asrProgress: {},
   asrError: {},
+  polishing: {},
+  transcriptUpdatedAt: {},
 }));
 
 let asrListening = false;
@@ -149,22 +154,28 @@ async function ensureAsrListen() {
     segment?: Segment;
   }>("asr", (e) => {
     const { episodeId, stage, progress, message, segment } = e.payload;
-    const cur = useJobs.getState().asrProgress[episodeId];
-    const live = cur?.live ? [...cur.live] : [];
-    if (segment?.text) {
-      live.push(segment);
+    const cur = useJobs.getState().asrProgress[episodeId] ?? { stage: "download", progress: 0 };
+    if (stage === "segment" && segment?.text) {
+      const live = cur.live ? [...cur.live, segment] : [segment];
       // 并发云端分片或增量回传可能乱序：按起点单调排序
       if (live.length > 1 && live[live.length - 2]!.start > segment.start) {
         live.sort((a, b) => a.start - b.start);
       }
+      patch("asrProgress", episodeId, { ...cur, live });
+      return;
     }
     patch("asrProgress", episodeId, {
+      ...cur,
       stage,
       progress,
       message: message ?? undefined,
-      live: live.length ? live : undefined,
     });
   });
+}
+
+/** 精修层写回译文（不直接暴露 patch，免得别处随手改字幕）。 */
+export function patchTranslation(id: string, value: TranslationJob) {
+  patch("translations", id, value);
 }
 
 function patch<K extends keyof Jobs>(key: K, id: string, value: Jobs[K][string]) {
@@ -352,7 +363,8 @@ export function countMissingTranslations(
 /** 是否应当在打开单集时自动触发翻译：原文模式、正在跑、已报错、或已有 zh 翻译时均跳过。 */
 export function shouldAutoTranslate(
   job: TranslationJob | undefined,
-  subtitleMode: "bilingual" | "translation" | "original",
+  // 「关闭」只隐藏画中字幕，字幕列表仍是双语，照常自动翻译
+  subtitleMode: SubtitleMode,
 ): boolean {
   if (subtitleMode === "original") return false;
   if (!job || job.running || job.error) return false;
@@ -392,10 +404,11 @@ export function autoTranslate(ep: Episode) {
     void loadTranslation(ep.id, t.segments.length).catch(() => {});
     return;
   }
-  void loadTranslation(ep.id, t.segments.length).then(() => {
+  void loadTranslation(ep.id, t.segments.length).then(async () => {
     const mode = useStore.getState().settings.subtitleMode;
     const job = useJobs.getState().translations[ep.id];
     if (!shouldAutoTranslate(job, mode)) return;
+    if (await sentenceBeforeTranslate(ep, t, job!)) return;
     if (startingTranslations.has(ep.id) || controllers.has(ep.id)) return;
     startingTranslations.add(ep.id);
     void translateEpisode(ep, t)
@@ -621,10 +634,81 @@ export async function restoreYoutubeTranscript(ep: Episode): Promise<Transcript 
   return t;
 }
 
+const polishControllers = new Map<string, AbortController>();
+const sentencedOnce = new Set<string>();
+
+/** 停止正在进行的 AI 补标点与断句任务。 */
+export function stopPolish(id: string) {
+  polishControllers.get(id)?.abort();
+  polishControllers.delete(id);
+  patch("polishing", id, undefined);
+}
+
+/** 未译过的无标点/碎裂自动字幕，在首次用 AI 翻译前先自动补标点断句。 */
+async function sentenceBeforeTranslate(
+  ep: Episode,
+  tr: Transcript,
+  job: TranslationJob,
+): Promise<boolean> {
+  if (useJobs.getState().polishing[ep.id]) return true;
+  if (
+    sentencedOnce.has(ep.id) ||
+    tr.source === "youtube-auto-polished" ||
+    job.engine ||
+    hasZhTranslation(job.items)
+  ) {
+    return false;
+  }
+  const { needsPunctuationPass } = await import("./sentencing");
+  if (!needsPunctuationPass(tr.segments) || !(await llmReady("translate"))) return false;
+  void polishTranscript(ep, tr);
+  return true;
+}
+
+/** 全局可取消的 AI 补标点与断句任务：落盘后清空旧译文并重新自动翻译。 */
+export async function polishTranscript(ep: Episode, tr: Transcript) {
+  if (useJobs.getState().polishing[ep.id]) return;
+  sentencedOnce.add(ep.id);
+  const controller = new AbortController();
+  polishControllers.set(ep.id, controller);
+  patch("polishing", ep.id, { progress: 0.05 });
+  try {
+    const { polishTranscriptPunctuation } = await import("./subtitlePolish");
+    const next = await polishTranscriptPunctuation(
+      ep,
+      tr,
+      (p) => patch("polishing", ep.id, { progress: p }),
+      controller.signal,
+    );
+    stopTranslation(ep.id);
+    useJobs.setState((s) => {
+      const translations = { ...s.translations };
+      delete translations[ep.id];
+      return {
+        translations,
+        transcripts: { ...s.transcripts, [ep.id]: next },
+        official: { ...s.official, [ep.id]: "found" as OfficialState },
+        transcriptUpdatedAt: { ...s.transcriptUpdatedAt, [ep.id]: Date.now() },
+      };
+    });
+    autoTranslate(ep);
+    useStore.getState().notify(tNow("已补全标点并重新断句"));
+  } catch (err) {
+    if (!controller.signal.aborted) {
+      useStore.getState().notify(errText(err));
+      autoTranslate(ep);
+    }
+  } finally {
+    polishControllers.delete(ep.id);
+    patch("polishing", ep.id, undefined);
+  }
+}
+
 /** 替换当前字幕（如 AI 补标点后立即生效，并重跑翻译）。 */
 export function applyTranscriptUpdate(ep: Episode, t: Transcript) {
   stopTranslation(ep.id);
   acceptTranscript(ep.id, t);
+  patch("transcriptUpdatedAt", ep.id, Date.now());
   autoTranslate(ep);
 }
 
@@ -649,14 +733,14 @@ export async function generateTranscript(ep: Episode, opts?: GenerateTranscriptO
   const settings = useStore.getState().settings;
   const effEngine = opts?.engine ?? settings.asrEngine;
   const local = effEngine === "local";
-  const language = opts?.language || "auto";
+  const language = opts?.language || settings.asrLanguage || "auto";
   const skipShared = Boolean(opts?.skipShared);
   if (!ep.audioUrl && !ep.videoId) throw new Error(tNow("这集没有可识别的音频"));
 
   await ensureAsrListen();
   patch("asrRunning", ep.id, true);
   patch("asrError", ep.id, undefined);
-  patch("asrProgress", ep.id, { stage: "prepare", progress: 0, message: tNow("准备中…") });
+  patch("asrProgress", ep.id, { stage: "download", progress: 0 });
 
   try {
     let t: Transcript;
@@ -695,6 +779,7 @@ export async function generateTranscript(ep: Episode, opts?: GenerateTranscriptO
     }
     patch("transcripts", ep.id, t);
     patch("official", ep.id, "found");
+    patch("transcriptUpdatedAt", ep.id, Date.now());
     forgetTranslation(ep.id);
     patch("asrProgress", ep.id, { stage: "done", progress: 1 });
     // ASR 可能将播客音频写入 audio-cache/：刷新清单，并同步重置/载入当前集时间映射
@@ -719,10 +804,11 @@ export async function cancelAsr(epId: string) {
 }
 
 /** 问答/导读/翻译用的模型是否已就绪（有模型，且需要 Key 时已填）。 */
-export async function llmReady(use: "chat" | "guide" | "translate" = "chat"): Promise<boolean> {
+export async function llmReady(use: AiTask = "chat"): Promise<boolean> {
   const settings = useStore.getState().settings;
   if (use === "translate" && settings.translateMode === "google") return false;
   const p = resolveTaskProvider(settings, use);
   const model = resolveTaskModel(settings, use, p);
+  if (p?.protocol === "cli") return agentUsable(p.id);
   return Boolean(model && p && p.baseUrl !== "" && (!p.needsKey || (await api.hasApiKey(p.id))));
 }

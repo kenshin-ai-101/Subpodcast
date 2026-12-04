@@ -15,6 +15,9 @@ const COMMANDS: &[&str] = &[
     "get_episode",
     "remove_show",
     "set_progress",
+    "set_watched",
+    "mark_show_watched",
+    "youtube_channel_feed",
     "search_podcasts",
     "youtube_subscriptions",
     "youtube_subscriptions_from_cookies",
@@ -58,6 +61,12 @@ const COMMANDS: &[&str] = &[
     "set_api_key",
     "has_api_key",
     "llm_chat",
+    "detect_agents",
+    "aligner_status",
+    "aligner_ensure",
+    "aligner_cancel",
+    "probe_agent",
+    "agent_models",
     "translate_batch",
     "translate_texts",
     "cloud_transcribe",
@@ -125,6 +134,9 @@ const COMMANDS: &[&str] = &[
     "sync_cloud_join",
     "sync_cloud_info",
     "sync_cloud_leave",
+    "sync_cloud_wipe",
+    "sync_set_options",
+    "sync_configure",
 ];
 
 fn main() {
