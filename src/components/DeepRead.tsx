@@ -438,9 +438,6 @@ export function DeepRead({
   return (
     <div className={`deep-read tint-${prefs.tint}`}>
       <div className={`deep-head ${readingHere ? "ra-on" : ""}`}>
-        <span className="deep-badge" title={t("AI 基于完整访谈改写的中文长文，不是逐字翻译")}>
-          <BookOpen size={13} /> <span className="deep-badge-text">{t("乔木精读")}</span>
-        </span>
         {officialDoc && (
           <button type="button" className="link-btn small" onClick={() => setDocMode("official")}>
             {t("官方精校稿")}
@@ -458,7 +455,7 @@ export function DeepRead({
           onExport={() =>
             exportArticleHtmlPdf(`${ep.title}-${t("精读")}`, html, {
               title: ep.title,
-              kicker: ep.showTitle || t("乔木精读"),
+              kicker: ep.showTitle || t("精读"),
             })
           }
         />

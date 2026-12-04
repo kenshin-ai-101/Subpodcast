@@ -109,12 +109,16 @@ export function Popover({
               position: "fixed",
               top: `${pos.top}px`,
               left: `${pos.left}px`,
+              right: "auto",
+              bottom: "auto",
               visibility: "visible",
             }
           : {
               position: "fixed",
               top: "-9999px",
               left: "-9999px",
+              right: "auto",
+              bottom: "auto",
               visibility: "hidden",
             }
       }

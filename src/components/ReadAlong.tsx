@@ -1,7 +1,7 @@
 /**
- * [INPUT]: markSentences 句列表；useReadAlong；RatePicker / ReadAloudSettings
- * [OUTPUT]: ReadAlongControls（起停/跳句/语速/音色）+ useReadAlongPage（句高亮、跟滚、点句、回到朗读位置）
- * [POS]: DeepRead 顶栏与正文；进度跟 TTS，不跟播客时钟
+ * [INPUT]: markSentences 句列表；useReadAlong；ReadAloudSettings
+ * [OUTPUT]: ReadAlongControls（起停/跳句/朗读设置含倍速）+ ReadAlongProgress + useReadAlongPage（句高亮、跟滚、点句、回到朗读位置）
+ * [POS]: DeepRead / SummaryPane 顶栏与正文；进度跟 TTS，不跟播客时钟
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
@@ -29,7 +29,6 @@ import {
 } from "../lib/readAlong";
 import { isKeyError } from "../lib/tts";
 import { useStore } from "../store";
-import { RatePicker } from "./RatePicker";
 import { ReadAloudSettings } from "./ReadAloud";
 import { Tooltip } from "./Tooltip";
 
@@ -174,7 +173,6 @@ export function ReadAlongControls({ owner, sentences }: { owner: string; sentenc
           </Tooltip>
         </div>
       )}
-      <RatePicker />
       <Tooltip label={t("朗读设置")} disabled={open}>
         <button
           type="button"

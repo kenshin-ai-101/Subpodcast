@@ -92,7 +92,7 @@ components/LearnPractice.tsx / components/LearnSettings.tsx: 跟读智能停顿/
 components/YtEngine.tsx: 原生 HLS / `hls.js`（loopback 剥离 AI 配音）/ 本地 1080p 缓存 / MP4 / iframe 梯级切换；iframe 未经 wantPlayRef 授权的 PLAYING 一律按停（冷启动恢复不自播、直连接管后不叠声）
 components/MiniPlayer.tsx: 离页迷你播放条：底角 44px 封面球（进度环 + 播放/暂停遮罩；单击播放、双击回单集）+ 悬停横向滑出单行磨砂胶囊（把手双击复位 / 标题·节目·时间·细进度条 / ±秒 / 睡眠 / 待播角标 / 固定 / 关闭）；整体拖动吸附左右边、记距底高度，默认位让开右栏
 components/PlayerBar.tsx: 60fps 卡拉 OK 词级高亮字幕、倍速滑条弹层、章节、睡眠定时、音效增强、高清缓存、待播队列
-components/DeepRead.tsx: 策展精读 + 官方精校稿切换 + 无精读时 AI 深度长文改写 + `ReadPrefs` 排版弹层
+components/DeepRead.tsx: 策展精读 + 官方精校稿切换 + 无精读时 AI 杂志长文改写 + `ReadPrefs` 排版弹层（顶栏不显示第三方「乔木精读」徽标） + 一键复制/PDF/Markdown 导出
 components/TranscriptPane.tsx: 字幕 Tab 仅「双语 / 中文」切换（原文/关闭留给画中字幕）；三阶段进度视图、边听边精修进度条、引擎切换弹层、AI 补标点、字幕行悬停图标浮条 LineTools（收藏/复制/问 AI/翻译/海报卡片）
 components/VideoClipDialog.tsx: 异步画面体检、精确时间线模式、段间转场、单片段高精度重识别、口癖清理/AI 润色/批量替换/15 步撤销
 components/HighlightViews.tsx: 渐进式流式高光卡片、字幕过期提示、双路流水线批量导出 MP4

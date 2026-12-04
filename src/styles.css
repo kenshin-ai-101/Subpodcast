@@ -4195,19 +4195,78 @@ details.vclip-adv > summary::-webkit-details-marker { display: none; }
 }
 
 /* ReadPrefs tints */
-.read-prefs-pop { min-width: 224px; padding: 10px; gap: 8px; }
-.rp-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; }
-.rp-seg { display: inline-flex; gap: 3px; }
-.rp-seg button {
-  padding: 3px 7px !important;
-  width: auto !important;
-  border-radius: 6px;
-  border: 1px solid var(--line) !important;
-  font-size: 11.5px !important;
+.read-prefs-pop {
+  width: 280px;
+  min-width: 280px;
+  padding: 12px 14px;
+  gap: 10px;
 }
-.rp-seg button.on { background: var(--ink) !important; color: var(--bg) !important; border-color: var(--ink) !important; }
-.rp-range { display: inline-flex; align-items: center; gap: 6px; }
-.rp-range input { width: 92px; }
+.rp-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 28px;
+  font-size: 12.5px;
+  color: var(--text);
+}
+.rp-row > span:first-child {
+  color: var(--text-2);
+  white-space: nowrap;
+  flex: none;
+}
+.rp-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--soft);
+  border: 1px solid var(--line);
+}
+.rp-seg button {
+  display: inline-flex !important;
+  align-items: center;
+  justify-content: center !important;
+  width: auto !important;
+  height: 24px;
+  padding: 0 9px !important;
+  border: 0 !important;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px !important;
+  font-weight: 500;
+  white-space: nowrap;
+  text-align: center !important;
+}
+.rp-seg button:hover:not(.on) {
+  background: color-mix(in srgb, var(--panel) 55%, transparent);
+  color: var(--text);
+}
+.rp-seg button.on {
+  background: var(--panel) !important;
+  color: var(--text) !important;
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+.rp-range {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex: 1;
+}
+.rp-range input[type="range"] {
+  width: 124px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.rp-range .num {
+  min-width: 26px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
 .deep-read.tint-paper { background: #fbfbfa; color: #1a1a1d; }
 .deep-read.tint-warm { background: #f7f2e7; color: #2a241c; }
 .deep-read.tint-ink { background: #141519; color: #e8e9ee; }
@@ -5076,7 +5135,7 @@ html[data-read-stamps="hide"][data-read-stamps-peek="on"] .summary-body .stamp-r
 .markdown.editorial .ed-quote-by { margin-top: 6px; font-size: 0.88em; color: var(--text-2); text-align: right; }
 
 /* ── 共享 Portal Popover 与章节空态 / 时间线字幕悬浮窗 ── */
-.portal-pop { z-index: 960; }
+.portal-pop { z-index: 960; right: auto; bottom: auto; }
 .chapter-empty { display: flex; flex-direction: column; gap: 8px; padding: 8px; }
 .chapter-empty p { margin: 0; }
 .portal-sub-tip { z-index: 960; max-width: 300px; pointer-events: auto; }

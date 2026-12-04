@@ -5,7 +5,7 @@
 lib.rs: 138 项 Tauri 命令面与启动（含 `shared_article`/`share_article`/`shared_chapters`/`share_chapters`/`export_pdf`、`set_watched`/`mark_show_watched`/`youtube_channel_feed`、本机 AI 检测/登录/模型、精对齐状态与下载、同步内容开关 / 同步配置 sync_configure / 清空云端、DeepSeek 云端识别；`llm_config` 为服务商→LlmConfig 唯一构造点；发行版 localhost UI）
 main.rs: 桌面端 GUI 二进制入口
 bin/subpodcast-cli.rs: 独立无头 CLI 二进制入口（`subpodcast mcp` / `shows` / `episodes` / `doctor` / `--asr-worker`）
-mcp.rs: MCP over stdio（JSON-RPC 2.0；13 工具 + 3 资源 + progressToken 进度通知）
+mcp.rs: MCP over stdio（JSON-RPC 2.0；21 工具 + 4 资源 + progressToken 进度通知）
 mcp_connect.rs: 本机 AI 助手接入（优先官方 mcp add/remove，JSON/TOML 兜底 + backup + 启动 repair）
 cli_install.rs: 跨平台 `subpodcast-cli` 软链探测、一键安装与过期自动更新
 model.rs: Show（含 `new_count`）/ Episode / Segment（含词级 `words` 与 `speaker`）/ Transcript 契约

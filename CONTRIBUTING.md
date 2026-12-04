@@ -9,6 +9,7 @@ npx tsc --noEmit -p .
 npm run test
 npm run lint
 npm run i18n -- --strict
+npm run build
 cd src-tauri && cargo test --lib
 ```
 
