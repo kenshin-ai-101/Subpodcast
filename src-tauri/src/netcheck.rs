@@ -109,6 +109,7 @@ async fn ytdlp_check(data: &Path) -> Check {
 
 /// 并行跑完全部探测；单条最长约 10s。
 pub async fn run(data: &Path) -> Vec<Check> {
+    net::refresh_system_proxy();
     let own = net::proxy();
     let used = net::effective_proxy();
     let proxy = Check {

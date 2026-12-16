@@ -232,8 +232,12 @@ pub fn sync_episodes(conn: &mut Connection, show_id: &str, eps: &[Episode]) -> R
 }
 
 fn delete_episode_cascade(conn: &Connection, id: &str) -> Result<()> {
+    let tm_id = format!("tm:{id}");
     conn.execute("DELETE FROM transcripts WHERE episode_id=?1", [id])?;
-    conn.execute("DELETE FROM blobs WHERE episode_id=?1", [id])?;
+    conn.execute(
+        "DELETE FROM blobs WHERE episode_id=?1 OR episode_id=?2",
+        params![id, &tm_id],
+    )?;
     conn.execute("DELETE FROM episodes WHERE id=?1", [id])?;
     Ok(())
 }
@@ -290,24 +294,29 @@ fn absorb_episode(conn: &Connection, keeper_id: &str, loser_id: &str) -> Result<
             params![keeper_id, loser_id],
         )?;
     }
-    let kinds: Vec<(String, String)> = {
-        let mut st = conn.prepare("SELECT kind, data FROM blobs WHERE episode_id=?1")?;
-        let rows = st
-            .query_map([loser_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows
-    };
-    for (kind, data) in kinds {
-        let exists: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM blobs WHERE episode_id=?1 AND kind=?2)",
-            params![keeper_id, &kind],
-            |r| r.get::<_, i64>(0),
-        )? != 0;
-        if !exists {
-            conn.execute(
-                "INSERT INTO blobs(episode_id,kind,data) VALUES(?1,?2,?3)",
-                params![keeper_id, kind, data],
-            )?;
+    for (from_id, to_id) in [
+        (loser_id.to_string(), keeper_id.to_string()),
+        (format!("tm:{loser_id}"), format!("tm:{keeper_id}")),
+    ] {
+        let kinds: Vec<(String, String)> = {
+            let mut st = conn.prepare("SELECT kind, data FROM blobs WHERE episode_id=?1")?;
+            let rows = st
+                .query_map([&from_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        for (kind, data) in kinds {
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM blobs WHERE episode_id=?1 AND kind=?2)",
+                params![&to_id, &kind],
+                |r| r.get::<_, i64>(0),
+            )? != 0;
+            if !exists {
+                conn.execute(
+                    "INSERT INTO blobs(episode_id,kind,data) VALUES(?1,?2,?3)",
+                    params![&to_id, kind, data],
+                )?;
+            }
         }
     }
     // 合并收听记录，避免 loser 被删后统计孤立
@@ -444,6 +453,10 @@ pub fn delete_show(conn: &Connection, id: &str, keep_episode_id: Option<&str>) -
         conn.execute(
             "DELETE FROM blobs WHERE episode_id IN (
                 SELECT id FROM episodes WHERE show_id=?1
+                 AND id NOT IN (SELECT episode_id FROM transcripts)
+                 AND (?2 IS NULL OR (id != ?2 AND progress <= 0))
+                UNION
+                SELECT 'tm:' || id FROM episodes WHERE show_id=?1
                  AND id NOT IN (SELECT episode_id FROM transcripts)
                  AND (?2 IS NULL OR (id != ?2 AND progress <= 0))
              )",
@@ -1593,6 +1606,77 @@ mod tests {
         let kept = get_episode(&conn, "e2").unwrap().unwrap();
         assert_eq!(kept.show_title.as_deref(), Some("Keep Show"));
         assert!(get_blob(&conn, "s1", "show-json").unwrap().is_some());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn tm_blobs_migrate_on_absorb_and_clean_on_delete() {
+        let path = std::env::temp_dir().join(format!(
+            "subpodcast-tm-{}.db",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut conn = open(&path).unwrap();
+        let show = Show {
+            id: "s-tm".into(),
+            kind: "podcast".into(),
+            title: "TM Show".into(),
+            author: None,
+            cover: None,
+            feed_url: "https://example.com/tm.xml".into(),
+            link: None,
+            description: None,
+            updated_at: 1,
+            episode_count: 3,
+            new_count: 0,
+        };
+        upsert_show(&conn, &show).unwrap();
+        upsert_episodes(
+            &mut conn,
+            &[
+                Episode {
+                    id: "keep".into(),
+                    show_id: "s-tm".into(),
+                    guid: "g-keep".into(),
+                    title: "Keep".into(),
+                    ..Default::default()
+                },
+                Episode {
+                    id: "lose".into(),
+                    show_id: "s-tm".into(),
+                    guid: "g-lose".into(),
+                    title: "Lose".into(),
+                    ..Default::default()
+                },
+                Episode {
+                    id: "drop".into(),
+                    show_id: "s-tm".into(),
+                    guid: "g-drop".into(),
+                    title: "Drop".into(),
+                    ..Default::default()
+                },
+            ],
+        )
+        .unwrap();
+
+        set_blob(&conn, "tm:keep", "k1", "keeper-val").unwrap();
+        set_blob(&conn, "tm:lose", "k1", "loser-should-not-overwrite").unwrap();
+        set_blob(&conn, "tm:lose", "k2", "migrated-val").unwrap();
+        set_blob(&conn, "tm:drop", "k3", "will-be-deleted").unwrap();
+
+        absorb_episode(&conn, "keep", "lose").unwrap();
+        assert_eq!(get_blob(&conn, "tm:keep", "k1").unwrap().as_deref(), Some("keeper-val"));
+        assert_eq!(get_blob(&conn, "tm:keep", "k2").unwrap().as_deref(), Some("migrated-val"));
+        assert!(get_blob(&conn, "tm:lose", "k1").unwrap().is_none());
+        assert!(get_blob(&conn, "tm:lose", "k2").unwrap().is_none());
+
+        delete_show(&conn, "s-tm", Some("keep")).unwrap();
+        assert!(get_blob(&conn, "tm:drop", "k3").unwrap().is_none());
+        assert_eq!(get_blob(&conn, "tm:keep", "k2").unwrap().as_deref(), Some("migrated-val"));
+
+        delete_episode_cascade(&conn, "keep").unwrap();
+        assert!(get_blob(&conn, "tm:keep", "k1").unwrap().is_none());
+        assert!(get_blob(&conn, "tm:keep", "k2").unwrap().is_none());
 
         let _ = std::fs::remove_file(&path);
     }

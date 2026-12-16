@@ -9,12 +9,12 @@ use super::FfmpegStatus;
 use anyhow::{anyhow, bail, Context, Result};
 use once_cell::sync::Lazy;
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 // ============================================================================
@@ -29,8 +29,87 @@ fn exe_name() -> &'static str {
     }
 }
 
+static HEALTH_CACHE: Lazy<Mutex<HashMap<PathBuf, (u64, Option<SystemTime>, bool)>>> =
+    Lazy::new(Default::default);
+
+pub fn invalidate_health_cache(bin: &Path) {
+    if let Ok(mut map) = HEALTH_CACHE.lock() {
+        map.remove(bin);
+    }
+}
+
+/// 校验 ffmpeg 二进制能否正常启动（`-hide_banner -version`），避免缺失 DLL 的残缺副本遮蔽正常安装。
+pub fn is_usable(bin: &Path) -> bool {
+    crate::suppress_windows_error_dialogs();
+    let Ok(meta) = std::fs::metadata(bin) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < 1024 {
+        return false;
+    }
+    let stamp = (meta.len(), meta.modified().ok());
+    if let Ok(cache) = HEALTH_CACHE.lock() {
+        if let Some(&(len, mtime, ok)) = cache.get(bin) {
+            if len == stamp.0 && mtime == stamp.1 {
+                return ok;
+            }
+        }
+    }
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(["-hide_banner", "-version"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let ok = match cmd.spawn() {
+        Ok(mut child) => {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break status.success(),
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break false;
+                    }
+                }
+            }
+        }
+        Err(_) => false,
+    };
+    if let Ok(mut cache) = HEALTH_CACHE.lock() {
+        cache.insert(bin.to_path_buf(), (stamp.0, stamp.1, ok));
+    }
+    ok
+}
+
 pub fn find(data: &Path) -> Option<PathBuf> {
-    crate::ytdlp::find_tool(data, "ffmpeg")
+    let name = exe_name();
+    let own = data.join("bin").join(name);
+    if own.is_file() && is_usable(&own) {
+        return Some(own);
+    }
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    for d in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/opt/local/bin"] {
+        dirs.push(d.into());
+    }
+    if let Some(h) = dirs::home_dir() {
+        dirs.push(h.join(".local/bin"));
+    }
+    let mut seen = HashSet::new();
+    dirs.retain(|d| seen.insert(d.clone()));
+    dirs.into_iter()
+        .map(|d| d.join(name))
+        .find(|p| p.is_file() && is_usable(p))
 }
 
 static HW: Lazy<Mutex<HashMap<PathBuf, bool>>> = Lazy::new(Default::default);
@@ -78,7 +157,8 @@ fn archives() -> &'static [&'static str] {
     } else if cfg!(windows) {
         &[
             "https://subcast.qiaomu.ai/tools/ffmpeg/ffmpeg-windows-x64.zip",
-            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+            "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+            "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
         ]
     } else if cfg!(target_arch = "aarch64") {
         &["https://subcast.qiaomu.ai/tools/ffmpeg/ffmpeg-linux-arm64.tar.gz"]
@@ -103,6 +183,10 @@ pub async fn ensure(
         return Ok(p);
     }
     let dest = data.join("bin").join(exe_name());
+    if dest.is_file() && !is_usable(&dest) {
+        let _ = tokio::fs::remove_file(&dest).await;
+        invalidate_health_cache(&dest);
+    }
     let stage = data.join("bin").join(".ffmpeg-download");
     for url in archives() {
         if cancel.load(Ordering::Relaxed) {
@@ -122,9 +206,17 @@ pub async fn ensure(
         };
         let _ = tokio::fs::remove_dir_all(&stage).await;
         match installed {
-            Ok(()) if runs(&dest).await => return Ok(dest),
             Ok(()) => {
+                invalidate_health_cache(&dest);
+                let check_path = dest.clone();
+                let ok = tokio::task::spawn_blocking(move || is_usable(&check_path))
+                    .await
+                    .unwrap_or(false);
+                if ok {
+                    return Ok(dest);
+                }
                 let _ = tokio::fs::remove_file(&dest).await;
+                invalidate_health_cache(&dest);
             }
             Err(e) if cancel.load(Ordering::Relaxed) => return Err(e),
             Err(e) => eprintln!("Subpodcast: ffmpeg download {url} failed: {e}"),
@@ -133,59 +225,112 @@ pub async fn ensure(
     bail!("没有找到 FFmpeg，自动下载也没有成功。可用 Homebrew 安装（brew install ffmpeg）后重试")
 }
 
-/// 从 zip / tar.gz 里只取出 ffmpeg 本体（包内目录结构各家不同，按文件名找）。
-fn unpack(archive: &Path, dest: &Path) -> Result<()> {
-    let want = exe_name();
+fn matches_bin_name(candidate: &str, expected: &str) -> bool {
+    if cfg!(windows) {
+        candidate.eq_ignore_ascii_case(expected)
+    } else {
+        candidate == expected
+    }
+}
+
+/// 从 zip / tar.gz 取出 ffmpeg 本体；zip 内与 ffmpeg 同目录的动态库 `.dll` 一并安全解出，避免 Windows 缺库弹窗。
+fn unpack_named(archive: &Path, dest: &Path, want: &str) -> Result<()> {
+    let dest_dir = dest.parent().context("bin 目录无效")?;
+    std::fs::create_dir_all(dest_dir)?;
     let tmp = dest.with_extension("unpack");
-    std::fs::create_dir_all(dest.parent().context("bin 目录无效")?)?;
     let file = std::fs::File::open(archive)?;
-    let found = if archive.to_string_lossy().ends_with(".tar.gz") {
+    if archive.to_string_lossy().ends_with(".tar.gz") {
         let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
         let mut hit = false;
         for entry in tar.entries()? {
             let mut entry = entry?;
-            let named = entry.path()?.file_name().is_some_and(|n| n == want);
+            let named = entry
+                .path()?
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| matches_bin_name(n, want));
             if named && entry.header().entry_type().is_file() {
                 std::io::copy(&mut entry, &mut std::fs::File::create(&tmp)?)?;
                 hit = true;
                 break;
             }
         }
-        hit
+        if !hit {
+            bail!("安装包里没有 ffmpeg");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+        }
+        std::fs::rename(&tmp, dest)?;
     } else {
         let mut zip = zip::ZipArchive::new(file)?;
-        let index = (0..zip.len()).find(|&i| {
-            zip.by_index(i).is_ok_and(|f| {
-                f.is_file() && Path::new(f.name()).file_name().is_some_and(|n| n == want)
-            })
-        });
-        match index {
-            Some(i) => {
-                std::io::copy(&mut zip.by_index(i)?, &mut std::fs::File::create(&tmp)?)?;
-                true
+        let mut found: Option<(usize, Option<PathBuf>)> = None;
+        for i in 0..zip.len() {
+            let f = zip.by_index(i)?;
+            if !f.is_file() {
+                continue;
             }
-            None => false,
+            let p = Path::new(f.name());
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if matches_bin_name(name, want) {
+                found = Some((i, p.parent().map(Path::to_path_buf)));
+                break;
+            }
         }
-    };
-    if !found {
-        bail!("安装包里没有 ffmpeg");
+        let Some((bin_idx, bin_dir)) = found else {
+            bail!("安装包里没有 ffmpeg");
+        };
+        {
+            let mut f = zip.by_index(bin_idx)?;
+            let mut out = std::fs::File::create(&tmp)?;
+            std::io::copy(&mut f, &mut out)?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+        }
+        std::fs::rename(&tmp, dest)?;
+
+        if let Some(dir_in_zip) = bin_dir {
+            for i in 0..zip.len() {
+                if i == bin_idx {
+                    continue;
+                }
+                let dll_name = {
+                    let f = zip.by_index(i)?;
+                    if !f.is_file() {
+                        continue;
+                    }
+                    let p = Path::new(f.name());
+                    if p.parent() != Some(dir_in_zip.as_path()) {
+                        continue;
+                    }
+                    p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string()
+                };
+                if !dll_name.to_ascii_lowercase().ends_with(".dll")
+                    || dll_name.contains('/')
+                    || dll_name.contains('\\')
+                    || dll_name.contains("..")
+                {
+                    continue;
+                }
+                let dll_dest = dest_dir.join(&dll_name);
+                let dll_tmp = dest_dir.join(format!("{dll_name}.unpack"));
+                let mut f = zip.by_index(i)?;
+                let mut out = std::fs::File::create(&dll_tmp)?;
+                std::io::copy(&mut f, &mut out)?;
+                std::fs::rename(&dll_tmp, &dll_dest)?;
+            }
+        }
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
-    }
-    std::fs::rename(&tmp, dest)?;
     Ok(())
 }
 
-async fn runs(bin: &Path) -> bool {
-    let mut c = command(bin);
-    c.arg("-version").stdout(Stdio::null()).stderr(Stdio::null());
-    matches!(
-        tokio::time::timeout(Duration::from_secs(10), c.status()).await,
-        Ok(Ok(s)) if s.success()
-    )
+fn unpack(archive: &Path, dest: &Path) -> Result<()> {
+    unpack_named(archive, dest, exe_name())
 }
 
 // ============================================================================
@@ -537,5 +682,69 @@ Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'clip.mp4':
         assert!(sw.windows(2).any(|w| w[0] == "-c:v" && w[1] == "libx264"));
         assert!(sw.windows(2).any(|w| w[0] == "-crf:v" && w[1] == "18"));
         assert!(sw.windows(2).any(|w| w[0] == "-level:v" && w[1] == "4.2"));
+    }
+
+    #[cfg(unix)]
+    fn write_test_script(path: &Path, exit_code: i32) {
+        use std::os::unix::fs::PermissionsExt;
+        let pad = "# ".to_string() + &"a".repeat(1100);
+        std::fs::write(path, format!("#!/bin/sh\n{pad}\nexit {exit_code}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn health_check_and_find_skip_broken_binary() {
+        let dir = std::env::temp_dir().join(format!("subpodcast-ff-health-{}", uuid::Uuid::new_v4()));
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let own = bin_dir.join(exe_name());
+
+        assert!(!is_usable(&own));
+        std::fs::write(&own, b"tiny-bad").unwrap();
+        invalidate_health_cache(&own);
+        assert!(!is_usable(&own));
+
+        #[cfg(unix)]
+        {
+            write_test_script(&own, 1);
+            invalidate_health_cache(&own);
+            assert!(!is_usable(&own));
+            assert_ne!(find(&dir).as_deref(), Some(own.as_path()));
+
+            write_test_script(&own, 0);
+            invalidate_health_cache(&own);
+            assert!(is_usable(&own));
+            assert_eq!(find(&dir).as_deref(), Some(own.as_path()));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unpack_zip_copies_sibling_dlls() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("subpodcast-ff-zip-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("ffmpeg.zip");
+        let dest = dir.join("out").join("ffmpeg.exe");
+        {
+            let file = std::fs::File::create(&archive).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("pkg/bin/ffmpeg.exe", opts).unwrap();
+            zw.write_all(b"MZ-ffmpeg").unwrap();
+            zw.start_file("pkg/bin/avcodec-62.dll", opts).unwrap();
+            zw.write_all(b"MZ-avcodec").unwrap();
+            zw.start_file("pkg/doc/other.dll", opts).unwrap();
+            zw.write_all(b"ignored").unwrap();
+            zw.finish().unwrap();
+        }
+        unpack_named(&archive, &dest, "ffmpeg.exe").unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"MZ-ffmpeg");
+        assert_eq!(
+            std::fs::read(dest.parent().unwrap().join("avcodec-62.dll")).unwrap(),
+            b"MZ-avcodec"
+        );
+        assert!(!dest.parent().unwrap().join("other.dll").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

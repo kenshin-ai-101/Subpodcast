@@ -1,6 +1,6 @@
 /**
- * [INPUT]: 聚合 db/feeds/captions/qiaomu/shared/translate/llm/secrets/net/asr/offline/clip/anki/speech/local_tts/netcheck/video_duration/yt_stream
- * [OUTPUT]: Tauri 命令面（含 shared_* / tts_* / local_tts_* / learn_clip / export_anki / video_clip_* / youtube_stream / prepare_youtube / fetch_cover_data_url / reveal_file / network_check）与启动；WebView 代理；开集补 video_id 时长
+ * [INPUT]: 聚合 db/feeds/captions/qiaomu/shared/translate/llm/secrets/net/asr/offline/clip/anki/speech/dub/local_tts/netcheck/video_duration/yt_stream/shadow
+ * [OUTPUT]: Tauri 命令面（含 shared_* / tts_* / dub_* / local_tts_* / shadow_* / learn_clip / export_anki / video_clip_* / youtube_stream / prepare_youtube / fetch_cover_data_url / reveal_file / network_check）与启动；WebView 代理；开集补 video_id 时长
  * [POS]: Rust 侧总控；新命令需同步 build.rs COMMANDS 与 capabilities
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -14,6 +14,7 @@ pub mod cli_install;
 mod clip;
 mod curated_video;
 mod db;
+mod dub;
 mod edge_gec;
 mod edge_tts;
 mod feeds;
@@ -182,6 +183,7 @@ fn llm_config(state: &AppState, provider: &str, base_url: &str, model: String, p
         return Ok(llm::LlmConfig { base_url: kind.id().into(), model, protocol, api_key: String::new() });
     }
     let base_url = resolve_saved_base_url(state, "providers", provider, base_url)?;
+    let model = llm::normalize_model_id(provider, &base_url, &model);
     let api_key = secrets::get_key(provider).map_err(e)?.unwrap_or_default();
     if protocol == "anthropic" && api_key.is_empty() {
         return Err("请先在设置里保存 API Key".to_string());
@@ -1544,6 +1546,12 @@ fn set_settings(state: State<'_, AppState>, value: String) -> Res<()> {
         let proxy = v.get("proxy").and_then(|x| x.as_str()).map(str::to_string);
         net::set_proxy(proxy).map_err(|err| format!("代理设置无效：{err}"))?;
         wordalign::set_enabled(v.get("asrAlign").and_then(|x| x.as_bool()) != Some(false));
+        let cli_max = v
+            .get("cliMaxConcurrency")
+            .and_then(|x| x.as_u64())
+            .map(|n| n as usize)
+            .unwrap_or(3);
+        agents::set_max_parallel(cli_max);
         // WebView 代理在窗口创建时锁定；改完后需重启才会套到 iframe。HTTP 客户端已即时生效。
     }
     let conn = state.db.lock().map_err(e)?;
@@ -1841,13 +1849,28 @@ async fn llm_chat(app: AppHandle, state: State<'_, AppState>, req: ChatReq) -> R
         .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
     if req.stream.unwrap_or(true) {
         let app2 = app.clone();
+        let app_status = app.clone();
         let req_id = req.job_id.clone().unwrap_or_default();
-        llm::chat_stream_opts(&cfg, &req.messages, &opts, &cancel, move |delta| {
-            let _ = app2.emit(
-                "llm-delta",
-                serde_json::json!({ "requestId": req_id, "delta": delta }),
-            );
-        })
+        let status_id = req_id.clone();
+        llm::chat_stream_opts_arc(
+            &cfg,
+            &req.messages,
+            &opts,
+            cancel,
+            move |delta| {
+                let _ = app2.emit(
+                    "llm-delta",
+                    serde_json::json!({ "requestId": req_id, "delta": delta }),
+                );
+            },
+            move |msg| {
+                let stage = if msg.is_empty() { "running" } else { "queued" };
+                let _ = app_status.emit(
+                    "llm-status",
+                    serde_json::json!({ "requestId": status_id, "stage": stage, "message": msg }),
+                );
+            },
+        )
         .await
         .map_err(e)
     } else {
@@ -2638,6 +2661,66 @@ fn export_opml(state: State<'_, AppState>) -> Res<String> {
     Ok(path.to_string_lossy().into())
 }
 
+/// 抽取单集指定时间窗的原声 WAV（离线/缓存 TimeMap → audio_url Range → YouTube 下载后再截），供跟读和 AI 配音共用。
+pub(crate) async fn extract_episode_clip(
+    data: &std::path::Path,
+    db: &Mutex<rusqlite::Connection>,
+    episode_id: &str,
+    start: f64,
+    end: f64,
+) -> anyhow::Result<String> {
+    let done = clip::path_for(data, episode_id, start, end);
+    if done.exists() {
+        return Ok(done.to_string_lossy().into_owned());
+    }
+    let ep = {
+        let conn = db.lock().map_err(|err| anyhow::anyhow!("{err}"))?;
+        db::get_episode(&conn, episode_id)?
+            .ok_or_else(|| anyhow::anyhow!("节目不存在"))?
+    };
+    if let Some(saved) = offline::find(data, episode_id).or_else(|| offline::find_cached(data, episode_id)) {
+        let tmap = db
+            .lock()
+            .ok()
+            .and_then(|conn| db::get_blob(&conn, episode_id, "tmap").ok().flatten())
+            .and_then(|raw| serde_json::from_str::<align::TimeMap>(&raw).ok())
+            .filter(|m| m.play_bytes == saved.bytes && !m.pieces.is_empty());
+        let (play_start, play_end) = match tmap {
+            Some(m) => (m.to_play(start), m.to_play(end)),
+            None => (start, end),
+        };
+        return clip::make(
+            data,
+            clip::Source::File(PathBuf::from(saved.path)),
+            episode_id,
+            play_start,
+            play_end,
+        )
+        .await
+        .map(|p| p.to_string_lossy().into_owned());
+    }
+    if let Some(url) = ep.audio_url.filter(|u| !u.is_empty()) {
+        return clip::make(data, clip::Source::Url(url), episode_id, start, end)
+            .await
+            .map(|p| p.to_string_lossy().into_owned());
+    }
+    let vid = ep
+        .video_id
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("这一集没有音频"))?;
+    let clips_root = data.join("clips");
+    tokio::fs::create_dir_all(&clips_root).await?;
+    let tmp = tempfile::Builder::new()
+        .prefix(&format!(".yt-{episode_id}-"))
+        .tempdir_in(&clips_root)?;
+    let work = tmp.path().to_path_buf();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let file = asr::youtube_audio(data, &vid, &work, cancel).await?;
+    clip::make(data, clip::Source::File(file), episode_id, start, end)
+        .await
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
 /// 英语学习：截取单句原声 WAV（离线文件 → audio_url Range → YouTube 下载后再截）。
 #[tauri::command]
 async fn learn_clip(
@@ -2646,78 +2729,49 @@ async fn learn_clip(
     start: f64,
     end: f64,
 ) -> Res<String> {
-    let data = state.data.clone();
-    let done = clip::path_for(&data, &episode_id, start, end);
-    if done.exists() {
-        return Ok(done.to_string_lossy().into_owned());
-    }
-    let ep = {
-        let conn = state.db.lock().map_err(e)?;
-        db::get_episode(&conn, &episode_id)
-            .map_err(e)?
-            .ok_or_else(|| "节目不存在".to_string())?
-    };
-    if let Some(saved) = offline::find(&data, &episode_id).or_else(|| offline::find_cached(&data, &episode_id)) {
-        let tmap = state
-            .db
-            .lock()
-            .ok()
-            .and_then(|conn| db::get_blob(&conn, &episode_id, "tmap").ok().flatten())
-            .and_then(|raw| serde_json::from_str::<align::TimeMap>(&raw).ok())
-            .filter(|m| m.play_bytes == saved.bytes && !m.pieces.is_empty());
-        let (play_start, play_end) = match tmap {
-            Some(m) => (m.to_play(start), m.to_play(end)),
-            None => (start, end),
-        };
-        return clip::make(
-            &data,
-            clip::Source::File(PathBuf::from(saved.path)),
-            &episode_id,
-            play_start,
-            play_end,
-        )
+    extract_episode_clip(&state.data, &state.db, &episode_id, start, end)
         .await
-        .map(|p| p.to_string_lossy().into_owned())
-        .map_err(e);
-    }
-    if let Some(url) = ep.audio_url.filter(|u| !u.is_empty()) {
-        return clip::make(&data, clip::Source::Url(url), &episode_id, start, end)
-            .await
-            .map(|p| p.to_string_lossy().into_owned())
-            .map_err(e);
-    }
-    let vid = ep
-        .video_id
-        .filter(|v| !v.is_empty())
-        .ok_or_else(|| "这一集没有音频".to_string())?;
-    // Subpodcast 无 youtube_stream_url：用独立临时目录避免同集并发删彼此工作目录。
-    let clips_root = data.join("clips");
-    tokio::fs::create_dir_all(&clips_root).await.map_err(e)?;
-    let tmp = tempfile::Builder::new()
-        .prefix(&format!(".yt-{episode_id}-"))
-        .tempdir_in(&clips_root)
-        .map_err(e)?;
-    let work = tmp.path().to_path_buf();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let file = asr::youtube_audio(&data, &vid, &work, cancel)
-        .await
-        .map_err(e)?;
-    clip::make(
-        &data,
-        clip::Source::File(file),
-        &episode_id,
-        start,
-        end,
-    )
-    .await
-    .map(|p| p.to_string_lossy().into_owned())
-    .map_err(e)
+        .map_err(e)
 }
 
-/// 英语跟读：探测麦克风与本机 ASR 就绪状态。
+/// AI 中文配音：按原句声纹参考合成单句中文配音（火山方舟 Seed-Audio 1.5）。
+#[tauri::command]
+async fn dub_line(state: State<'_, AppState>, req: dub::DubRequest) -> Res<dub::DubResult> {
+    dub::line(&state.data, &state.db, req).await.map_err(e)
+}
+
+/// AI 中文配音：连通性自检（不带参考音频，测试 API Key 与模型开通状态）。
+#[tauri::command]
+async fn dub_test(state: State<'_, AppState>, model: Option<String>) -> Res<dub::DubResult> {
+    dub::test(&state.data, model).await.map_err(e)
+}
+
+/// AI 中文配音：清理已生成的配音 MP3 缓存目录。
 #[tauri::command(async)]
-fn shadow_ready(state: State<'_, AppState>) -> shadow::ShadowReady {
-    shadow::ready(&state.data)
+fn clear_dub_cache(state: State<'_, AppState>) -> Res<()> {
+    dub::clear_cache(&state.data).map_err(e)
+}
+
+/// 英语跟读：探测麦克风与本机/云端 ASR 就绪状态。
+#[tauri::command(async)]
+fn shadow_ready(state: State<'_, AppState>, model: Option<String>) -> shadow::ShadowReady {
+    let raw = state
+        .db
+        .lock()
+        .ok()
+        .and_then(|conn| db::get_setting(&conn, "app").ok().flatten());
+    shadow::ready(&state.data, raw.as_deref(), model.as_deref())
+}
+
+/// 英语跟读：查询当前可用跟读识别引擎（本机 / 云端 / 无）。
+#[tauri::command(async)]
+fn shadow_status(state: State<'_, AppState>, model: Option<String>) -> shadow::ShadowStatus {
+    let raw = state
+        .db
+        .lock()
+        .ok()
+        .and_then(|conn| db::get_setting(&conn, "app").ok().flatten());
+    shadow::status(&state.data, raw.as_deref(), model.as_deref())
 }
 
 /// 英语跟读：开始麦克风录音并通过 `shadow-level` 实时推送音量电平。
@@ -2730,13 +2784,18 @@ fn shadow_start(app: AppHandle) -> Res<()> {
     .map_err(e)
 }
 
-/// 英语跟读：停止录音并用本机 ASR 转写返回用户口语内容。
+/// 英语跟读：停止录音并用本机或已配置云端 ASR 转写返回用户口语内容。
 #[tauri::command]
 async fn shadow_stop(
     state: State<'_, AppState>,
     language: Option<String>,
 ) -> Res<shadow::ShadowStopResult> {
-    shadow::stop_and_transcribe(&state.data, language.as_deref())
+    let raw = state
+        .db
+        .lock()
+        .ok()
+        .and_then(|conn| db::get_setting(&conn, "app").ok().flatten());
+    shadow::stop_and_transcribe(&state.data, raw.as_deref(), language.as_deref())
         .await
         .map_err(e)
 }
@@ -3629,6 +3688,7 @@ fn storage_info(state: State<'_, AppState>) -> serde_json::Value {
         "library": library,
         "temp": work_total.saturating_sub(clips_cache),
         "ttsCache": dir_bytes(&speech::cache_dir(d)),
+        "dubCache": dir_bytes(&dub::cache_dir(d)),
         "ttsModels": dir_bytes(&local_tts::models_dir(d)),
         "audioCache": dir_bytes(&offline::cache_dir(d)),
         "videoCache": dir_bytes(&offline::video_cache_dir(d)),
@@ -4370,6 +4430,7 @@ fn open_data_folder(app: AppHandle, state: State<'_, AppState>, kind: String) ->
         "video-cache" => offline::video_cache_dir(&state.data),
         "models" => asr::models_dir(&state.data),
         "tts-cache" => speech::cache_dir(&state.data),
+        "dub-cache" => dub::cache_dir(&state.data),
         "tts-models" => local_tts::models_dir(&state.data),
         _ => state.data.clone(),
     };
@@ -4736,8 +4797,25 @@ async fn local_transcribe(app: AppHandle, state: State<'_, AppState>, req: Local
     result.map(|(t, _)| t)
 }
 
+/// 屏蔽 Windows 进程及子进程的缺失 DLL / 致命错误系统弹窗（非 Windows 平台为空操作）。
+#[cfg(windows)]
+pub fn suppress_windows_error_dialogs() {
+    // SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX
+    const MODE: u32 = 0x0001 | 0x0002 | 0x8000;
+    unsafe extern "system" {
+        fn SetErrorMode(uMode: u32) -> u32;
+    }
+    unsafe {
+        SetErrorMode(MODE);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn suppress_windows_error_dialogs() {}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    suppress_windows_error_dialogs();
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--asr-worker") {
         std::process::exit(asr::worker_main(&args[2..]));
@@ -4759,6 +4837,13 @@ pub fn run() {
     wordalign::set_enabled(
         startup_settings.as_ref().and_then(|v| v.get("asrAlign")).and_then(|x| x.as_bool()) != Some(false),
     );
+    let startup_cli_max = startup_settings
+        .as_ref()
+        .and_then(|v| v.get("cliMaxConcurrency"))
+        .and_then(|x| x.as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(3);
+    agents::set_max_parallel(startup_cli_max);
     // 纯音频精读源：清掉历史上误绑的 1:1 封面片
     clear_audio_only_on_startup(&conn);
     if let Ok(Some(raw)) = db::get_setting(&conn, "app") {
@@ -4817,6 +4902,9 @@ pub fn run() {
             share_polished,
             tts_speak,
             tts_synthesize,
+            dub_line,
+            dub_test,
+            clear_dub_cache,
             tts_system_voices,
             clear_tts_cache,
             local_tts_status,
@@ -4866,6 +4954,7 @@ pub fn run() {
             cached_show,
             learn_clip,
             shadow_ready,
+            shadow_status,
             shadow_start,
             shadow_stop,
             shadow_clear,

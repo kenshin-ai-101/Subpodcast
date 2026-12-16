@@ -11,6 +11,7 @@ import { api, errText, type CliStatus, type StorageInfo } from "../lib/api";
 import { ask } from "../lib/confirm";
 import { useT } from "../lib/i18n";
 import { bytes, clearAudioCache, clearDownloads, useOffline } from "../lib/offline";
+import { stopDub } from "../lib/dub";
 import { stopSpeaking } from "../lib/tts";
 import { useStore } from "../store";
 
@@ -33,6 +34,7 @@ export function StorageSettings({ expanded, toggle, onAsr, onTts }: {
       (info.videoCache ?? 0) +
       (info.clipsCache ?? 0) +
       (info.ttsCache ?? 0) +
+      (info.dubCache ?? 0) +
       (info.ttsModels ?? 0)
     : null;
   return (
@@ -135,6 +137,12 @@ function Storage({ info, reload, onAsr, onTts }: {
     await api.clearTtsCache();
     reload();
   };
+  const clearDub = async () => {
+    if (!(await ask(t("清除所有已生成的 AI 配音缓存？之后播放相同句子会重新生成并计费。")))) return;
+    stopDub();
+    await api.clearDubCache();
+    reload();
+  };
   const clearAlignCache = async () => {
     if (!(await ask(t("清理字幕对齐音频缓存？之后需要对齐时会重新下载。")))) return;
     await clearAudioCache();
@@ -214,6 +222,27 @@ function Storage({ info, reload, onAsr, onTts }: {
             type="button"
             className="btn sm"
             onClick={() => void clearTts().catch((e) => notify(errText(e)))}
+          >
+            {t("清理")}
+          </button>
+        </div>
+      )}
+      {!!info?.dubCache && (
+        <div className="storage-row">
+          <div className="storage-row-text">
+            <p className="storage-row-name">{t("AI 配音缓存")}</p>
+            <p className="muted small">
+              {t("AI 中文配音按句生成的语音缓存；最多占 500 MB，命中时不重复计费")}
+            </p>
+          </div>
+          <span className="storage-size">{size(info.dubCache)}</span>
+          <button type="button" className="btn ghost sm" onClick={() => void api.openDataFolder("dub-cache")}>
+            <FolderOpen size={13} /> {t("打开文件夹")}
+          </button>
+          <button
+            type="button"
+            className="btn sm"
+            onClick={() => void clearDub().catch((e) => notify(errText(e)))}
           >
             {t("清理")}
           </button>

@@ -81,6 +81,7 @@ export interface PlayerHandle {
   seekRaw?(seconds: number): void;
   toggle(): void;
   play(): void;
+  pause?(): void;
   setRate(rate: number): void;
   /** 该 handle 服务的单集；用于防误触 */
   episodeId?: string;

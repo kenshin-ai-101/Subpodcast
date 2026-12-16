@@ -6,7 +6,7 @@
  */
 import { useEffect, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
-import { api } from "../lib/api";
+import { api, type ShadowStatus } from "../lib/api";
 import { ask } from "../lib/confirm";
 import { LEVELS, loadDict, useDict } from "../lib/dict";
 import { useT } from "../lib/i18n";
@@ -32,7 +32,7 @@ export function LearnSettings() {
   const count = useWords((w) => Object.keys(w.words).length);
   const known = useWords((w) => Object.keys(w.known).length);
   const dictFailed = useDict((d) => d.failed);
-  const [modelReady, setModelReady] = useState<boolean | null>(null);
+  const [shadowEngine, setShadowEngine] = useState<ShadowStatus | null>(null);
 
   useEffect(() => {
     void useWords.getState().load();
@@ -43,17 +43,17 @@ export function LearnSettings() {
     if (!s.learnOn) return;
     let alive = true;
     void api
-      .shadowReady()
+      .shadowStatus(s.asrModel)
       .then((res) => {
-        if (alive) setModelReady(res.hasModel);
+        if (alive) setShadowEngine(res);
       })
       .catch(() => {
-        if (alive) setModelReady(false);
+        if (alive) setShadowEngine({ kind: "none" });
       });
     return () => {
       alive = false;
     };
-  }, [s.learnOn, s.asrModel]);
+  }, [s.learnOn, s.asrModel, s.asrEngine]);
 
   const exportAs = (kind: "anki" | "csv") =>
     exportWords(
@@ -178,11 +178,15 @@ export function LearnSettings() {
               </div>
               <div className="ls-row sg-row">
                 <div className="sg-text">
-                  <p className="sg-title">{t("跟读打分模型")}</p>
+                  <p className="sg-title">{t("跟读打分引擎")}</p>
                   <p className="muted small sg-sub">
-                    {modelReady
-                      ? t("本机语音模型已就绪，开启跟读即可实时打分。")
-                      : t("下载一个本机语音模型后，跟读时可以自动识别并打分。")}
+                    {shadowEngine?.kind === "local"
+                      ? t("本机语音模型已就绪，开启跟读即可自动打分。")
+                      : shadowEngine?.kind === "cloud"
+                        ? t("已接入 {name} 语音识别，开启跟读即可自动打分。", {
+                            name: shadowEngine.name || t("云端"),
+                          })
+                        : t("下载本机语音模型，或配置 DeepSeek 等云端 API Key 后，跟读即可自动识别并打分。")}
                   </p>
                 </div>
                 <button
@@ -190,7 +194,9 @@ export function LearnSettings() {
                   className="link-btn small"
                   onClick={() => useStore.getState().openSettings("asr")}
                 >
-                  {modelReady ? t("管理模型") : t("前往 设置 › 语音识别")}
+                  {shadowEngine && shadowEngine.kind !== "none"
+                    ? t("管理识别引擎")
+                    : t("前往 设置 › 语音识别")}
                 </button>
               </div>
               <div className="ls-row sg-row ls-pause-row">

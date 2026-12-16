@@ -204,10 +204,55 @@ pub async fn warm_ytdlp(ytdlp: &Path) {
     let _ = tokio::task::spawn_blocking(move || knows_js_runtimes(&p)).await;
 }
 
-/// 带代理、socket 超时、JS runtime 的 yt-dlp 命令。
+/// 为 yt-dlp 构造隔离损坏 ffmpeg 的安全 PATH（前置健康 ffmpeg 目录，Windows 下剔除含损坏 ffmpeg.exe 的非系统目录）。
+fn safe_ytdlp_path(ytdlp: &Path) -> std::ffi::OsString {
+    let raw = child_path();
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(&raw).collect();
+    let ff_name = exe("ffmpeg");
+    let healthy_dir = ytdlp
+        .parent()
+        .map(|d| d.join(&ff_name))
+        .filter(|p| p.is_file() && crate::videoclip::ffmpeg::is_usable(p))
+        .or_else(|| {
+            ytdlp
+                .parent()
+                .and_then(Path::parent)
+                .and_then(crate::videoclip::ffmpeg::find)
+        })
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+
+    #[cfg(windows)]
+    {
+        let sys_root = std::env::var("SystemRoot")
+            .unwrap_or_else(|_| r"C:\Windows".to_string())
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        let is_win_sys = |d: &Path| {
+            let norm = d.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+            norm == sys_root
+                || norm == format!(r"{sys_root}\system32")
+                || norm == format!(r"{sys_root}\syswow64")
+        };
+        dirs.retain(|d| {
+            if is_win_sys(d) {
+                return true;
+            }
+            let cand = d.join(&ff_name);
+            !cand.is_file() || crate::videoclip::ffmpeg::is_usable(&cand)
+        });
+    }
+
+    if let Some(dir) = healthy_dir {
+        dirs.retain(|d| d != &dir);
+        dirs.insert(0, dir);
+    }
+    std::env::join_paths(dirs).unwrap_or(raw)
+}
+
+/// 带代理、socket 超时、JS runtime 与安全 PATH 的 yt-dlp 命令。
 pub fn ytdlp_command(ytdlp: &Path) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(ytdlp);
-    cmd.env("PATH", child_path());
+    cmd.env("PATH", safe_ytdlp_path(ytdlp));
     if knows_js_runtimes(ytdlp) {
         cmd.args([
             "--js-runtimes",
@@ -381,8 +426,19 @@ pub async fn install_ytdlp(data: &Path, cancel: &AtomicBool) -> Result<PathBuf> 
     Ok(dest)
 }
 
-/// 优先本机副本；没有则镜像 → GitHub 装到 data/bin。
+/// 优先本机副本；没有则镜像 → GitHub 装到 data/bin。先清理损坏的自带 ffmpeg，避免 yt-dlp 拉起时触发缺 DLL 弹窗。
 pub async fn ensure_ytdlp(data: &Path) -> Result<PathBuf> {
+    let own_ff = data.join("bin").join(exe("ffmpeg"));
+    if own_ff.is_file() {
+        let ff_check = own_ff.clone();
+        let usable = tokio::task::spawn_blocking(move || crate::videoclip::ffmpeg::is_usable(&ff_check))
+            .await
+            .unwrap_or(true);
+        if !usable {
+            let _ = tokio::fs::remove_file(&own_ff).await;
+            crate::videoclip::ffmpeg::invalidate_health_cache(&own_ff);
+        }
+    }
     if let Some(p) = find_ytdlp(data) {
         return Ok(p);
     }

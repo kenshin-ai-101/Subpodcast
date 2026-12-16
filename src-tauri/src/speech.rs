@@ -83,7 +83,7 @@ fn prune(dir: &Path, newest: &Path) {
     }
 }
 
-fn duration(path: &Path) -> Result<f64> {
+pub(crate) fn duration(path: &Path) -> Result<f64> {
     use symphonia::core::{
         formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint,
     };

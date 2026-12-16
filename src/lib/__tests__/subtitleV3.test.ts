@@ -5,7 +5,7 @@ import { charBudgets, fixGlue, PIECE_MARK, sentenceGroups, splitPieces } from ".
 import { recognizing } from "../cueTrack";
 import { buildPdfHtml, cleanArticleHtmlForPrint, markdownToPrintHtml } from "../exportPdf";
 import { parseLineProtocol, stripLeadingSpeakerDash } from "../lineProtocol";
-import { carryOver, openRuns, resegment } from "../liveLines";
+import { carryOver, isLiveGap, openRuns, resegment } from "../liveLines";
 import {
   isMachineSource,
   proofreadFingerprint,
@@ -196,6 +196,15 @@ describe("liveLines, translateQueue, cueTrack & live sentencing", () => {
     expect(r1.emitted.length + r1.pending.length).toBeGreaterThan(0);
     const r2 = await sentenceChunk(state, [], ask, { final: true });
     expect(r2.pending).toHaveLength(0);
+
+    // isLiveGap + recognizing detect playhead catch-up, delayed first chunk, and middle concurrent cloud hole
+    const gapped = [seg(20, 25, "Chunk 1"), seg(60, 65, "Chunk 3")];
+    expect(isLiveGap(gapped, 65, 5)).toBe(true);
+    expect(isLiveGap(gapped, 65, 22)).toBe(false);
+    expect(isLiveGap(gapped, 65, 40)).toBe(true);
+    expect(isLiveGap(gapped, 65, 70)).toBe(true);
+    expect(recognizing({ live: true, heard: 65, segments: gapped }, 40)).toBe(true);
+    expect(recognizing({ live: false, heard: 65, segments: gapped }, 40)).toBe(false);
   });
 });
 

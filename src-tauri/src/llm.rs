@@ -10,6 +10,7 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -212,6 +213,20 @@ fn effective_thinking_mode(opts: &ChatOpts) -> &str {
     }
 }
 
+/// 对 Google Gemini OpenAI 兼容接口剥离 `models/` 前缀，避免用户粘贴原生名报 404。
+pub fn normalize_model_id(provider_id: &str, base_url: &str, model: &str) -> String {
+    let trimmed = model.trim();
+    let is_gemini = provider_id == "google-gemini"
+        || base_url
+            .to_ascii_lowercase()
+            .contains("generativelanguage.googleapis.com");
+    if is_gemini {
+        trimmed.strip_prefix("models/").unwrap_or(trimmed).to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 pub async fn chat_once(cfg: &LlmConfig, messages: &[ChatMessage]) -> Result<String> {
     chat_once_opts(cfg, messages, &ChatOpts::default()).await
 }
@@ -222,7 +237,7 @@ pub async fn chat_once_opts(
     opts: &ChatOpts,
 ) -> Result<String> {
     if cfg.protocol == "cli" {
-        return agent_chat(cfg, messages, opts, &AtomicBool::new(false), |_| {}).await;
+        return agent_chat(cfg, messages, opts, Arc::new(AtomicBool::new(false)), |_| {}, |_| {}).await;
     }
     if cfg.protocol == "anthropic" {
         return anthropic_once(cfg, messages, opts).await;
@@ -321,8 +336,9 @@ async fn send_openai_with_fallback(
     };
 
     for attempt in 1..=8 {
+        let effective_model = normalize_model_id("", &cfg.base_url, &cfg.model);
         let mut body = serde_json::json!({
-            "model": cfg.model,
+            "model": effective_model,
             "messages": messages,
         });
         if stream {
@@ -560,26 +576,48 @@ async fn agent_chat(
     cfg: &LlmConfig,
     messages: &[ChatMessage],
     opts: &ChatOpts,
-    cancel: &AtomicBool,
+    cancel: Arc<AtomicBool>,
     on_delta: impl FnMut(String),
+    on_status: impl Fn(&str) + Send,
 ) -> Result<String> {
-    let kind = crate::agents::Kind::parse(cfg.base_url.trim()).ok_or_else(|| anyhow!("未知的本机 AI：{}", cfg.base_url))?;
+    let kind = crate::agents::Kind::parse(cfg.base_url.trim())
+        .ok_or_else(|| anyhow!("未知的本机 AI：{}", cfg.base_url))?;
     let (system, user) = crate::agents::flatten(messages);
-    let req = crate::agents::Request { system: &system, user: &user, model: &cfg.model, json: opts.json_mode };
-    crate::agents::complete(kind, req, cancel, on_delta).await
+    let req = crate::agents::Request {
+        system: &system,
+        user: &user,
+        model: &cfg.model,
+        json: opts.json_mode,
+    };
+    crate::agents::complete_with_status(kind, req, cancel, on_delta, on_status).await
 }
 
 /// 流式 OpenAI 兼容；每块文本通过回调送出。
+#[allow(dead_code)]
 pub async fn chat_stream_opts(
     cfg: &LlmConfig,
     messages: &[ChatMessage],
     opts: &ChatOpts,
     cancel: &std::sync::atomic::AtomicBool,
+    on_delta: impl FnMut(String),
+) -> Result<String> {
+    use std::sync::atomic::Ordering;
+    let arc_cancel = Arc::new(AtomicBool::new(cancel.load(Ordering::Relaxed)));
+    chat_stream_opts_arc(cfg, messages, opts, arc_cancel, on_delta, |_| {}).await
+}
+
+/// 流式对话（持 Arc<AtomicBool> 供本机 CLI 进程池 FIFO 排队取消，并上报队列状态）。
+pub async fn chat_stream_opts_arc(
+    cfg: &LlmConfig,
+    messages: &[ChatMessage],
+    opts: &ChatOpts,
+    cancel: Arc<AtomicBool>,
     mut on_delta: impl FnMut(String),
+    on_status: impl Fn(&str) + Send,
 ) -> Result<String> {
     use std::sync::atomic::Ordering;
     if cfg.protocol == "cli" {
-        return agent_chat(cfg, messages, opts, cancel, on_delta).await;
+        return agent_chat(cfg, messages, opts, cancel, on_delta, on_status).await;
     }
     if cfg.protocol == "anthropic" {
         let full = anthropic_once(cfg, messages, opts).await?;
@@ -788,5 +826,21 @@ mod tests {
         assert_eq!(extract_text_value(&parts).as_deref(), Some("hello world"));
         let err = finalize_reply(String::new(), true, false).unwrap_err();
         assert!(err.to_string().contains("思考"));
+    }
+
+    #[test]
+    fn normalizes_google_gemini_model_prefix() {
+        assert_eq!(
+            normalize_model_id(
+                "google-gemini",
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                "models/gemini-4-neon"
+            ),
+            "gemini-4-neon"
+        );
+        assert_eq!(
+            normalize_model_id("openrouter", "https://openrouter.ai/api/v1", "models/foo"),
+            "models/foo"
+        );
     }
 }

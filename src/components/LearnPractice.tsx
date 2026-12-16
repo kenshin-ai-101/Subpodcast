@@ -196,6 +196,8 @@ interface ShadowState {
   waitTotal: number;
   waitUntil: number;
   scoringReady: boolean;
+  backendKind: "local" | "cloud" | "none";
+  backendName: string | null;
   fallbackKind: FallbackKind;
   level: number;
   heard: string;
@@ -210,6 +212,8 @@ const shadowInitial: ShadowState = {
   waitTotal: 0,
   waitUntil: 0,
   scoringReady: false,
+  backendKind: "none",
+  backendName: null,
   fallbackKind: null,
   level: 0,
   heard: "",
@@ -254,15 +258,28 @@ export function useShadowing(on: boolean, epId: string, segments: Segment[]) {
 
     const refreshReady = async () => {
       try {
-        const st = await api.shadowReady();
+        const model = useStore.getState().settings.asrModel;
+        const st = await api.shadowReady(model);
         if (!alive) return;
         const fk: FallbackKind =
           st.reason === "no_model" || st.reason === "no_mic" || st.reason === "mic_denied"
             ? st.reason
             : null;
-        useShadow.setState({ scoringReady: st.ready, fallbackKind: fk });
+        useShadow.setState({
+          scoringReady: st.ready,
+          backendKind: st.backendKind ?? (st.hasModel ? "local" : "none"),
+          backendName: st.backendName ?? null,
+          fallbackKind: fk,
+        });
       } catch {
-        if (alive) useShadow.setState({ scoringReady: false, fallbackKind: "no_mic" });
+        if (alive) {
+          useShadow.setState({
+            scoringReady: false,
+            backendKind: "none",
+            backendName: null,
+            fallbackKind: "no_mic",
+          });
+        }
       }
     };
     void refreshReady();
@@ -425,6 +442,13 @@ export function useShadowing(on: boolean, epId: string, segments: Segment[]) {
     };
 
     const unsub = useStore.subscribe((s, prev) => {
+      if (
+        (prev.settingsOpen && !s.settingsOpen) ||
+        s.settings.asrEngine !== prev.settings.asrEngine ||
+        s.settings.asrModel !== prev.settings.asrModel
+      ) {
+        void refreshReady();
+      }
       if (s.current?.id !== epId) return;
       if (s.playing && !prev.playing && useShadow.getState().phase !== "playing") {
         window.clearTimeout(resume);
@@ -579,6 +603,8 @@ export function ShadowBar({ onExit }: { onExit: () => void }) {
     waitTotal,
     waitUntil,
     scoringReady,
+    backendKind,
+    backendName,
     fallbackKind,
     level,
     heard,
@@ -605,11 +631,16 @@ export function ShadowBar({ onExit }: { onExit: () => void }) {
   const waitPct = waitTotal > 0 ? Math.min(100, Math.max(0, (waitLeft / waitTotal) * 100)) : 0;
   const stats = useMemo(() => computeSessionDisplay(session), [session]);
 
+  const scoringText =
+    backendKind === "cloud" && backendName
+      ? t("正在使用 {name} 识别打分…", { name: backendName })
+      : t("正在识别打分…");
+
   const status =
     phase === "recording"
       ? t("正在听你跟读…说完点「停止并打分」")
       : phase === "scoring"
-        ? t("正在本机识别与比对发音…")
+        ? scoringText
         : phase === "result"
           ? scoreResult
             ? passesShadow(scoreResult.score)
@@ -651,7 +682,7 @@ export function ShadowBar({ onExit }: { onExit: () => void }) {
         <div className="shadow-fallback-tip">
           <span className="small muted">
             {fallbackKind === "no_model"
-              ? t("需先下载本机语音模型才能开启录音打分，当前已切回定时停顿。")
+              ? t("需先下载本机语音模型或配置 DeepSeek 等云端 API Key 才能开启录音打分，当前已切回定时停顿。")
               : fallbackKind === "mic_denied"
                 ? t("系统麦克风权限未开启，当前已切回定时停顿。")
                 : t("未检测到可用麦克风，当前已切回定时停顿。")}
@@ -662,7 +693,7 @@ export function ShadowBar({ onExit }: { onExit: () => void }) {
               className="link-btn small"
               onClick={() => useStore.getState().openSettings("asr")}
             >
-              <Settings size={11} /> {t("去下载语音模型")}
+              <Settings size={11} /> {t("前往语音识别设置")}
             </button>
           )}
           {fallbackKind === "mic_denied" && (
@@ -722,7 +753,7 @@ export function ShadowBar({ onExit }: { onExit: () => void }) {
       {piece && phase === "scoring" && (
         <div className="shadow-scoring-row">
           <Loader2 size={14} className="spin" />
-          <span className="small muted">{t("正在本机识别你的发音…")}</span>
+          <span className="small muted">{scoringText}</span>
         </div>
       )}
 

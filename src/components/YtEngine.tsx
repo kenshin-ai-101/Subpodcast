@@ -407,6 +407,17 @@ export function YtEngine() {
         armEmbedWatchdogs();
         p.playVideo();
       },
+      pause() {
+        wantPlayRef.current = false;
+        waiting(false);
+        clearEmbedTimers();
+        useStore.getState().set({ playWhenReady: null, playing: false });
+        try {
+          p.pauseVideo();
+        } catch {
+          /* ignore */
+        }
+      },
       setRate(r) {
         useStore.getState().set({ rate: r });
         void useStore.getState().saveSettings({ playbackRate: r }, true);
@@ -479,6 +490,12 @@ export function YtEngine() {
         }
         waiting(true);
         tryPlayNative(el);
+      },
+      pause() {
+        wantPlayRef.current = false;
+        el.pause();
+        waiting(false);
+        useStore.getState().set({ playWhenReady: null, playing: false });
       },
       setRate(r) {
         useStore.getState().set({ rate: r });

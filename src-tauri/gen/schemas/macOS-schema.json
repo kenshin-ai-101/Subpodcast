@@ -429,6 +429,12 @@
           "markdownDescription": "Enables the clear_downloads command without any pre-configured scope."
         },
         {
+          "description": "Enables the clear_dub_cache command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-clear-dub-cache",
+          "markdownDescription": "Enables the clear_dub_cache command without any pre-configured scope."
+        },
+        {
           "description": "Enables the clear_temp command without any pre-configured scope.",
           "type": "string",
           "const": "allow-clear-temp",
@@ -505,6 +511,18 @@
           "type": "string",
           "const": "allow-download-episode",
           "markdownDescription": "Enables the download_episode command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the dub_line command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-dub-line",
+          "markdownDescription": "Enables the dub_line command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the dub_test command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-dub-test",
+          "markdownDescription": "Enables the dub_test command without any pre-configured scope."
         },
         {
           "description": "Enables the export_anki command without any pre-configured scope.",
@@ -903,6 +921,12 @@
           "markdownDescription": "Enables the shadow_start command without any pre-configured scope."
         },
         {
+          "description": "Enables the shadow_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-shadow-status",
+          "markdownDescription": "Enables the shadow_status command without any pre-configured scope."
+        },
+        {
           "description": "Enables the shadow_stop command without any pre-configured scope.",
           "type": "string",
           "const": "allow-shadow-stop",
@@ -1257,6 +1281,12 @@
           "markdownDescription": "Denies the clear_downloads command without any pre-configured scope."
         },
         {
+          "description": "Denies the clear_dub_cache command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-clear-dub-cache",
+          "markdownDescription": "Denies the clear_dub_cache command without any pre-configured scope."
+        },
+        {
           "description": "Denies the clear_temp command without any pre-configured scope.",
           "type": "string",
           "const": "deny-clear-temp",
@@ -1333,6 +1363,18 @@
           "type": "string",
           "const": "deny-download-episode",
           "markdownDescription": "Denies the download_episode command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the dub_line command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-dub-line",
+          "markdownDescription": "Denies the dub_line command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the dub_test command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-dub-test",
+          "markdownDescription": "Denies the dub_test command without any pre-configured scope."
         },
         {
           "description": "Denies the export_anki command without any pre-configured scope.",
@@ -1729,6 +1771,12 @@
           "type": "string",
           "const": "deny-shadow-start",
           "markdownDescription": "Denies the shadow_start command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the shadow_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-shadow-status",
+          "markdownDescription": "Denies the shadow_status command without any pre-configured scope."
         },
         {
           "description": "Denies the shadow_stop command without any pre-configured scope.",

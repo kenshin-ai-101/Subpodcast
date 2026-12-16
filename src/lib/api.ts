@@ -31,6 +31,8 @@ export interface Episode {
   duration?: number | null;
   audioUrl?: string | null;
   videoId?: string | null;
+  /** 仅音频模式借用 YouTube 音轨时记录来源 videoId，供音频链接过期静默续期。 */
+  sourceVideoId?: string | null;
   link?: string | null;
   cover?: string | null;
   notes?: string | null;
@@ -82,6 +84,14 @@ export interface TtsRequest {
 }
 
 export interface TtsResult { path: string; seconds: number }
+export interface DubRequest {
+  episodeId: string;
+  start: number;
+  end: number;
+  prompt: string;
+  model?: string;
+}
+export interface DubResult { path: string; seconds: number }
 export interface SystemVoice { id: string; name: string; lang: string }
 export type LocalModelId = "melo" | "kokoro";
 export interface LocalTtsStatus {
@@ -95,6 +105,7 @@ export interface StorageInfo {
   library: number;
   temp: number;
   ttsCache: number;
+  dubCache?: number;
   ttsModels: number;
   audioCache: number;
   videoCache?: number;
@@ -252,6 +263,9 @@ export const api = {
   ttsSpeak: (text: string, voice: string, resource?: string) =>
     invoke<string>("tts_speak", { text, voice, resource: resource ?? null }),
   ttsSynthesize: (req: TtsRequest) => invoke<TtsResult>("tts_synthesize", { req }),
+  dubLine: (req: DubRequest) => invoke<DubResult>("dub_line", { req }),
+  dubTest: (model?: string) => invoke<DubResult>("dub_test", { model: model ?? null }),
+  clearDubCache: () => invoke<void>("clear_dub_cache"),
   ttsSystemVoices: () => invoke<SystemVoice[]>("tts_system_voices"),
   clearTtsCache: () => invoke<void>("clear_tts_cache"),
   localTtsStatus: () => invoke<LocalTtsStatus>("local_tts_status"),
@@ -397,7 +411,8 @@ export const api = {
   /** 裁出单句音频路径，供生词复习播放。 */
   learnClip: (episodeId: string, start: number, end: number) =>
     invoke<string>("learn_clip", { episodeId, start, end }),
-  shadowReady: () => invoke<ShadowReady>("shadow_ready"),
+  shadowReady: (model?: string | null) => invoke<ShadowReady>("shadow_ready", { model: model ?? null }),
+  shadowStatus: (model?: string | null) => invoke<ShadowStatus>("shadow_status", { model: model ?? null }),
   shadowStart: () => invoke<void>("shadow_start"),
   shadowStop: (language?: string | null) =>
     invoke<ShadowStopResult>("shadow_stop", { language: language ?? null }),
@@ -686,11 +701,20 @@ export interface IndexedShow {
   count: number;
 }
 
+export interface ShadowStatus {
+  kind: "local" | "cloud" | "none";
+  id?: string | null;
+  name?: string | null;
+}
+
 export interface ShadowReady {
   ready: boolean;
   hasMic: boolean;
   hasModel: boolean;
   modelId?: string | null;
+  backendKind?: "local" | "cloud" | "none";
+  backendId?: string | null;
+  backendName?: string | null;
   reason?: "no_model" | "no_mic" | "mic_denied" | string | null;
 }
 

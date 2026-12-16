@@ -8,7 +8,6 @@ import { skipBackOf, skipForwardOf } from "../lib/settings";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { recognizing, useCueTrack } from "../lib/cueTrack";
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Check,
   ChevronUp,
@@ -28,13 +27,15 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
-import type { Episode, Segment, WordTiming } from "../lib/api";
+import { api, errText, type Episode, type Segment, type WordTiming } from "../lib/api";
 import { clock } from "../lib/format";
 import { useT } from "../lib/i18n";
 import { releaseAudioHost, takeAudioEngine } from "../lib/audioHost";
+import { useLab } from "../lib/labs";
 import { initialAudioOnly, preferAudio } from "../lib/media";
 import { audioSrc, cacheVideoNow, useOffline } from "../lib/offline";
-import { pieceIndex, pieces } from "../lib/pieces";
+import { pieceIndex, pieces, segmentProgress } from "../lib/pieces";
+import { toggleTheater } from "../lib/playerActions";
 import { useQueue } from "../lib/queue";
 import { openExternalUrl } from "../lib/safeUrl";
 import {
@@ -48,13 +49,18 @@ import {
 import { stopSubtitleRead, useSubtitleRead } from "../lib/subtitleRead";
 import { alignCurrent, currentMap, loadAlign, toContent } from "../lib/timemap";
 import { setLevel, toggleMute, useVolume } from "../lib/volume";
+import { pauseYoutubeHost } from "../lib/ytHost";
 import { kickYoutube } from "../lib/ytKick";
 import { useStore } from "../store";
 import { ChapterPopover, SeekChapters } from "./ChapterPopover";
+import { DubButton } from "./DubButton";
 import { SeekHighlights } from "./HighlightViews";
 import { SleepTimerPopover } from "./SleepTimerPopover";
 import { SubtitleOverlay } from "./SubtitleOverlay";
+import { SubtitleTune } from "./SubtitleTune";
 import { useYtUi, VideoSlot } from "./YtEngine";
+
+export { toggleTheater };
 
 const isCjk = (x: string) => /[\u4e00-\u9fff]/.test(x);
 
@@ -166,16 +172,14 @@ function AudioSubtitles({
   const pos = useStore(
     useShallow((s) => {
       const clockSec = s.current?.id === episodeId ? (s.scrubTime ?? s.time) : progressFallback;
-      const isRec = recognizing({ live: Boolean(liveTrack), heard: heard ?? 0 }, clockSec);
+      const isRec = recognizing({ live: Boolean(liveTrack), heard: heard ?? 0, segments: segs }, clockSec);
       if (!segs.length) return { i: -1, k: 0, isRec };
       if (readIndex != null && s.scrubTime == null) return { i: readIndex, k: 0, isRec: false };
       const i = Math.max(0, activeIndex(starts, clockSec));
       const seg = segs[i];
-      if (!seg || (isRec && clockSec > seg.end + 1.5)) return { i: -1, k: 0, isRec };
-      const progress = Math.min(
-        1,
-        Math.max(0, (clockSec - seg.start) / Math.max(0.5, seg.end - seg.start)),
-      );
+      const onLine = Boolean(seg && clockSec >= seg.start - 1.5 && clockSec <= seg.end + 1.5);
+      if (!seg || (isRec && !onLine)) return { i: -1, k: 0, isRec };
+      const progress = segmentProgress(seg, clockSec);
       return { i, k: pieceIndex(pieces(seg.text, isCjk(seg.text)), progress), isRec: false };
     }),
   );
@@ -489,16 +493,6 @@ function PlaybackRateControl({
   );
 }
 
-/** 视频全屏：布局 theater + 窗口全屏。macOS WebView 不启用 element Fullscreen API。 */
-export function toggleTheater(on?: boolean) {
-  const s = useStore.getState();
-  const next = on ?? !s.theater;
-  if (next && !document.querySelector(".video")) return false;
-  s.set({ theater: next });
-  void getCurrentWindow().setFullscreen(next).catch(() => {});
-  return true;
-}
-
 function VolumeControl() {
   const t = useT();
   const { level, muted } = useVolume(useShallow((s) => ({ level: s.level, muted: s.muted })));
@@ -714,6 +708,7 @@ function ControlsBar({
   onPlayToggle,
   compact = false,
   showDsp = false,
+  video = false,
 }: {
   episode?: Episode;
   episodeId: string;
@@ -730,12 +725,14 @@ function ControlsBar({
   onPlayToggle: () => void;
   compact?: boolean;
   showDsp?: boolean;
+  video?: boolean;
 }) {
   const t = useT();
   const skipBack = useStore((s) => skipBackOf(s.settings));
   const skipForward = useStore((s) => skipForwardOf(s.settings));
   const queueLen = useQueue((s) => s.items.length);
   const clipTools = useStore((s) => s.settings.clipTools !== false);
+  const dubLab = useLab("dub");
   const fill = `${shownLength ? Math.min(100, (shownBarTime / shownLength) * 100) : 0}%`;
   return (
     <div className={`controls${compact ? " compact" : ""}`}>
@@ -848,6 +845,8 @@ function ControlsBar({
         </button>
       )}
       {showDsp && !compact && <DspControl />}
+      {!compact && dubLab && <DubButton />}
+      {episode && <SubtitleTune ep={episode} variant="bar" video={video} />}
       <VolumeControl />
       <PlaybackRateControl episode={episode} rate={rate} disabled={!live} />
     </div>
@@ -875,6 +874,8 @@ export function PlayerBar({ episode }: { episode: Episode }) {
   const [drag, setDrag] = useState<number | null>(null);
   const dragRef = useRef<number | null>(null);
   const [idle, setIdle] = useState(false);
+  const [switchingAudio, setSwitchingAudio] = useState(false);
+  const switchSeq = useRef(0);
   const cueTrack = useCueTrack(episode.id);
   const segs = cueTrack.segments;
   const items = cueTrack.items;
@@ -928,6 +929,8 @@ export function PlayerBar({ episode }: { episode: Episode }) {
   useEffect(() => {
     dragRef.current = null;
     setDrag(null);
+    switchSeq.current += 1;
+    setSwitchingAudio(false);
     if (useStore.getState().scrubTime !== null) {
       useStore.getState().set({ scrubTime: null });
     }
@@ -1029,37 +1032,96 @@ export function PlayerBar({ episode }: { episode: Episode }) {
   const slowLoad = useLoadingFor(live ? source.id : undefined, SLOW_LOAD_MS);
 
   const switchTo = (audio: boolean, why?: string) => {
-    if (!canVideo || !live || audio === audioOnly) return;
+    if (!canVideo || !live) return;
+    if (!audio && switchingAudio) {
+      switchSeq.current += 1;
+      setSwitchingAudio(false);
+      if (videoId) void api.cancelJob(`yt-audio:${videoId}`).catch(() => {});
+      return;
+    }
+    if (audio === audioOnly) return;
     if (audio && useStore.getState().theater) toggleTheater(false);
     const s = useStore.getState();
-    const t = s.time;
-    flushProgress(source, t);
+    const curTime = s.time;
+    flushProgress(source, curTime);
     const wanted = !!s.loadingSince || s.playing;
-    const sameYt = !preferAudio(source);
-    const ep = { ...source, progress: t };
+    const hasOwnAudio = preferAudio(source) && !source.sourceVideoId;
+
+    // 纯 YouTube 单集切「仅音频」：解析已探活的轻量化音轨并切入 AudioEngine，避免 403 与后台占画面
+    if (audio && !hasOwnAudio && videoId) {
+      const seq = ++switchSeq.current;
+      setSwitchingAudio(true);
+      void api
+        .youtubeAudioStream(videoId, false)
+        .then((stream) => {
+          if (seq !== switchSeq.current) return;
+          const latest = useStore.getState();
+          if (latest.current?.id !== source.id) return;
+          setSwitchingAudio(false);
+          const resumeAt = latest.time || curTime;
+          const wantNow = !!latest.loadingSince || latest.playing || wanted;
+          const ep: Episode = {
+            ...source,
+            progress: resumeAt,
+            audioUrl: stream.url,
+            sourceVideoId: videoId,
+          };
+          pauseYoutubeHost();
+          set({
+            current: ep,
+            time: resumeAt,
+            rawTime: resumeAt,
+            scrubTime: null,
+            gapEnd: null,
+            audioOnly: true,
+            playing: false,
+            loadingSince: null,
+            playWhenReady: null,
+            player: null,
+          });
+          takeAudioEngine(ep, { play: wantNow });
+          if (why) latest.notify(why);
+        })
+        .catch((e) => {
+          if (seq !== switchSeq.current) return;
+          setSwitchingAudio(false);
+          useStore.getState().notify(errText(e));
+        });
+      return;
+    }
+
+    switchSeq.current += 1;
+    setSwitchingAudio(false);
+    const ep: Episode = audio
+      ? { ...source, progress: curTime }
+      : {
+          ...source,
+          progress: curTime,
+          ...(source.sourceVideoId
+            ? { audioUrl: episode.audioUrl ?? null, sourceVideoId: null }
+            : {}),
+        };
     set({
       current: ep,
-      time: t,
-      rawTime: audio ? undefined : t,
+      time: curTime,
+      rawTime: audio ? undefined : curTime,
       scrubTime: null,
       gapEnd: null,
       audioOnly: audio,
-      playing: sameYt ? s.playing : false,
+      playing: false,
       loadingSince: null,
       playWhenReady: null,
-      player: sameYt ? s.player : null,
+      player: null,
     });
-    if (sameYt) {
-      // 无独立音轨：仍走 iframe，仅音频壳
-      if (wanted) window.setTimeout(() => useStore.getState().player?.play(), 0);
-    } else if (audio && preferAudio(ep)) {
+    if (audio && preferAudio(ep)) {
       // 视频→音频：先装已有 TimeMap，再由音频引擎起播并触发自动对齐检测
+      pauseYoutubeHost();
       takeAudioEngine(ep, { play: wanted });
       void loadAlign(ep.id, true).then(() => alignCurrent(false));
     } else {
       // 音频→视频：片源与字幕同源，不用 TimeMap
       releaseAudioHost();
-      kickYoutube(ep, { time: t, play: false });
+      kickYoutube(ep, { time: curTime, play: false });
       if (wanted) playSoon(ep.id);
     }
     if (why) s.notify(why);
@@ -1075,9 +1137,9 @@ export function PlayerBar({ episode }: { episode: Episode }) {
             <button
               type="button"
               role="radio"
-              aria-checked={!audioOnly}
-              className={!audioOnly ? "on" : ""}
-              onClick={() => audioOnly && switchTo(false)}
+              aria-checked={!audioOnly && !switchingAudio}
+              className={!audioOnly && !switchingAudio ? "on" : ""}
+              onClick={() => (audioOnly || switchingAudio) && switchTo(false)}
             >
               {t("视频")}
             </button>
@@ -1085,10 +1147,13 @@ export function PlayerBar({ episode }: { episode: Episode }) {
               type="button"
               role="radio"
               aria-checked={audioOnly}
-              className={audioOnly ? "on" : ""}
-              onClick={() => !audioOnly && switchTo(true)}
+              aria-busy={switchingAudio || undefined}
+              disabled={switchingAudio}
+              className={audioOnly || switchingAudio ? "on" : ""}
+              onClick={() => !audioOnly && !switchingAudio && switchTo(true)}
             >
-              {t("仅音频")}
+              {switchingAudio && <Loader2 size={12} className="spin" />}
+              {switchingAudio ? t("切换中…") : t("仅音频")}
             </button>
           </div>
           {!audioOnly && videoId && <QualityControl videoId={videoId} />}
@@ -1173,6 +1238,7 @@ export function PlayerBar({ episode }: { episode: Episode }) {
                   cancelDrag={cancelDrag}
                   onPlayToggle={playToggle}
                   compact
+                  video
                 />
                 <button
                   type="button"
@@ -1237,6 +1303,7 @@ export function PlayerBar({ episode }: { episode: Episode }) {
           </button>
           {(segs.length > 0 || cueTrack.live) && (
             <div className="audio-sub">
+              <SubtitleTune ep={source} video={false} />
               <AudioSubtitles
                 episodeId={source.id}
                 segs={segs}
@@ -1267,6 +1334,7 @@ export function PlayerBar({ episode }: { episode: Episode }) {
         cancelDrag={cancelDrag}
         onPlayToggle={playToggle}
         showDsp={!showVideo && hasFile}
+        video={showVideo}
       />
     </>
   );

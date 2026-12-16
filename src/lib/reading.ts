@@ -1,7 +1,7 @@
 /**
- * [INPUT]: store.settings 的阅读与字幕样式字段；lib/fonts；lib/i18n
- * [OUTPUT]: SUB_SCALE / SUB_FONTS / SCALE_MIN / SCALE_MAX；字号与位移读写；useReadingSettings
- * [POS]: 统一向根节点注入 --sub-scale / --sub-orig-scale / --sub-lift / --chat-scale / --sub-font，供视频叠字、音频台、字幕栏与预览共用
+ * [INPUT]: store.settings 的阅读与字幕样式/颜色字段；lib/fonts；lib/i18n；lib/subtitleColors
+ * [OUTPUT]: SUB_SCALE / SUB_FONTS / SCALE_MIN / SCALE_MAX；字号与位移读写（含 updateZhOnlyScale）；useReadingSettings
+ * [POS]: 统一向根节点注入 --sub-scale / --sub-orig-scale / --sub-lift / --sub-zh-color / --sub-orig-color / --chat-scale / --sub-font 与 data-sub-order，供视频叠字、音频台、字幕栏与预览共用
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 import { useEffect } from "react";
@@ -9,6 +9,7 @@ import { useShallow } from "zustand/react/shallow";
 import { loadCss, SUB_FONT_DEFS } from "./fonts";
 import { resolveLocale, tNow } from "./i18n";
 import type { Settings } from "./settings";
+import { normalizeSubColor } from "./subtitleColors";
 import { useStore } from "../store";
 
 export const SUB_SCALE = { s: 0.86, m: 1, l: 1.18, xl: 1.38 } as const;
@@ -59,6 +60,18 @@ export function updateSubScale(value: number): number {
   return next;
 }
 
+/** 仅调整中文字幕倍率，保持原文字幕当前大小不变（单行精准调字用）。 */
+export function updateZhOnlyScale(value: number): number {
+  const st = useStore.getState();
+  const next = clampScale(value);
+  const patch: Partial<Settings> = { subtitleScale: next };
+  if (st.settings.subtitleOrigScale == null) {
+    patch.subtitleOrigScale = resolveOrigScale(st.settings);
+  }
+  void st.saveSettings(patch, true);
+  return next;
+}
+
 /** 独立调整原文字幕倍率。 */
 export function updateOrigScale(value: number): number {
   const next = clampScale(value);
@@ -87,12 +100,17 @@ export function updateSubLift(value: number): number {
   return next;
 }
 
-/** 重置画中调过的字号与垂直位置。 */
+/** 重置画中调过的字号、垂直位置、颜色、字体、样式与双语顺序。 */
 export function resetSubtitleTuning() {
   void useStore.getState().saveSettings({
     subtitleScale: undefined,
     subtitleOrigScale: undefined,
     subtitleLift: undefined,
+    subtitleZhColor: undefined,
+    subtitleOrigColor: undefined,
+    subtitleFont: undefined,
+    subtitleLook: undefined,
+    subtitleOrder: undefined,
   });
 }
 
@@ -105,6 +123,9 @@ export function useReadingSettings() {
       subtitleLift: x.settings.subtitleLift,
       subtitleFont: x.settings.subtitleFont,
       subtitleLook: x.settings.subtitleLook,
+      subtitleOrder: x.settings.subtitleOrder,
+      subtitleZhColor: x.settings.subtitleZhColor,
+      subtitleOrigColor: x.settings.subtitleOrigColor,
       chatSize: x.settings.chatSize,
       chatScale: x.settings.chatScale,
       audioNextLine: x.settings.audioNextLine,
@@ -119,11 +140,18 @@ export function useReadingSettings() {
     root.setProperty("--sub-scale", String(resolveSubScale(s)));
     root.setProperty("--sub-orig-scale", String(resolveOrigScale(s)));
     root.setProperty("--sub-lift", `${s.subtitleLift ?? 0}cqh`);
+    const zhHex = normalizeSubColor(s.subtitleZhColor);
+    const origHex = normalizeSubColor(s.subtitleOrigColor);
+    if (zhHex) root.setProperty("--sub-zh-color", zhHex);
+    else root.removeProperty("--sub-zh-color");
+    if (origHex) root.setProperty("--sub-orig-color", origHex);
+    else root.removeProperty("--sub-orig-color");
     root.setProperty("--chat-scale", String(resolveChatScale(s)));
     const f = SUB_FONT_DEFS.find((x) => x.id === (s.subtitleFont ?? "sans"));
     if (f?.css) void loadCss(f.css).catch(() => {});
     root.setProperty("--sub-font", f && f.id !== "system" ? `${f.family}, var(--font)` : "inherit");
     html.dataset.subLook = s.subtitleLook ?? "outline";
+    html.dataset.subOrder = s.subtitleOrder ?? "zh-first";
     html.dataset.nextLine = s.audioNextLine ? "on" : "off";
     html.dataset.readStamps = s.readStamps;
     if (s.theme === "light" || s.theme === "dark") {
@@ -139,6 +167,9 @@ export function useReadingSettings() {
     s.subtitleLift,
     s.subtitleFont,
     s.subtitleLook,
+    s.subtitleOrder,
+    s.subtitleZhColor,
+    s.subtitleOrigColor,
     s.chatSize,
     s.chatScale,
     s.audioNextLine,

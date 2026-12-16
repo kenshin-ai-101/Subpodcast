@@ -22,12 +22,14 @@
           "$DATA/Subpodcast/clips/**/*",
           "$DATA/Subpodcast/work/clips/**/*",
           "$DATA/Subpodcast/tts-cache/**/*",
+          "$DATA/Subpodcast/dub-cache/**/*",
           "$APPDATA/downloads/**/*",
           "$APPDATA/audio-cache/**/*",
           "$APPDATA/video-cache/**/*",
           "$APPDATA/clips/**/*",
           "$APPDATA/work/clips/**/*",
-          "$APPDATA/tts-cache/**/*"
+          "$APPDATA/tts-cache/**/*",
+          "$APPDATA/dub-cache/**/*"
         ]
       }
     }

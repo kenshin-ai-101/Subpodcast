@@ -28,6 +28,7 @@ fn print_help() {
 }
 
 fn main() {
+    subpodcast_lib::suppress_windows_error_dialogs();
     let raw: Vec<String> = std::env::args().collect();
     // 兼容本机 Whisper 子进程识别模式
     if raw.get(1).map(String::as_str) == Some("--asr-worker") {

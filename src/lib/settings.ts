@@ -34,11 +34,80 @@ export interface CloudAsr {
 
 export type SubtitleMode = "bilingual" | "original" | "translation" | "off";
 export type SubtitleOrder = "zh-first" | "orig-first";
+export type DubStyle = "chat" | "host" | "story" | "calm";
+export type DubEmotion = "follow" | "subtle" | "vivid";
+export type DubNames = "zh" | "en";
+
+export interface DubConfig {
+  model: string;
+  rewrite: boolean;
+  style: DubStyle;
+  emotion: DubEmotion;
+  names: DubNames;
+  fit: boolean;
+  custom: boolean;
+  prompt: string;
+  jobs: number;
+}
+
+export const DUB_MODEL = "doubao-seed-audio-1-5-261128";
+
+const DUB_BASE =
+  "只需要人声，无背景音乐、音效和环境声，开头结尾不留空白。" +
+  "全程仅一位说话人，严格复刻 @音频1 的音色、嗓音质感与音高，不要混入其他人的声音。";
+const DUB_STYLE_MAP: Record<DubStyle, string> = {
+  chat: "像在录音棚里跟搭档自然聊天：口语化、松弛，有真实的轻重缓急与呼吸停顿。",
+  host: "像专业播客主持人娓娓道来：吐字清晰、节奏稳健、有交流感，避免生硬播音腔。",
+  story: "像给朋友讲一个精彩故事：有画面感与抑扬顿挫，停顿自然。",
+  calm: "语气平和舒缓、语速略慢，像深夜电台聊天。",
+};
+const DUB_EMOTION_MAP: Record<DubEmotion, string> = {
+  follow: "@音频1 是这句的原声，贴合原声的情绪起伏与重音。本句表演提示：{emo}。",
+  subtle: "情绪克制收敛，参考原声但点到为止。本句表演提示：{emo}。",
+  vivid: "情绪比原声更饱满有感染力。本句表演提示：{emo}，可以表现得更鲜活。",
+};
+const DUB_NAMES_MAP: Record<DubNames, string> = {
+  zh: "常见人名与品牌按中文习惯读出。",
+  en: "英文人名、品牌与术语用自然英文读音，不要强行中式音译。",
+};
+const DUB_TAIL = "不要机械朗读感，不要翻译腔，中文发音自然纯正。";
+const DUB_LINE = "只朗读引号内台词：“{line}”";
+const DUB_FIT =
+  "整段音频时长控制在 {dur} 秒左右，从头到尾刚好说完并自适应语速。只朗读引号内台词：[0.0s:{dur}s]“{line}”";
+
+export function dubPrompt(c: DubConfig): string {
+  if (c.custom && c.prompt.trim()) {
+    const trimmed = c.prompt.trim();
+    return trimmed.includes("{line}") ? trimmed : `${trimmed}${DUB_LINE}`;
+  }
+  return (
+    DUB_BASE +
+    (DUB_STYLE_MAP[c.style] ?? DUB_STYLE_MAP.chat) +
+    (DUB_EMOTION_MAP[c.emotion] ?? DUB_EMOTION_MAP.follow) +
+    (DUB_NAMES_MAP[c.names] ?? DUB_NAMES_MAP.zh) +
+    DUB_TAIL +
+    (c.fit ? DUB_FIT : DUB_LINE)
+  );
+}
+
+export const DEFAULT_DUB: DubConfig = {
+  model: DUB_MODEL,
+  rewrite: true,
+  style: "chat",
+  emotion: "follow",
+  names: "zh",
+  fit: true,
+  custom: false,
+  prompt: "",
+  jobs: 4,
+};
+
 export type SettingsSection =
   | "subtitles"
   | "asr"
   | "ai"
   | "tts"
+  | "dub"
   | "learn"
   | "general"
   | "sync"
@@ -137,6 +206,12 @@ export interface Settings {
   subtitleLift?: number;
   subtitleFont?: "system" | "serif" | "kai" | "sans";
   subtitleLook?: "box" | "outline";
+  /** 视频中文字幕自定义色值（#rrggbb）；空则用默认白色。 */
+  subtitleZhColor?: string;
+  /** 视频原文字幕自定义色值（#rrggbb）；空则用默认浅灰白。 */
+  subtitleOrigColor?: string;
+  /** 本机 CLI AI 进程池最大并发数（1–6，默认 3）。 */
+  cliMaxConcurrency?: number;
   chatSize?: "m" | "l";
   /** AI 问答与导读连续缩放倍率（0.85 ~ 1.4）；未设时回退 chatSize。 */
   chatScale?: number;
@@ -188,6 +263,8 @@ export interface Settings {
   ttsEngine: string;
   ttsServices: Record<string, TtsService>;
   ttsRate: number;
+  /** AI 中文配音配置（火山方舟 Seed-Audio 1.5）。 */
+  dub: DubConfig;
   /** YouTube 验证时借用哪个浏览器登录（"" = 先问我）。 */
   ytCookiesBrowser?: string;
   /** 英语学习模式（设置 › 学英语）。默认关；下列项仅开启后生效。 */
@@ -306,7 +383,7 @@ export const PRESETS: Provider[] = [
   o("zhipu", "智谱 GLM", "provider", "https://open.bigmodel.cn/api/paas/v4", "https://open.bigmodel.cn/usercenter/apikeys"),
   o("qwen-cn", "通义千问（百炼）", "provider", "https://dashscope.aliyuncs.com/compatible-mode/v1", "https://bailian.console.aliyun.com/?apiKey=1"),
   o("doubao", "豆包（火山方舟）", "provider", "https://ark.cn-beijing.volces.com/api/v3", "https://ai.volcengine.com/console/apikey"),
-  o("google-gemini", "Google Gemini", "provider", "https://generativelanguage.googleapis.com/v1beta/openai", "https://aistudio.google.com/app/apikey", ["gemini-3.5-flash", "gemini-3.1-flash-lite", "gemini-3.1-pro-preview"]),
+  o("google-gemini", "Google Gemini", "provider", "https://generativelanguage.googleapis.com/v1beta/openai", "https://aistudio.google.com/app/apikey", ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"]),
   o("minimax-cn", "MiniMax", "provider", "https://api.minimaxi.com/v1", "https://platform.minimaxi.com/user-center/basic-information/interface-key"),
   o("stepfun", "阶跃星辰", "provider", "https://api.stepfun.com/v1", "https://platform.stepfun.com/interface-key"),
   o("qianfan", "百度千帆", "provider", "https://qianfan.baidubce.com/v2", "https://console.bce.baidu.com/iam/#/iam/apikey/list"),
@@ -571,6 +648,8 @@ export const DEFAULTS: Settings = {
   ttsEngine: "system",
   ttsServices: Object.fromEntries(TTS_SERVICES.map((service) => [service.id, service])),
   ttsRate: 1,
+  dub: DEFAULT_DUB,
+  cliMaxConcurrency: 3,
   ytCookiesBrowser: "",
   learnOn: false,
   learnLevel: "cet6",
@@ -684,6 +763,7 @@ export async function loadSettings(): Promise<Settings> {
       ttsEngine: Object.hasOwn(ttsServices, ttsEngine) ? ttsEngine : DEFAULTS.ttsEngine,
       ttsServices,
       ttsRate,
+      dub: { ...DEFAULT_DUB, ...(parsed.dub ?? {}) },
       providers,
       cloudAsr,
       asrEngine,

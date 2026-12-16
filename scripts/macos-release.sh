@@ -104,16 +104,21 @@ build_one() {
     unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_PATH || true
   fi
 
+  # 动态探测 cargo target 目录，避免自定义 CARGO_TARGET_DIR 时误打旧包
+  local target_dir
+  target_dir="$(cargo metadata --format-version 1 --no-deps --manifest-path src-tauri/Cargo.toml 2>/dev/null | node -e 'console.log(JSON.parse(require("fs").readFileSync(0,"utf8")).target_directory)')"
+  target_dir="${target_dir:-src-tauri/target}"
+
   # 仅打 .app，再把 subpodcast-cli 植入 .app/Contents/MacOS 并重签，随后统一自制 DMG，确保 DMG 包含最新 CLI
   npm run tauri build -- --target "$target" --bundles app
 
-  local app="src-tauri/target/$target/release/bundle/macos/${PRODUCT}.app"
+  local app="${target_dir}/$target/release/bundle/macos/${PRODUCT}.app"
   [ -d "$app" ] || { echo "找不到 $app" >&2; exit 1; }
 
   # 编译并打入随包分发的 subpodcast-cli（供终端与 MCP Agent 使用），按 hardened runtime 签名
   echo "==> build & sign subpodcast-cli ($target)"
   (cd src-tauri && cargo build --release --target "$target" --bin subpodcast-cli)
-  local cli_bin="src-tauri/target/$target/release/subpodcast-cli"
+  local cli_bin="${target_dir}/$target/release/subpodcast-cli"
   [ -f "$cli_bin" ] || { echo "找不到 $cli_bin" >&2; exit 1; }
   cp "$cli_bin" "${app}/Contents/MacOS/subpodcast-cli"
   chmod 755 "${app}/Contents/MacOS/subpodcast-cli"

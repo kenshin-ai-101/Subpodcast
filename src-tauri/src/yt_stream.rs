@@ -1,7 +1,7 @@
 /**
- * [INPUT]: ytdlp（ensure / ytdlp_command / with_bot_fallback / warm）；应用 data 目录
- * [OUTPUT]: youtube_stream_url（HLS m3u8 或 progressive mp4）；内存+磁盘 URL 缓存；video_duration
- * [POS]: 前端开播可优先直连；macOS 取自适应 HLS master（hls_variant 优先），其它平台 progressive MP4（暂无 loopback HLS 代理）
+ * [INPUT]: ytdlp（ensure / ytdlp_command / with_bot_fallback / warm）、net::client、应用 data 目录
+ * [OUTPUT]: resolve_with_cancel / resolve_audio_only / audio_url_playable / cache::forget / video_duration / prepare / looks_hls
+ * [POS]: YouTube 直连流解析；纯音频链路以 open-range 探活抵御 PO-token 403，失败自动清缓存并回落非 DRC m4a 或 progressive MP4
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 use anyhow::{anyhow, Context, Result};
@@ -87,6 +87,15 @@ pub mod cache {
         }
         if let (Some(f), Ok(b)) = (FILE.get(), serde_json::to_vec(&*map)) {
             let _ = std::fs::write(f, b);
+        }
+    }
+
+    pub fn forget(key: &str) {
+        let mut map = MAP.lock().unwrap();
+        if map.remove(key).is_some() {
+            if let (Some(f), Ok(b)) = (FILE.get(), serde_json::to_vec(&*map)) {
+                let _ = std::fs::write(f, b);
+            }
         }
     }
 
@@ -183,7 +192,63 @@ fn pick_url(info: &Value, hls: bool) -> Result<String> {
         .ok_or_else(|| anyhow!("这个视频没有可直接播放的格式"))
 }
 
-/// 快速 InnerTube iOS 探测（约 0.5s）：直取 `streamingData.hlsManifestUrl` 或纯音轨 m4a，绕开冷启动 yt-dlp。
+const IOS_UA: &str = "com.google.ios.youtube/20.10.3 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)";
+
+fn non_html_content_type(resp: &reqwest::Response) -> bool {
+    resp.headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_none_or(|ct| !ct.trim_start().to_ascii_lowercase().starts_with("text/"))
+}
+
+fn attach_probe_headers(
+    mut req: reqwest::RequestBuilder,
+    headers: &[(String, String)],
+) -> reqwest::RequestBuilder {
+    req = req.header(reqwest::header::ACCEPT_ENCODING, "identity");
+    for (k, v) in headers {
+        if matches!(
+            k.to_ascii_lowercase().as_str(),
+            "user-agent" | "origin" | "referer"
+        ) {
+            req = req.header(k.as_str(), v.as_str());
+        }
+    }
+    req
+}
+
+/// 探测音频流 URL 是否真正可读：先 HEAD，若源站拒绝 HEAD（405/501）则发开放式 Range `bytes=0-` 并立即丢弃响应体，
+/// 避免仅测 `bytes=0-0` 被 YouTube 1 MiB PO-token 限制放过而播放中途 403。
+pub async fn audio_url_playable(url: &str, headers: &[(String, String)]) -> bool {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return false;
+    }
+    let client = crate::net::client();
+    let head = attach_probe_headers(client.head(url).timeout(Duration::from_secs(6)), headers)
+        .send()
+        .await;
+    match head {
+        Ok(resp) if resp.status().is_success() => return non_html_content_type(&resp),
+        Ok(resp) if matches!(resp.status().as_u16(), 405 | 501) => {}
+        Ok(_) => return false,
+        Err(_) => return false,
+    }
+    let get = attach_probe_headers(
+        client
+            .get(url)
+            .header(reqwest::header::RANGE, "bytes=0-")
+            .timeout(Duration::from_secs(6)),
+        headers,
+    )
+    .send()
+    .await;
+    match get {
+        Ok(resp) if resp.status().is_success() => non_html_content_type(&resp),
+        _ => false,
+    }
+}
+
+/// 快速 InnerTube iOS 探测（约 0.5s）：直取 `streamingData.hlsManifestUrl` 或已探活的纯音轨 m4a，绕开冷启动 yt-dlp。
 async fn innertube_ios_fast(video_id: &str) -> Option<(Option<String>, Option<String>, Option<f64>)> {
     let body = json!({
         "context": {
@@ -201,6 +266,7 @@ async fn innertube_ios_fast(video_id: &str) -> Option<(Option<String>, Option<St
     });
     let resp = crate::net::client()
         .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+        .header(reqwest::header::USER_AGENT, IOS_UA)
         .timeout(Duration::from_secs(6))
         .json(&body)
         .send()
@@ -225,8 +291,8 @@ async fn innertube_ios_fast(video_id: &str) -> Option<(Option<String>, Option<St
         .as_str()
         .filter(|u| !u.is_empty())
         .map(str::to_string);
-    // 原生 m4a 音轨（优先 original，按码率从高到低）
-    let audio = v["streamingData"]["adaptiveFormats"]
+    // 原生 m4a 音轨（优先 original、非 DRC、高码率），并探活抵御 PO-token 403
+    let audio_cand = v["streamingData"]["adaptiveFormats"]
         .as_array()
         .and_then(|arr| {
             arr.iter()
@@ -234,7 +300,7 @@ async fn innertube_ios_fast(video_id: &str) -> Option<(Option<String>, Option<St
                     f["mimeType"]
                         .as_str()
                         .is_some_and(|m| m.starts_with("audio/mp4"))
-                        && f["url"].as_str().is_some_and(|u| !u.is_empty())
+                        && f["url"].as_str().is_some_and(|u| u.starts_with("https://"))
                 })
                 .max_by_key(|f| {
                     let dn = f["audioTrack"]["displayName"]
@@ -248,34 +314,44 @@ async fn innertube_ios_fast(video_id: &str) -> Option<(Option<String>, Option<St
                     } else {
                         0
                     };
-                    (orig_score, f["bitrate"].as_i64().unwrap_or(0))
+                    let non_drc = !f["loudnessDb"].is_null() || f["isDrc"].as_bool() != Some(true);
+                    (orig_score, f["bitrate"].as_i64().unwrap_or(0), non_drc)
                 })
                 .and_then(|f| f["url"].as_str().map(str::to_string))
         });
+    let audio = match audio_cand {
+        Some(u) if audio_url_playable(&u, &[]).await => Some(u),
+        _ => None,
+    };
     Some((hls, audio, dur))
 }
 
-fn pick_audio_only(info: &Value) -> Result<String> {
-    let formats = info["formats"].as_array().cloned().unwrap_or_default();
-    // 优先 m4a/aac 纯音轨，其次 progressive mp4
+fn pick_audio_only(info: &Value) -> Option<String> {
+    let formats = info["formats"].as_array()?;
+    // 严格选原生 https m4a/mp4a 纯音轨：原声优先、高码率优先、非 -drc 优先
     formats
         .iter()
         .filter(|f| {
+            let acodec = f["acodec"].as_str().unwrap_or("none");
+            let ext = f["ext"].as_str().unwrap_or("");
             f["vcodec"].as_str() == Some("none")
-                && f["acodec"].as_str().is_some_and(|a| a != "none")
+                && acodec != "none"
+                && (acodec.starts_with("mp4a") || ext == "m4a")
                 && f["protocol"].as_str() == Some("https")
-                && f["url"].as_str().is_some_and(|u| !u.is_empty())
+                && f["url"].as_str().is_some_and(|u| u.starts_with("https://"))
         })
         .max_by_key(|f| {
+            let non_drc = !f["format_id"]
+                .as_str()
+                .unwrap_or("")
+                .ends_with("-drc");
             (
                 audio_rank(f),
-                f["ext"].as_str() == Some("m4a"),
                 (f["abr"].as_f64().unwrap_or(0.0) * 10.0) as i64,
+                non_drc,
             )
         })
         .and_then(|f| f["url"].as_str().map(str::to_string))
-        .or_else(|| pick_url(info, false).ok())
-        .ok_or_else(|| anyhow!("这个视频没有可直接播放的音轨"))
 }
 
 async fn stream_once(
@@ -338,7 +414,7 @@ async fn stream_once(
     }
     let primary = pick_url(&info, hls)?;
     let sibling = pick_url(&info, !hls).ok().filter(|u| u != &primary);
-    let audio = pick_audio_only(&info).ok();
+    let audio = pick_audio_only(&info);
     Ok((primary, sibling, audio))
 }
 
@@ -418,7 +494,7 @@ pub async fn resolve_with_cancel(
     .map_err(|_| anyhow!("获取视频地址超时，请检查网络或代理"))?
 }
 
-/// 纯音频模式：为任何 YouTube 单集提供轻量音轨流（InnerTube m4a → yt-dlp m4a/mp4）。
+/// 纯音频模式：为任何 YouTube 单集提供已探活的轻量化音轨流（缓存探活 → InnerTube m4a → yt-dlp m4a 探活 → progressive mp4）。
 pub async fn resolve_audio_only(
     data: &Path,
     video_id: &str,
@@ -427,25 +503,34 @@ pub async fn resolve_audio_only(
 ) -> Result<ResolvedStream> {
     cache::init(data);
     let key = format!("{video_id}|audio");
-    if !fresh {
-        if let Some(url) = cache::get(&key) {
+    if fresh {
+        cache::forget(&key);
+    } else if let Some(url) = cache::get(&key) {
+        if audio_url_playable(&url, &[]).await {
             return Ok(ResolvedStream {
                 expires_at: cache::expiry(&url),
                 url,
                 duration: video_duration(video_id),
             });
         }
+        cache::forget(&key);
     }
     let lock = video_lock(video_id);
     tokio::time::timeout(Duration::from_secs(60), async {
         let _one = lock.lock().await;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(anyhow!("已取消"));
+        }
         if !fresh {
             if let Some(url) = cache::get(&key) {
-                return Ok(ResolvedStream {
-                    expires_at: cache::expiry(&url),
-                    url,
-                    duration: video_duration(video_id),
-                });
+                if audio_url_playable(&url, &[]).await {
+                    return Ok(ResolvedStream {
+                        expires_at: cache::expiry(&url),
+                        url,
+                        duration: video_duration(video_id),
+                    });
+                }
+                cache::forget(&key);
             }
         }
         if !crate::ytdlp::needs_cookies() {
@@ -461,6 +546,9 @@ pub async fn resolve_audio_only(
                 });
             }
         }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(anyhow!("已取消"));
+        }
         let bin = crate::ytdlp::ensure_ytdlp(data).await?;
         let (primary, sibling, audio) = crate::ytdlp::with_bot_fallback(|extra| {
             let ytdlp = bin.clone();
@@ -473,7 +561,10 @@ pub async fn resolve_audio_only(
         if let Some(h) = sibling {
             cache::put(&format!("{video_id}|true"), &h);
         }
-        let chosen = audio.unwrap_or(primary);
+        let chosen = match audio {
+            Some(a) if audio_url_playable(&a, &[]).await => a,
+            _ => primary,
+        };
         cache::put(&key, &chosen);
         Ok(ResolvedStream {
             expires_at: cache::expiry(&chosen),
@@ -513,8 +604,10 @@ pub fn looks_hls(url: &str) -> bool {
 
 #[cfg(test)]
 mod pick_tests {
-    use super::pick_url;
+    use super::{audio_url_playable, pick_audio_only, pick_url};
     use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     #[test]
     fn hls_prefers_variant_master_over_audio_only() {
@@ -536,5 +629,94 @@ mod pick_tests {
         });
         let url = pick_url(&info, true).unwrap();
         assert!(url.contains("hls_variant"), "{url}");
+    }
+
+    #[test]
+    fn picks_original_m4a_audio_over_dub_drc_and_webm() {
+        let info = json!({
+            "formats": [
+                {
+                    "format_id": "251",
+                    "vcodec": "none",
+                    "acodec": "opus",
+                    "ext": "webm",
+                    "protocol": "https",
+                    "abr": 160.0,
+                    "format_note": "original",
+                    "url": "https://rr1.googlevideo.com/webm"
+                },
+                {
+                    "format_id": "140-drc",
+                    "vcodec": "none",
+                    "acodec": "mp4a.40.2",
+                    "ext": "m4a",
+                    "protocol": "https",
+                    "abr": 128.0,
+                    "format_note": "original",
+                    "url": "https://rr1.googlevideo.com/140-drc"
+                },
+                {
+                    "format_id": "140-dub",
+                    "vcodec": "none",
+                    "acodec": "mp4a.40.2",
+                    "ext": "m4a",
+                    "protocol": "https",
+                    "abr": 192.0,
+                    "format_note": "dubbed",
+                    "url": "https://rr1.googlevideo.com/140-dub"
+                },
+                {
+                    "format_id": "140",
+                    "vcodec": "none",
+                    "acodec": "mp4a.40.2",
+                    "ext": "m4a",
+                    "protocol": "https",
+                    "abr": 128.0,
+                    "format_note": "original",
+                    "url": "https://rr1.googlevideo.com/140-clean"
+                }
+            ]
+        });
+        assert_eq!(
+            pick_audio_only(&info).as_deref(),
+            Some("https://rr1.googlevideo.com/140-clean")
+        );
+    }
+
+    #[tokio::test]
+    async fn audio_url_playable_verifies_head_range_fallback_and_rejects_403() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = match sock.read(&mut buf).await {
+                        Ok(n) if n > 0 => n,
+                        _ => return,
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    let first = req.lines().next().unwrap_or("");
+                    let resp = if first.starts_with("head /ok") {
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/mp4\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else if first.starts_with("head /range") {
+                        "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else if first.starts_with("get /range") && req.contains("range: bytes=0-") {
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mp4\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd"
+                    } else if first.starts_with("head /html") {
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else {
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let base = format!("http://{addr}");
+        assert!(audio_url_playable(&format!("{base}/ok"), &[]).await);
+        assert!(audio_url_playable(&format!("{base}/range"), &[]).await);
+        assert!(!audio_url_playable(&format!("{base}/html"), &[]).await);
+        assert!(!audio_url_playable(&format!("{base}/denied"), &[]).await);
+        srv.abort();
     }
 }

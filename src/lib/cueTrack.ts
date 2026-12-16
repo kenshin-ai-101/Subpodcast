@@ -7,6 +7,7 @@
 import { useShallow } from "zustand/react/shallow";
 import type { Segment } from "./api";
 import { useJobs } from "./jobs";
+import { isLiveGap } from "./liveLines";
 import { useLiveTrack } from "./liveTranslate";
 import { usePlaceholders } from "./machinePlaceholder";
 
@@ -20,9 +21,14 @@ export interface CueTrack {
   heard: number;
 }
 
-/** 播放头已追上流式识别进度时返回 true，界面显示温和的「识别中…」。 */
-export function recognizing(track: Pick<CueTrack, "live" | "heard">, timeSec: number): boolean {
-  return track.live && Number.isFinite(timeSec) && timeSec > track.heard + 0.5;
+/** 播放头已追上流式识别进度或落入并发分片空洞时返回 true，界面显示温和的「识别中…」。 */
+export function recognizing(
+  track: Pick<CueTrack, "live" | "heard"> & { segments?: readonly Segment[] },
+  timeSec: number,
+): boolean {
+  if (!track.live || !Number.isFinite(timeSec)) return false;
+  if (track.segments) return isLiveGap(track.segments, track.heard, timeSec);
+  return timeSec > track.heard + 0.5;
 }
 
 export function useCueTrack(episodeId: string): CueTrack {

@@ -77,6 +77,10 @@ interface DspGraph {
 let dsp: DspGraph | null = null;
 
 const isLoopbackSrc = (src: string) => /^http:\/\/127\.0\.0\.1:\d+\//i.test(src);
+const isLocalOrLoopbackSrc = (src: string) =>
+  isLoopbackSrc(src) ||
+  isLocalAssetSrc(src) ||
+  /^https?:\/\/localhost(?::\d+)?\//i.test(src);
 
 function dspWanted() {
   return Boolean(useStore.getState().settings.voiceBoost);
@@ -91,6 +95,7 @@ function liveSubTime(a: HTMLAudioElement, id: string, fallback: number): number 
 }
 
 function shouldProxyRemote(remoteUrl: string, id: string): boolean {
+  if (isLocalOrLoopbackSrc(remoteUrl)) return false;
   const curProxy = useStore.getState().settings.proxy || "";
   if (launchProxy === null) launchProxy = curProxy;
   return (
@@ -237,7 +242,7 @@ async function upgradeCurrentToLoopback(ep: Episode, resume: boolean) {
       url = await api.localMediaUrl(local.path);
       route = "local-proxy";
     } else if (remote) {
-      url = await api.audioStream(remote);
+      url = isLocalOrLoopbackSrc(remote) ? remote : await api.audioStream(remote);
       route = "proxy";
     }
   } catch {
@@ -308,8 +313,8 @@ function startStallWatchdog(a: HTMLAudioElement) {
       failPlay(tNow("音频持续卡顿，请检查网络或代理后重试"));
       return;
     }
-    // 第 1 次卡顿且当前为直连远端：自动切 loopback `/a?u=` 代理续播
-    if (stallCount === 1 && boundSrc && !isLoopbackSrc(boundSrc) && !isLocalAssetSrc(boundSrc)) {
+    // 第 1 次卡顿且当前为直连远端：自动切 loopback `/a?u=` 代理续播（已是本机/loopback 地址绝不二次代理）
+    if (stallCount === 1 && boundSrc && !isLocalOrLoopbackSrc(boundSrc)) {
       preferProxyFor = cur.id;
       void upgradeCurrentToLoopback(cur, true);
       return;
@@ -402,16 +407,34 @@ function fallbackToRemote(a: HTMLAudioElement): boolean {
   return true;
 }
 
-/** 远端直链加载失败时：先尝试 loopback 代理，再尝试刷新节目源换新签名 URL。 */
+/** 远端直链加载失败时：先尝试 loopback 代理，再按来源续期（YouTube 纯音轨 6h 过期静默刷新 / RSS 刷新签名 URL）。 */
 async function recoverRemoteError(a: HTMLAudioElement, cur: Episode) {
   const id = cur.id;
-  if (boundSrc && !isLoopbackSrc(boundSrc) && preferProxyFor !== id) {
+  if (boundSrc && !isLocalOrLoopbackSrc(boundSrc) && preferProxyFor !== id) {
     preferProxyFor = id;
     notePlayEvent(playLogId, "error->proxy");
     await upgradeCurrentToLoopback(cur, wantPlay || !a.paused);
     return;
   }
-  if (refreshedUrlFor !== id && cur.showId) {
+  if (cur.sourceVideoId && refreshedUrlFor !== id) {
+    refreshedUrlFor = id;
+    notePlayEvent(playLogId, "error->yt-audio-refresh");
+    try {
+      const fresh = await api.youtubeAudioStream(cur.sourceVideoId, true);
+      if (fresh?.url && epId === id) {
+        const subAt = liveSubTime(a, id, cur.progress || 0);
+        useStore.getState().set({ current: { ...cur, audioUrl: fresh.url } });
+        notePlayRoute(playLogId, "yt-audio-refreshed");
+        assignSrc(a, fresh.url);
+        pendingSeek = subAt > 0.5 ? { sub: subAt } : null;
+        playNow(a);
+        return;
+      }
+    } catch {
+      /* fall through to show error */
+    }
+  }
+  if (!cur.sourceVideoId && refreshedUrlFor !== id && cur.showId) {
     refreshedUrlFor = id;
     notePlayEvent(playLogId, "error->refresh-show");
     try {
@@ -419,7 +442,9 @@ async function recoverRemoteError(a: HTMLAudioElement, cur: Episode) {
       const fresh = await api.getEpisode(id);
       if (fresh?.audioUrl && fresh.audioUrl !== cur.audioUrl && epId === id) {
         useStore.getState().set({ current: { ...cur, audioUrl: fresh.audioUrl } });
-        const nextUrl = await api.audioStream(fresh.audioUrl).catch(() => remoteAudioSrc(fresh));
+        const nextUrl = isLocalOrLoopbackSrc(fresh.audioUrl)
+          ? fresh.audioUrl
+          : await api.audioStream(fresh.audioUrl).catch(() => remoteAudioSrc(fresh));
         if (nextUrl && epId === id) {
           const subAt = liveSubTime(a, id, cur.progress || 0);
           notePlayRoute(playLogId, "refreshed-proxy");
@@ -526,6 +551,7 @@ function wire(a: HTMLAudioElement) {
     waiting(false);
     recoverCount = 0;
     stallCount = 0;
+    refreshedUrlFor = null;
     markFirstSound(playLogId);
     applyPendingSeek(a, true);
     applyDspRouting();
@@ -638,6 +664,10 @@ function bindHandle(a: HTMLAudioElement, id: string) {
     },
     play() {
       playNow(a);
+    },
+    pause() {
+      wantPlay = false;
+      a.pause();
     },
     setRate(r) {
       useStore.getState().set({ rate: r });

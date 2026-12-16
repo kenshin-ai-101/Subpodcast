@@ -44,6 +44,7 @@ pub fn playable_roots(data: &Path) -> Vec<PathBuf> {
         data.join("clips"),
         data.join("work").join("clips"),
         data.join("tts-cache"),
+        crate::dub::cache_dir(data),
     ]
 }
 

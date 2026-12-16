@@ -8,7 +8,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { recognizing, useCueTrack } from "../lib/cueTrack";
 import { useT } from "../lib/i18n";
-import { pieceAt } from "../lib/pieces";
+import { pieceAt, segmentProgress, wrapCjkLines } from "../lib/pieces";
 import { activeIndex } from "../lib/playback";
 import { updateSubLift } from "../lib/reading";
 import { useSubtitleRead } from "../lib/subtitleRead";
@@ -49,7 +49,7 @@ function SubtitleLine({
   const cue = useStore(
     useShallow((s) => {
       const clockSec = s.current?.id === episodeId ? (s.scrubTime ?? s.time) : 0;
-      const isRec = recognizing({ live: isLiveTrack, heard }, clockSec);
+      const isRec = recognizing({ live: isLiveTrack, heard, segments: segs }, clockSec);
       if (!segs.length || !starts.length) return { i: -1, orig: "", zh: "", machine: false, isRec };
       if (readIndex != null && s.scrubTime == null) {
         const seg = segs[readIndex];
@@ -68,10 +68,7 @@ function SubtitleLine({
       if (i < 0) return { i: -1, orig: "", zh: "", machine: false, isRec };
       const seg = segs[i];
       if (!seg || clockSec > seg.end + 1.5) return { i: -1, orig: "", zh: "", machine: false, isRec };
-      const progress = Math.min(
-        1,
-        Math.max(0, (clockSec - seg.start) / Math.max(0.5, seg.end - seg.start)),
-      );
+      const progress = segmentProgress(seg, clockSec);
       const cjk = /[\u4e00-\u9fff]/.test(seg.text);
       const realZh = items?.[i];
       const ph = !realZh ? placeholders?.[i] : undefined;
@@ -148,6 +145,21 @@ function SubtitleLine({
     updateSubLift(0);
   };
 
+  const wrappedZh = showZh ? wrapCjkLines(cue.zh) : null;
+  const zhNode = showZh ? (
+    <p className={`sub-zh${cue.machine ? " machine" : ""}${wrappedZh?.compact ? " compact" : ""}`}>
+      {wrappedZh && wrappedZh.lines.length > 1 ? (
+        <>
+          {wrappedZh.lines[0]}
+          <br />
+          {wrappedZh.lines[1]}
+        </>
+      ) : (
+        cue.zh
+      )}
+    </p>
+  ) : null;
+
   return (
     <div className="subtitle-overlay" aria-hidden={!interactive || undefined}>
       <div
@@ -161,11 +173,11 @@ function SubtitleLine({
         {origFirst ? (
           <>
             {showOrig && <p className="sub-orig">{cue.orig}</p>}
-            {showZh && <p className={`sub-zh${cue.machine ? " machine" : ""}`}>{cue.zh}</p>}
+            {zhNode}
           </>
         ) : (
           <>
-            {showZh && <p className={`sub-zh${cue.machine ? " machine" : ""}`}>{cue.zh}</p>}
+            {zhNode}
             {showOrig && <p className="sub-orig">{cue.orig}</p>}
           </>
         )}
@@ -182,11 +194,12 @@ export function SubtitleOverlay({
   interactive?: boolean;
 }) {
   const track = useCueTrack(episodeId);
+  const ep = useStore((s) => (s.current?.id === episodeId ? s.current : undefined));
   if (!track.segments.length && !track.live) return null;
   return (
     <>
       <SubtitleLine episodeId={episodeId} interactive={interactive} />
-      {interactive && <SubtitleTune />}
+      {interactive && <SubtitleTune ep={ep} video />}
     </>
   );
 }

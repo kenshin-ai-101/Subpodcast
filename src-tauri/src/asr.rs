@@ -416,6 +416,10 @@ fn crispasr_asset() -> Option<&'static str> {
     }
 }
 
+pub fn crispasr_supported() -> bool {
+    crispasr_asset().is_some()
+}
+
 fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
     for e in std::fs::read_dir(dir).ok()?.flatten() {
         let p = e.path();

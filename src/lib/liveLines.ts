@@ -1,7 +1,7 @@
 /**
  * [INPUT]: ./api（Segment）、./translationMemory（tmKey）
- * [OUTPUT]: LiveRun、resegment、openRuns、carryOver
- * [POS]: 流式 ASR 增量字幕的前端重分句、乱序分片区间追踪，以及识别结束落盘时的已译句无闪烁继承
+ * [OUTPUT]: LiveRun、resegment、openRuns、carryOver、isLiveGap
+ * [POS]: 流式 ASR 增量字幕的前端重分句、乱序分片区间追踪、并发分片空洞检测，以及识别结束落盘时的已译句无闪烁继承
  * [PROTOCOL]: 变更时更新此头部，然后检查 src/CLAUDE.md
  */
 import type { Segment } from "./api";
@@ -168,4 +168,24 @@ export function carryOver(
     }
     return null;
   });
+}
+
+/** 检测播放头是否落入流式识别尚未到达的空洞（追上前锋、首段迟到、或云端并发中间分片未返回）。 */
+export function isLiveGap(
+  segs: readonly Segment[],
+  heard: number,
+  time: number,
+): boolean {
+  if (!Number.isFinite(time) || time < 0) return false;
+  if (!segs.length) return true;
+  if (time > heard + 0.5) return true;
+  if (segs[0]!.start >= 15 && time < segs[0]!.start - 1.5) return true;
+  for (let i = 0; i < segs.length - 1; i++) {
+    const cur = segs[i]!;
+    const next = segs[i + 1]!;
+    if (next.start - cur.end >= 25 && time > cur.end + 1.5 && time < next.start - 1.5) {
+      return true;
+    }
+  }
+  return false;
 }

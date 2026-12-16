@@ -16,6 +16,7 @@ export function Popover({
   gap = 6,
   className = "",
   role = "dialog",
+  ariaLabel,
   children,
 }: {
   anchorRef: RefObject<HTMLElement | null>;
@@ -26,6 +27,7 @@ export function Popover({
   gap?: number;
   className?: string;
   role?: string;
+  ariaLabel?: string;
   children: ReactNode;
 }) {
   const popRef = useRef<HTMLDivElement>(null);
@@ -102,6 +104,7 @@ export function Popover({
     <div
       ref={popRef}
       role={role}
+      aria-label={ariaLabel}
       className={`portal-pop ${className}`.trim()}
       style={
         pos

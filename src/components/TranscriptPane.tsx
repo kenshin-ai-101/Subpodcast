@@ -42,6 +42,7 @@ import {
   useHighlights,
   type HighlightClip,
 } from "../lib/highlights";
+import { useDubSays } from "../lib/dub";
 import { resolveLocale, tNow, useT } from "../lib/i18n";
 import {
   cancelAsr,
@@ -1354,6 +1355,7 @@ function PanelMenu({
 export function TranscriptPane({ episode }: { episode: Episode }) {
   const refine = useRefine((r) => r[episode.id]);
   const placeholders = usePlaceholders((s) => s.byEp[episode.id]);
+  const dubSays = useDubSays(episode.id);
   const t = useT();
   const { subtitleMode, subtitleOrder, learnOn, learnCard, learnPauseCard, clipTools } = useStore(
     useShallow((s) => ({
@@ -2003,7 +2005,8 @@ export function TranscriptPane({ episode }: { episode: Episode }) {
             const pos = vRow.index;
             const i = displayIndices[pos]!;
             const s = segs[i]!;
-            const zh = translation?.items?.[i];
+            const rawZh = translation?.items?.[i];
+            const zh = dubSays && i in dubSays ? dubSays[i] : rawZh;
             const phZh = !zh ? placeholders?.[i] : undefined;
             const pending = foreign && !!translation?.running;
             const showZh = foreign && lineMode !== "original";

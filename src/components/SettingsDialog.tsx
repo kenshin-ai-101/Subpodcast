@@ -14,6 +14,7 @@ import {
   Cpu,
   GraduationCap,
   Keyboard,
+  Languages,
   Mic,
   SlidersHorizontal,
   Sparkles,
@@ -26,6 +27,7 @@ import {
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { api, errText } from "../lib/api";
 import { resolveLocale, useT } from "../lib/i18n";
+import { setLab, useLab } from "../lib/labs";
 import {
   ASR_SERVICES,
   CLOUD_ASR_MAIN,
@@ -38,6 +40,7 @@ import { IS_MAC, kbd } from "../lib/shortcuts";
 import { stopSpeaking } from "../lib/tts";
 import { useStore } from "../store";
 import { AgentSettings } from "./AgentConnectDialog";
+import { DubSettings } from "./DubSettings";
 import { NO_AUTO } from "./KeyField";
 import { LearnSettings } from "./LearnSettings";
 import { AlignerRow } from "./AlignerRow";
@@ -52,7 +55,7 @@ import { SyncSettings } from "./SyncSettings";
 import { TtsSettings } from "./TtsSettings";
 import { YouTubeAccount } from "./YouTubeAccount";
 
-type Section = "subtitles" | "asr" | "ai" | "tts" | "learn" | "general" | "sync" | "advanced";
+type Section = "subtitles" | "asr" | "ai" | "tts" | "dub" | "learn" | "general" | "sync" | "advanced";
 
 /* ──────────────────────────────────────────────────────────────
  * 直达锚点 → 所属分区 + 落点元素 id（对齐参考端的 LEGACY 映射）
@@ -156,6 +159,7 @@ export function SettingsDialog() {
       notify: s.notify,
     })),
   );
+  const dubLab = useLab("dub");
   const [section, setSection] = useState<Section>(sectionOf(settingsSection));
   const [moreCloud, setMoreCloud] = useState(false);
   const [proxy, setProxy] = useState(settings.proxy);
@@ -211,8 +215,19 @@ export function SettingsDialog() {
     return () => window.removeEventListener("keydown", onKey);
   }, [settingsOpen, set]);
 
+  useEffect(() => {
+    if (!dubLab && section === "dub") setSection("advanced");
+  }, [dubLab, section]);
+
   if (!settingsOpen) return null;
   const close = () => set({ settingsOpen: false, settingsSection: null });
+  const navItems: [Section, string, LucideIcon, boolean?][] = dubLab
+    ? [
+        ...NAV.slice(0, 4),
+        ["dub", "AI 配音", Languages],
+        ...NAV.slice(4),
+      ]
+    : NAV;
   const cloud = activeCloudAsr(settings);
   const isLocal = settings.asrEngine === "local";
   const isZhUi = resolveLocale(settings.uiLang) !== "en";
@@ -234,7 +249,7 @@ export function SettingsDialog() {
         <div className="modal-body settings-modal-body">
           <div className="settings">
             <nav className="settings-nav">
-              {NAV.map(([k, label, Icon, gap]) => (
+              {navItems.map(([k, label, Icon, gap]) => (
                 <button
                   key={k}
                   type="button"
@@ -256,7 +271,7 @@ export function SettingsDialog() {
                 <section className="setup-block">
                   <p className="setup-title">{t("语音识别")}</p>
                   <p className="muted small">
-                    {t("本机模型用于没有字幕时听写、音频时间轴对齐和跟读打分；云端服务更快，仅用于听写字幕。")}
+                    {t("本机模型用于没有字幕时听写、音频时间轴对齐和跟读打分；云端服务更快，支持听写字幕和跟读打分。")}
                   </p>
                   <div className="engine-switch">
                     <button
@@ -332,6 +347,8 @@ export function SettingsDialog() {
               {section === "ai" && <ModelSettings ProviderEditor={ProviderEditor} />}
 
               {section === "tts" && <TtsSettings />}
+
+              {section === "dub" && dubLab && <DubSettings />}
 
               {section === "learn" && <LearnSettings />}
 
@@ -603,6 +620,43 @@ export function SettingsDialog() {
                               </option>
                             ))}
                           </select>
+                        }
+                      />
+                    </div>
+                  </section>
+                  <section className="setup-block">
+                    <p className="setup-title">{t("实验功能")}</p>
+                    <div className="ls-group">
+                      <SettingRow
+                        title={t("AI 中文配音（火山方舟 Seed-Audio 1.5）")}
+                        note={t("开启后在设置侧栏和播放控制条显示 AI 配音入口；关闭会立即停止当前配音。")}
+                        control={
+                          <Switch
+                            checked={dubLab}
+                            label={t("AI 中文配音（火山方舟 Seed-Audio 1.5）")}
+                            onChange={(v) => {
+                              setLab("dub", v);
+                              notify(v ? t("已开启 AI 中文配音实验功能") : t("已关闭 AI 中文配音"));
+                            }}
+                          />
+                        }
+                      />
+                      <SettingRow
+                        title={t("本机 CLI AI 最大并发数")}
+                        note={t("同时运行多个本机命令行 AI 温进程执行翻译与分析；超出时按 FIFO 队列自动等待。")}
+                        control={
+                          <Seg<number>
+                            value={Math.min(6, Math.max(1, settings.cliMaxConcurrency ?? 3))}
+                            options={[
+                              [1, "1"],
+                              [2, "2"],
+                              [3, "3"],
+                              [4, "4"],
+                              [5, "5"],
+                              [6, "6"],
+                            ]}
+                            onChange={(cliMaxConcurrency) => void saveSettings({ cliMaxConcurrency })}
+                          />
                         }
                       />
                     </div>

@@ -1,28 +1,27 @@
 /**
- * [INPUT]: store.settings / saveSettings；jobs 当前集字幕作实时预览；lib/reading 缩放工具；layout.transcriptBelow
- * [OUTPUT]: Seg、SubSizeSliders、ReadingSettings（显示模式含关闭 / 双语顺序 / 中外双滑块字号 / 字体 / 视频样式 / 字幕列表位置 / 音频下句 / 问答实时气泡预览与连续字号 / 播放开关）
- * [POS]: 设置 › 字幕 顶部阅读块；SubSizeSliders 同时供视频画中 Aa 快捷面板复用
+ * [INPUT]: store.settings / saveSettings；SubtitleStyleEditor；lib/reading 缩放工具；layout.transcriptBelow
+ * [OUTPUT]: Seg、SubSizeSliders、ReadingSettings（统一交互式字幕舞台 + 字幕列表位置 / 文中时间戳 / 音频下句 / 问答实时气泡预览与连续字号 / 播放开关）
+ * [POS]: 设置 › 字幕 顶部阅读块；共享 SubtitleStyleEditor 实现与画中调字幕 100% 同步
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 import { useShallow } from "zustand/react/shallow";
-import { SUB_FONT_DEFS } from "../lib/fonts";
 import { useT } from "../lib/i18n";
-import { useJobs } from "../lib/jobs";
 import { useLayout } from "../lib/layout";
 import {
   CHAT_MAX,
   CHAT_MIN,
+  resetSubtitleTuning,
   resolveChatScale,
   resolveOrigScale,
   resolveSubScale,
   SCALE_MAX,
   SCALE_MIN,
-  SUB_FONTS,
   updateOrigScale,
   updateSubScale,
 } from "../lib/reading";
-import type { Settings, SubtitleMode, SubtitleOrder } from "../lib/settings";
+import type { Settings } from "../lib/settings";
 import { useStore } from "../store";
+import { SubtitleStyleEditor } from "./SubtitleStyleEditor";
 
 export function Seg<T extends string | number>({
   value,
@@ -96,90 +95,29 @@ export function ReadingSettings() {
   );
   const below = useLayout((l) => l.transcriptBelow);
   const save = (p: Partial<Settings>, debounced?: boolean) => void saveSettings(p, debounced);
-  const tr = useJobs((s) => (current ? s.transcripts[current.id] : undefined));
-  const items = useJobs((s) => (current ? s.translations[current.id]?.items : undefined));
-  const k = tr?.segments.findIndex((_, i) => !!items?.[i]) ?? -1;
-  const orig =
-    k >= 0
-      ? tr!.segments[k]!.text
-      : "The most important thing is to keep learning faster than the world changes.";
-  const zh = k >= 0 ? items![k]! : t("最重要的是，学习的速度要比世界变化的速度更快。");
-  const fontName = (id: keyof typeof SUB_FONTS) =>
-    t(SUB_FONT_DEFS.find((f) => f.id === id)?.name ?? id);
-  const origFirst = settings.subtitleOrder === "orig-first";
-  const zhEl = settings.subtitleMode !== "original" ? <p key="zh" className="sub-zh">{zh}</p> : null;
-  const origEl = settings.subtitleMode !== "translation" ? <p key="orig" className="sub-orig">{orig}</p> : null;
   const chatPct = Math.round(resolveChatScale(settings) * 100);
+  const subModified =
+    Boolean(settings.subtitleLift) ||
+    settings.subtitleScale != null ||
+    settings.subtitleOrigScale != null ||
+    Boolean(settings.subtitleZhColor) ||
+    Boolean(settings.subtitleOrigColor) ||
+    (settings.subtitleFont != null && settings.subtitleFont !== "sans") ||
+    (settings.subtitleLook != null && settings.subtitleLook !== "outline") ||
+    (settings.subtitleOrder != null && settings.subtitleOrder !== "zh-first");
 
   return (
     <div className="reading">
-      <div className={`reading-preview look-${settings.subtitleLook ?? "outline"}`} aria-hidden>
-        <div className="subtitle-overlay">
-          {settings.subtitleMode === "off" ? (
-            <p className="muted small">{t("画面不显示字幕")}</p>
-          ) : (
-            <div className="sub-box">
-              {origFirst ? [origEl, zhEl] : [zhEl, origEl]}
-            </div>
+      <section className="setup-block">
+        <div className="setup-head">
+          <p className="setup-title">{t("字幕")}</p>
+          {subModified && (
+            <button type="button" className="link-btn small" onClick={() => resetSubtitleTuning()}>
+              {t("恢复默认")}
+            </button>
           )}
         </div>
-      </div>
-
-      <section className="setup-block">
-        <p className="setup-title">{t("字幕")}</p>
-        <div className="reading-row">
-          <span>{t("显示")}</span>
-          <Seg<SubtitleMode>
-            value={settings.subtitleMode}
-            options={[
-              ["bilingual", t("双语")],
-              ["translation", t("中文")],
-              ["original", t("原文")],
-              ["off", t("关闭")],
-            ]}
-            onChange={(v) => save({ subtitleMode: v })}
-          />
-        </div>
-        <div className="reading-row">
-          <span>{t("双语顺序")}</span>
-          <Seg<SubtitleOrder>
-            value={settings.subtitleOrder ?? "zh-first"}
-            options={[
-              ["zh-first", t("中文在上")],
-              ["orig-first", t("原文在上")],
-            ]}
-            onChange={(v) => save({ subtitleOrder: v })}
-          />
-        </div>
-        <div className="reading-row">
-          <span>{t("字号")}</span>
-          <div className="reading-sizes">
-            <SubSizeSliders />
-          </div>
-        </div>
-        <div className="reading-row">
-          <span>{t("字体")}</span>
-          <Seg
-            value={settings.subtitleFont ?? "sans"}
-            options={(Object.keys(SUB_FONTS) as (keyof typeof SUB_FONTS)[]).map((id) => [
-              id,
-              fontName(id),
-            ])}
-            onChange={(v) => save({ subtitleFont: v })}
-          />
-        </div>
-        <p className="muted small reading-note">{t("字体同时用于中文和原文两行。")}</p>
-        <div className="reading-row">
-          <span>{t("视频上的字幕")}</span>
-          <Seg
-            value={settings.subtitleLook ?? "outline"}
-            options={[
-              ["box", t("半透明底")],
-              ["outline", t("描边，无底")],
-            ]}
-            onChange={(v) => save({ subtitleLook: v })}
-          />
-        </div>
+        <SubtitleStyleEditor ep={current ?? undefined} video surface="settings" />
         <div className="reading-row">
           <span>{t("字幕列表")}</span>
           <Seg
